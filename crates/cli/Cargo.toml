@@ -23,6 +23,7 @@ terminal_size.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
 unicode-width.workspace = true
+vt100 = "0.16"
 
 [dev-dependencies]
 fleetos-adapters.workspace = true

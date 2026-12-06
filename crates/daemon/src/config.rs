@@ -50,7 +50,7 @@
 //! # Workers start none of the MCP servers in the CLI's own config but these (and fleetos).
 //! mcp = ["memoryos"]
 //! mcp_allow = false     # true: claude may call every tool of those servers without asking
-//! terminal = ["claude"] # these kinds run their real TUI, joinable with `fleetos attach`
+//! terminal = ["claude", "agy"] # these kinds run their real TUI, joinable with `fleetos attach`
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Permission mode of a spawn that names none: "ask" (the default), "worktree" or "auto".
@@ -249,7 +249,7 @@ pub struct WorkersConfig {
     /// ends after this many seconds, and the jobs are stopped.
     pub background_wait_s: u64,
     /// Kinds whose workers run their real TUI in a terminal fleetosd holds, which a person can
-    /// join with `fleetos attach`, rather than headless. Only `claude` can, for now.
+    /// join with `fleetos attach`, rather than headless: `claude` and `agy` can.
     pub terminal: Vec<AgentKind>,
 }
 

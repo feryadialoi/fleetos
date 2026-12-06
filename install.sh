@@ -327,11 +327,15 @@ setup_agy() {
 
     f="$HOME/.gemini/config/hooks.json"
     # PreInvocation marks the session busy, so fleetosd types a nudge into its pane only while idle.
-    if [ -f "$f" ] && grep -q 'hook --kind agy active' "$f"; then say "hooks: already in $f"
+    # SessionStart and PreToolUse tell fleetosd about an agy terminal worker (its session, each
+    # tool call); in any other agy session they do nothing.
+    if [ -f "$f" ] && grep -q 'terminal-hook PreToolUse' "$f"; then say "hooks: already in $f"
     else
         jq_edit "$f" '.fleetos = {
             PreInvocation: [{type: "command", command: ($bin + " hook --kind agy active"), timeout: 10}],
-            Stop: [{type: "command", command: ($bin + " hook --kind agy stop"), timeout: 10}]}'
+            Stop: [{type: "command", command: ($bin + " hook --kind agy stop"), timeout: 10}],
+            SessionStart: [{type: "command", command: ($bin + " terminal-hook SessionStart"), timeout: 10}],
+            PreToolUse: [{matcher: "*", hooks: [{type: "command", command: ($bin + " terminal-hook PreToolUse"), timeout: 10}]}]}'
         say "hooks: added to $f"
     fi
     # The same rule a woken agy gets through --settings; `mcp(fleetos)` alone does not match the tools.

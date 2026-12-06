@@ -1485,11 +1485,33 @@ PTY that fleetosd holds, joinable from any terminal.
   screen: "trust" is chosen, one key per redraw.
 - `fleetos attach <worker>` (and `enter` in top) joins the PTY over the daemon socket: an
   `attach` request, then the agent's bytes one way and `[kind][len u16][data]` frames (keys, a
-  new size) the other. The PTY is as big as the smallest viewer. Ctrl-] detaches. `fleetos
-  screen <worker>` prints the screen as text.
-- Not yet: other kinds as terminal workers (their hooks must be able to answer a permission
-  request first), attaching across the mesh, and background commands (a terminal worker's turn
-  ends without waiting for them).
+  new size) the other; from fleetosd frames too, `[kind][len u32][data]`, the agent's bytes or
+  its screen's size. The PTY takes the size of the viewer that last attached, typed or
+  resized (tmux's `window-size latest`): with the smallest viewer's size, a bigger pane
+  showed the agent with empty space. The client plays the bytes into a vt100 screen of its own
+  and sends its terminal only the changes, so it can keep the last row for a status line
+  (`▣ worker · Ctrl-] detach`, added after a person could not find how to leave) and show a
+  screen bigger than its terminal cut around the cursor. Ctrl-] is also read in its kitty
+  keyboard and modifyOtherKeys encodings, and leaving resets those modes. `fleetos screen
+  <worker>` prints the screen as text.
+- A spawn from Rex or tmux opens a pane beside the caller running `fleetos attach`
+  (`fleetos_daemon::pane`; `--no-pane`, MCP `pane: false`), the first to the right, the next
+  under the last. fleetosd still holds the PTY: a pane is a view that may close, which is why
+  the agent does not run in the pane itself (a closed pane would end it, and fleetosd would
+  need each terminal's own API to type and read; Warp and iTerm have none, a VPS has no pane).
+  Orca does the same with its own app as the view.
+- agy (1.5.25) is a terminal worker too, driven by OSC 7501 alone: `idle` ready, `blocked`
+  `kind=permission` its own dialog (`msg` `Approve Bash: <command>`), answered with keys, the
+  first option to allow and the last to deny; a denial stops its turn, so the note is typed as
+  the next message. `done` ends the turn with the reply in `msg`. It starts with
+  `--settings {"agentMode":""}` (Default mode; its default, Auto, asks for almost nothing).
+  Its hooks come only from hooks.json, so install.sh adds `SessionStart` and `PreToolUse`
+  running `fleetos terminal-hook`, which acts only when `FLEETOS_TERMINAL` is set.
+- Not yet: codex, opencode and pi as terminal workers, attaching across the mesh, agy's token
+  counts, and background commands (a terminal worker's turn ends without waiting for them).
+- `fleetos events` showed approvals and task ends only, so a running worker looked silent:
+  it now shows each task given, tool call, first line of what the agent said, steer and
+  stall as well.
 
 `fleetos top` was rebuilt at the same time. The graph and cards looked good but did not answer
 the three questions a supervisor has: is it working, is it stuck, does it need me. Busy hid

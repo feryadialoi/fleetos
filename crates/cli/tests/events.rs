@@ -356,21 +356,30 @@ fn events_shows_and_follows_what_workers_do() {
     // init line has the one it named.
     let reported = json!("claude-haiku-5-5-20991231");
     assert_eq!(ask["model"], reported, "{ask}");
+    // A task given before its CLI named the model also keeps the one asked for.
+    let mut named = false;
     for event in json_lines(&stdout_of(fleetos(&home).args(["events", "--json"]))) {
-        let model = match event["kind"].as_str() {
-            Some("spawned") => json!("claude-sonnet-5-5"),
-            _ => reported.clone(),
+        let asked = match event["kind"].as_str() {
+            Some("spawned") => true,
+            Some("dispatched") => !named,
+            _ => false,
         };
+        let model = if asked { json!("claude-sonnet-5-5") } else { reported.clone() };
         assert_eq!(event["model"], model, "{event}");
+        named |= !asked;
     }
     let feed = stdout_of(fleetos(&home).arg("events"));
     println!("{feed}");
-    // In its own column after the worker name, and a long id is cut.
+    // In its own column after the worker name, and a long id is cut. The first task was given
+    // before the CLI named its model.
+    let mut named = false;
     for line in feed.lines() {
-        let spawned = line.contains("  spawned  ");
-        let column = if spawned {
+        let column = if line.contains("  spawned  ") {
             "  claude-sonnet-5-5   claude-sonnet-5-5 in "
+        } else if line.contains("  task  ") && !named {
+            "  claude-sonnet-5-5   "
         } else {
+            named = true;
             "  claude-haiku-5-5-…  "
         };
         assert!(line.contains(column), "{line}");
@@ -415,20 +424,37 @@ fn events_shows_and_follows_what_workers_do() {
         let time = format!("{:02}:{:02}:{:02}  ", at.hour(), at.minute(), at.second());
         assert!(line.starts_with(&time), "{line} should start with {time}");
     }
-    let shown: Vec<(&str, &str)> = readable
+    let mut named = false;
+    let all_shown: Vec<(&str, &str)> = readable
         .lines()
         .map(|line| {
             let (badge, rest) = line[10..].split_at(12);
             let rest = rest.trim_start();
             let rest = rest.strip_prefix("✻ ").expect("claude's mark");
             let rest = rest.strip_prefix(&worker).expect("worker name");
-            let column = match badge.trim_end() {
+            let badge = badge.trim_end();
+            let column = match badge {
                 "spawned" => "claude-sonnet-5-5 ",
-                _ => "claude-haiku-5-5-… ",
+                "task" if !named => "claude-sonnet-5-5 ",
+                _ => {
+                    named = true;
+                    "claude-haiku-5-5-… "
+                }
             };
             let detail = rest.trim_start().strip_prefix(column).expect("model column");
-            (badge.trim_end(), detail.trim_start())
+            (badge, detail.trim_start())
         })
+        .collect();
+    // What each worker is given, does and says shows too.
+    let tasks: Vec<&str> = all_shown
+        .iter()
+        .filter(|(b, _)| *b == "task")
+        .map(|(_, d)| *d)
+        .collect();
+    assert!(!tasks.is_empty() && tasks[0] == "one", "{readable}");
+    let shown: Vec<(&str, &str)> = all_shown
+        .into_iter()
+        .filter(|(b, _)| !matches!(*b, "task" | "tool" | "said" | "steer" | "stalled"))
         .collect();
     // With no model asked for, the default tier's model is the one shown.
     let spawned = format!("claude-sonnet-5-5 in {}", cwd.display());

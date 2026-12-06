@@ -1777,8 +1777,8 @@ impl Daemon {
                 ],
             }),
         };
-        let in_terminal =
-            row.kind == AgentKind::Claude && self.cfg.workers.terminal.contains(&row.kind);
+        let in_terminal = matches!(row.kind, AgentKind::Claude | AgentKind::Agy)
+            && self.cfg.workers.terminal.contains(&row.kind);
         let started = if in_terminal {
             fleetos_workers::terminal::spawn(&spec, &self.exe, &self.home)
         } else {

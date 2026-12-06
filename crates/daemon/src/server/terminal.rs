@@ -2,14 +2,15 @@
 //! route its hooks take back to its driver.
 //!
 //! Attach starts as one JSON-RPC request on a connection, `attach {worker, rows, cols}`, and
-//! its one response. After a successful response the connection carries the terminal: from
-//! fleetosd, the bytes the agent writes (first a redraw of its screen as it is); to fleetosd,
-//! frames of `[kind u8][len u16 big-endian][data]`, kind 0 keys and kind 1 a new size
-//! (`rows u16`, `cols u16`). Closing it detaches; the agent keeps running.
+//! its one response. After a successful response the connection carries the terminal as frames
+//! both ways. From fleetosd, `[kind u8][len u32 big-endian][data]`: kind 0 bytes the agent
+//! wrote, kind 1 the size of its screen (`rows u16`, `cols u16`), sent first and whenever it
+//! changes, each followed by a redraw. To fleetosd, `[kind u8][len u16 big-endian][data]`:
+//! kind 0 keys, kind 1 this viewer's new size. Closing it detaches; the agent keeps running.
 
 use std::sync::Arc;
 
-use fleetos_workers::terminal::Terminal;
+use fleetos_workers::terminal::{Out, Terminal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,8 +53,8 @@ impl Daemon {
             RpcError::app(
                 "not_a_terminal",
                 format!(
-                    "{worker} runs headless; `[workers] terminal = [\"claude\"]` starts claude \
-                     workers in a terminal you can attach to"
+                    "{worker} runs headless; `[workers] terminal = [\"claude\", \"agy\"]` starts \
+                     those kinds in a terminal you can attach to"
                 ),
             )
         })
@@ -98,8 +99,19 @@ impl Daemon {
             term.viewers()
         );
         let mut out = tokio::spawn(async move {
-            while let Some(bytes) = screen.recv().await {
-                if write.write_all(&bytes).await.is_err() {
+            while let Some(out) = screen.recv().await {
+                let (kind, data) = match out {
+                    Out::Bytes(b) => (0u8, b),
+                    Out::Size(rows, cols) => {
+                        let mut d = rows.to_be_bytes().to_vec();
+                        d.extend(cols.to_be_bytes());
+                        (1u8, d)
+                    }
+                };
+                let mut frame = vec![kind];
+                frame.extend((data.len() as u32).to_be_bytes());
+                frame.extend(data);
+                if write.write_all(&frame).await.is_err() {
                     break;
                 }
             }
@@ -117,7 +129,7 @@ impl Daemon {
                         break;
                     }
                     match head[0] {
-                        KEYS => term.input(&data),
+                        KEYS => term.typed(id, &data),
                         SIZE if len == 4 => term.resize(
                             id,
                             u16::from_be_bytes([data[0], data[1]]),

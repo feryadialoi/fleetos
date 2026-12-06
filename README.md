@@ -279,7 +279,7 @@ fleetos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --
 fleetos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in its directory
 fleetos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
 fleetos run -- cargo test                                  # pass or fail and the failing lines
-fleetos events --follow                                    # every worker, live
+fleetos events --follow                                    # every worker's tasks, tool calls and replies, live
 fleetos top                                                # who works, who is stuck, who needs you
 fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
@@ -310,27 +310,38 @@ cut; `--json` carries it whole as `model`.
 
 ### Join a worker from any terminal
 
-With `[workers] terminal = ["claude"]` in `~/.fleetos/config.toml`, claude workers run their real
-Claude Code screen in a terminal that fleetosd holds, instead of headless. You can join one from
-any terminal, Rex, Warp, iTerm or an ssh session, and leave it running:
+With `[workers] terminal = ["claude", "agy"]` in `~/.fleetos/config.toml`, claude and agy workers
+run their real TUI in a terminal that fleetosd holds, instead of headless. fleetosd keeps
+driving them, and you can watch or take over from any terminal: Rex, Warp, iTerm, an ssh
+session.
 
 ```sh
-fleetos attach claude.myproject.w1    # its live screen: watch, type, answer its own dialogs
-                                      # Ctrl-] detaches; the worker goes on
-fleetos screen claude.myproject.w1    # the screen as text, for a script or an agent
+fleetos spawn --kind claude          # in Rex or tmux, a pane opens beside you showing it
+fleetos attach claude.myproject.w1   # join it from any terminal; Ctrl-] leaves, it goes on
+fleetos screen claude.myproject.w1   # the screen as text, for a script or an agent
 ```
 
-fleetosd still drives it: a dispatch types the prompt in, the policy answers its permission
-requests through Claude Code's `PermissionRequest` hook, and its `Stop` hook ends the turn and
-starts the done check. A request the policy leaves to you shows Claude's own dialog, so you can
-answer it in the attached screen or with `fleetos approve`, whichever comes first. Several people
-can attach at once; the screen takes the size of the smallest. A worker is started in Claude
-Code's `default` permission mode whatever your own default, so every gated call reaches the
-policy, and a new folder's trust dialog is answered for it.
+A spawn from Rex or tmux opens a pane running `fleetos attach` (`--no-pane`, or `pane: false`
+for the MCP tool, skips it). The pane is only a view: closing it leaves the worker running,
+and it closes when the worker ends. The last row says which worker it is and that Ctrl-]
+leaves. Several people can attach at once; the screen takes the size of the one who last
+attached or typed, and a smaller view shows the part around the cursor.
 
-What a terminal worker does not report: the cost in dollars (tokens are counted), and a command it
-leaves running in the background (its turn ends without waiting for it). The other kinds still
-run headless.
+fleetosd types each prompt in and follows the agent's OSC 7501 status reports (working, needs
+you, done). A request the policy leaves to you shows the agent's own dialog: answer it in the
+pane or with `fleetos approve`, whichever comes first. Workers start in their CLI's default
+permission mode whatever yours is, so every gated call reaches the policy, and a new folder's
+trust dialog is answered for them.
+
+- claude: its hooks (given per run with `--settings`) report each tool call, answer permission
+  requests and end the turn; the transcript gives what it said and its tokens.
+- agy: its dialog is answered with keys (a denial stops agy's turn, so the reason is typed as
+  the next message and the task goes on), and its `done` report carries the reply. Tool calls
+  come from the `PreToolUse` hook that install.sh adds to `~/.gemini/config/hooks.json`.
+
+What a terminal worker does not report: the cost in dollars (claude's tokens are counted, agy's
+are not), and a command it leaves running in the background. The other kinds still run
+headless.
 
 ### fleetos top
 

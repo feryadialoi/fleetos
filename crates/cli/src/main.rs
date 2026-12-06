@@ -145,6 +145,9 @@ enum Cmd {
         /// Run with the CLI's default model when the tier maps to none (else refused).
         #[arg(long)]
         allow_default_model: bool,
+        /// Do not open a pane that shows a terminal worker (one opens in Rex or tmux).
+        #[arg(long)]
+        no_pane: bool,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -224,7 +227,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What the workers did, across all tasks: approvals, task ends, checks and exits.
+    /// What the workers do, across all tasks: tasks given, tool calls, what they say, approvals,
+    /// checks, ends and exits.
     Events {
         /// Keep printing new events as they come.
         #[arg(long)]
@@ -548,6 +552,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             bypass,
             no_hold,
             allow_default_model,
+            no_pane,
         } => {
             let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
             let hold = no_hold.then_some(false);
@@ -559,7 +564,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .map(|c| c.display().to_string())
             });
             let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true) });
-            print(Client::new(paths).call("spawn", p).await)
+            let mut spawned = Client::new(paths).call("spawn", p).await;
+            if let Ok(v) = &mut spawned {
+                show(v, no_pane);
+            }
+            print(spawned)
         }
         Cmd::Dispatch {
             worker,
@@ -809,6 +818,20 @@ async fn start_daemon(paths: &Paths) -> Result<(), String> {
     fleetos_daemon::ensure_running(paths, &exe)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Open a pane on a terminal worker just spawned, and say where in its answer as `pane`.
+fn show(spawned: &mut Value, no_pane: bool) {
+    let Some(name) = spawned["name"].as_str().map(str::to_owned) else {
+        return;
+    };
+    if no_pane || spawned["terminal"] != json!(true) {
+        return;
+    }
+    spawned["pane"] = match fleetos_daemon::pane::open(&name) {
+        Ok(at) => json!(at),
+        Err(why) => json!(format!("none: {why}")),
+    };
 }
 
 fn print(r: Result<Value, fleetos_daemon::client::ClientError>) -> ExitCode {

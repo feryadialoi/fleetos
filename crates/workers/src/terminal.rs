@@ -23,6 +23,17 @@
 //! `PermissionRequest` never fires); a `PermissionRequest` hook that prints nothing leaves the
 //! native dialog up; OSC 7501 arrives as `state=idle|working|blocked|done:app=claude-code`, with
 //! `kind=permission` and a base64 `msg` when blocked.
+//!
+//! agy (the Antigravity CLI) runs the same way, driven by OSC 7501 alone: its hooks cannot be
+//! given per run (only hooks.json files), and none of them can leave its own dialog up while
+//! fleetosd decides. `idle` is ready; `blocked` with `kind=permission` is its own dialog, which
+//! fleetosd answers with keys (the first option allows, the last, "No", denies, which also
+//! stops the turn, so the denial goes on as the next message); `done` ends the turn, its `msg`
+//! the reply. The `PreToolUse` hook that install.sh puts in hooks.json only reports each tool
+//! call. It starts in Default mode (`--settings {"agentMode":""}`), where every gated call
+//! asks. Checked on 2026-12-06 with agy 1.5.25 and Gemini 4 Hydrogen: a new folder reports
+//! `blocked` with `msg` "Trust this folder?" (Enter trusts), and a deny ends the turn with
+//! "What should Antigravity CLI do instead?".
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -34,6 +45,8 @@ use std::time::Duration;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+
+use fleetos_proto::AgentKind;
 
 use crate::{Command, Event, Handle, Outcome, Spec, Usage, compact, count, str_at, text_of};
 
@@ -76,6 +89,9 @@ struct Inner {
     viewers: Vec<Viewer>,
     next_id: u64,
     size: (u16, u16),
+    /// The viewer that last attached, typed or resized: the PTY takes its size, as tmux's
+    /// `window-size latest` does.
+    active: Option<u64>,
     /// Keys sent to the trust dialog, so a dialog that does not change is not pressed forever.
     trust_keys: u8,
     /// The dialog's chosen line when the last key went: no new key until the dialog has
@@ -83,9 +99,17 @@ struct Inner {
     trust_seen: String,
 }
 
+/// What a viewer is sent: what the agent wrote, or the size its screen now has (which is the
+/// active viewer's, so not always this one's).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Bytes(Vec<u8>),
+    Size(u16, u16),
+}
+
 struct Viewer {
     id: u64,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<Out>,
     size: (u16, u16),
 }
 
@@ -101,8 +125,8 @@ impl Terminal {
     }
 
     /// A new viewer of `rows` x `cols`: it gets the screen as it is now, then everything the
-    /// agent writes. The screen shrinks to the smallest viewer, so each one sees all of it.
-    pub fn attach(&self, rows: u16, cols: u16) -> (u64, mpsc::UnboundedReceiver<Vec<u8>>) {
+    /// agent writes. The screen takes its size until another viewer is used.
+    pub fn attach(&self, rows: u16, cols: u16) -> (u64, mpsc::UnboundedReceiver<Out>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.lock();
         let id = inner.next_id;
@@ -112,17 +136,32 @@ impl Terminal {
             tx,
             size: (rows.max(1), cols.max(1)),
         });
-        inner.redraw(id);
         if self.closed.load(Ordering::Relaxed) {
             // The screen as it was left, then the end.
+            inner.redraw(id);
             inner.viewers.retain(|v| v.id != id);
         } else {
-            inner.fit();
+            inner.active = Some(id);
+            if !inner.fit() {
+                inner.redraw(id);
+            }
         }
         (id, rx)
     }
 
-    /// Keys from a viewer, as if typed in the agent's own terminal.
+    /// Keys typed in viewer `id`: the screen takes that viewer's size, then the keys go to the
+    /// agent.
+    pub fn typed(&self, id: u64, bytes: &[u8]) {
+        let mut inner = self.lock();
+        if inner.active != Some(id) {
+            inner.active = Some(id);
+            inner.fit();
+        }
+        let _ = inner.writer.write_all(bytes);
+        let _ = inner.writer.flush();
+    }
+
+    /// Keys for the agent, as if typed in its own terminal.
     pub fn input(&self, bytes: &[u8]) {
         let mut inner = self.lock();
         let _ = inner.writer.write_all(bytes);
@@ -134,12 +173,16 @@ impl Terminal {
         if let Some(v) = inner.viewers.iter_mut().find(|v| v.id == id) {
             v.size = (rows.max(1), cols.max(1));
         }
+        inner.active = Some(id);
         inner.fit();
     }
 
     pub fn detach(&self, id: u64) {
         let mut inner = self.lock();
         inner.viewers.retain(|v| v.id != id);
+        if inner.active == Some(id) {
+            inner.active = inner.viewers.last().map(|v| v.id);
+        }
         inner.fit();
     }
 
@@ -174,17 +217,17 @@ impl Terminal {
 }
 
 impl Inner {
-    /// Size the PTY to the smallest viewer, or back to the default with none, and redraw
-    /// every viewer when that changed.
-    fn fit(&mut self) {
+    /// Size the PTY to the active viewer, or back to the default with none, and redraw every
+    /// viewer when that changed: whether it did.
+    fn fit(&mut self) -> bool {
         let size = self
             .viewers
             .iter()
+            .find(|v| Some(v.id) == self.active)
             .map(|v| v.size)
-            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
             .unwrap_or((ROWS, COLS));
         if size == self.size {
-            return;
+            return false;
         }
         self.size = size;
         let (rows, cols) = size;
@@ -199,15 +242,23 @@ impl Inner {
         for id in ids {
             self.redraw(id);
         }
+        true
     }
 
-    /// Clear one viewer and draw the screen as it is now.
+    /// Tell one viewer the screen's size, then clear it and draw the screen as it is now.
     fn redraw(&mut self, id: u64) {
+        let (rows, cols) = self.size;
         let mut frame = b"\x1b[0m\x1b[H\x1b[2J".to_vec();
         frame.extend(self.screen.screen().contents_formatted());
+        // The modes the agent set (bracketed paste, mouse reports, application cursor keys), so
+        // a viewer that joins late sends keys as the agent expects them.
+        frame.extend(self.screen.screen().input_mode_formatted());
         frame.extend(self.screen.screen().cursor_state_formatted());
-        self.viewers
-            .retain(|v| v.id != id || v.tx.send(frame.clone()).is_ok());
+        self.viewers.retain(|v| {
+            v.id != id
+                || (v.tx.send(Out::Size(rows, cols)).is_ok()
+                    && v.tx.send(Out::Bytes(frame.clone())).is_ok())
+        });
     }
 }
 
@@ -215,6 +266,10 @@ impl Inner {
 #[derive(Debug, Clone, PartialEq)]
 struct Status {
     state: String,
+    /// What it is blocked on: `permission`, `auth`, `question`.
+    kind: Option<String>,
+    /// The detail it gave, decoded from base64.
+    msg: Option<String>,
 }
 
 /// The OSC 7501 bodies in `buf`, and where an unfinished one starts (to keep for the next
@@ -240,11 +295,45 @@ fn osc_7501(buf: &[u8]) -> (Vec<String>, Option<usize>) {
 }
 
 fn status_of(body: &str) -> Option<Status> {
-    body.split(':').find_map(|pair| {
-        pair.strip_prefix("state=").map(|s| Status {
-            state: s.to_owned(),
-        })
-    })
+    let mut status = Status {
+        state: String::new(),
+        kind: None,
+        msg: None,
+    };
+    for pair in body.split(':') {
+        match pair.split_once('=') {
+            Some(("state", v)) => status.state = v.to_owned(),
+            Some(("kind", v)) => status.kind = Some(v.to_owned()),
+            Some(("msg", v)) => {
+                status.msg = base64(v).and_then(|b| String::from_utf8(b).ok());
+            }
+            _ => {}
+        }
+    }
+    (!status.state.is_empty()).then_some(status)
+}
+
+/// Standard base64, padding optional.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in text.bytes().take_while(|c| *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// The agent's output: into the screen model, out to every viewer, and its OSC 7501 reports to
@@ -278,7 +367,9 @@ fn read_pty(
         };
         let mut inner = term.lock();
         inner.screen.process(chunk);
-        inner.viewers.retain(|v| v.tx.send(chunk.to_vec()).is_ok());
+        inner
+            .viewers
+            .retain(|v| v.tx.send(Out::Bytes(chunk.to_vec())).is_ok());
         if !term.trusted.load(Ordering::Relaxed) {
             answer_trust(&mut inner);
         }
@@ -313,8 +404,8 @@ fn answer_trust(inner: &mut Inner) {
     let _ = inner.writer.flush();
 }
 
-/// `claude` as a terminal worker. `exe` is the fleetos binary its hooks run, `home` the
-/// FLEETOS_HOME they reach fleetosd through.
+/// `claude` or `agy` as a terminal worker. `exe` is the fleetos binary claude's hooks run,
+/// `home` the FLEETOS_HOME they reach fleetosd through.
 pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -325,13 +416,18 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         })
         .map_err(std::io::Error::other)?;
     let mut cmd = CommandBuilder::new(&spec.program);
-    cmd.args(args(spec, exe));
+    match spec.kind {
+        AgentKind::Agy => cmd.args(agy_args(spec)),
+        _ => cmd.args(args(spec, exe)),
+    }
     cmd.cwd(&spec.cwd);
     cmd.env("PWD", &spec.cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("FLEETOS_MANAGED", "1");
     cmd.env("FLEETOS_HOME", home);
     cmd.env("FLEETOS_WORKER", &spec.name);
+    // Hooks installed for every session (agy's hooks.json) act only in a terminal worker.
+    cmd.env("FLEETOS_TERMINAL", "1");
     cmd.env(
         "FLEETOS_PROVIDER",
         crate::provider(spec.kind, spec.model.as_deref()),
@@ -367,12 +463,14 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
             screen: vt100::Parser::new(ROWS, COLS, SCROLLBACK),
             viewers: Vec::new(),
             next_id: 0,
+            active: None,
             size: (ROWS, COLS),
             trust_keys: 0,
             trust_seen: String::new(),
         }),
         hooks: hook_tx,
-        trusted: AtomicBool::new(false),
+        // agy's trust dialog is answered from its OSC 7501 report, not the screen.
+        trusted: AtomicBool::new(spec.kind != AgentKind::Claude),
         closed: AtomicBool::new(false),
     });
 
@@ -390,6 +488,8 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (kill_tx, kill_rx) = oneshot::channel();
     let driver = Driver {
+        kind: spec.kind,
+        dialog: None,
         term: term.clone(),
         ev: ev_tx,
         model: spec.model.clone(),
@@ -441,6 +541,36 @@ fn args(spec: &Spec, exe: &Path) -> Vec<String> {
     a
 }
 
+/// The tool and what it would do, from agy's report of its dialog: `Approve Bash: rm -f x`.
+fn dialog_request(msg: &str) -> (String, String) {
+    let line = msg.lines().next().unwrap_or("").trim();
+    match line.strip_prefix("Approve ").and_then(|r| r.split_once(": ")) {
+        Some((tool, what)) if !tool.contains(' ') => (tool.to_owned(), what.to_owned()),
+        _ => ("permission".to_owned(), msg.trim().to_owned()),
+    }
+}
+
+/// argv after `agy`.
+fn agy_args(spec: &Spec) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if spec.bypass {
+        a.push("--dangerously-skip-permissions".into());
+    } else {
+        // Default mode: every gated call shows its dialog, which the policy answers.
+        a.extend(["--settings".into(), r#"{"agentMode":""}"#.into()]);
+    }
+    if let Some(m) = &spec.model {
+        a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(s) = &spec.resume {
+        a.extend(["--conversation".into(), s.clone()]);
+    }
+    if let Some(e) = &spec.effort {
+        a.extend(["--effort".into(), e.clone()]);
+    }
+    a
+}
+
 /// `--settings` that run `fleetos terminal-hook <event>` on each hook event.
 fn hook_settings(exe: &Path) -> Value {
     let quoted = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
@@ -486,6 +616,9 @@ impl Turn {
 }
 
 struct Driver {
+    kind: AgentKind,
+    /// agy's own permission dialog is up: the request it was reported as.
+    dialog: Option<String>,
     term: Arc<Terminal>,
     ev: mpsc::UnboundedSender<Event>,
     model: Option<String>,
@@ -590,6 +723,10 @@ impl Driver {
                 allow,
                 note,
             } => {
+                if self.dialog.as_deref() == Some(request.as_str()) {
+                    self.answer_dialog(allow, note).await;
+                    return;
+                }
                 let Some(reply) = self.perms.remove(&request) else {
                     self.emit(Event::Note {
                         text: format!("no open permission request {request}"),
@@ -641,6 +778,9 @@ impl Driver {
     }
 
     async fn on_status(&mut self, s: Status) {
+        if self.kind == AgentKind::Agy {
+            self.on_agy_status(&s).await;
+        }
         match s.state.as_str() {
             // The input box is up.
             "idle" if !self.ready => self.become_ready().await,
@@ -659,12 +799,101 @@ impl Driver {
         }
     }
 
+    /// What agy reports beyond what both report: its trust dialog, its own permission dialog,
+    /// and the end of a turn.
+    async fn on_agy_status(&mut self, s: &Status) {
+        let msg = s.msg.clone().unwrap_or_default();
+        match s.state.as_str() {
+            "blocked" if !self.ready && msg.contains("Trust this folder") => {
+                self.term.write(b"\r");
+            }
+            "blocked" if s.kind.as_deref() == Some("permission") && self.dialog.is_none() => {
+                self.next += 1;
+                let request = format!("terminal-{}", self.next);
+                let (tool, detail) = dialog_request(&msg);
+                self.emit(Event::ApprovalNeeded {
+                    request: request.clone(),
+                    tool,
+                    detail,
+                    full: msg,
+                });
+                self.dialog = Some(request);
+            }
+            // Its dialog went away: answered in the terminal, or by fleetosd.
+            "working" | "idle" | "done" => {
+                if let Some(request) = self.dialog.take() {
+                    self.emit(Event::ApprovalSettled { request });
+                }
+                if s.state == "done" && self.turn.is_some() && !self.go_on().await {
+                    self.end_turn(Outcome::Done, s.msg.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Answer agy's dialog with keys: the first option allows, the last ("No") denies. A
+    /// denial stops agy's turn, so the reason is typed as the next message and the task goes on.
+    async fn answer_dialog(&mut self, allow: bool, note: Option<String>) {
+        self.dialog = None;
+        let screen = self.term.screen();
+        let options: Vec<bool> = screen
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let (chosen, rest) = match l.strip_prefix('>') {
+                    Some(r) => (true, r.trim_start()),
+                    None => (false, l),
+                };
+                let digits = rest.chars().take_while(char::is_ascii_digit).count();
+                (digits > 0 && rest[digits..].starts_with(". ")).then_some(chosen)
+            })
+            .collect();
+        let at = options.iter().position(|c| *c).unwrap_or(0);
+        let to = if allow { 0 } else { options.len().saturating_sub(1) };
+        let key: &[u8] = if to > at { b"\x1b[B" } else { b"\x1b[A" };
+        for _ in 0..at.abs_diff(to) {
+            self.term.write(key);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        self.term.write(b"\r");
+        if !allow && let Some(t) = self.turn.as_mut() {
+            t.after = Some(note.unwrap_or_else(|| {
+                "The supervisor denied that action. Do not try it again; go on without it.".into()
+            }));
+        }
+    }
+
     async fn on_hook(&mut self, call: HookCall) {
         let HookCall {
             event,
             input,
             reply,
         } = call;
+        if self.kind == AgentKind::Agy {
+            match event.as_str() {
+                "SessionStart" => {
+                    self.session = str_at(&input, "/conversationId").map(str::to_owned);
+                }
+                "PreToolUse" => {
+                    let call = input.get("toolCall").unwrap_or(&input);
+                    let name = ["/name", "/toolName", "/tool_name"]
+                        .iter()
+                        .find_map(|k| str_at(call, k))
+                        .unwrap_or("tool");
+                    let args = ["args", "arguments", "input", "tool_input"]
+                        .iter()
+                        .find_map(|k| call.get(*k));
+                    self.emit(Event::Tool {
+                        name: name.to_owned(),
+                        detail: args.map(compact).unwrap_or_default(),
+                    });
+                }
+                _ => {}
+            }
+            let _ = reply.send(String::new());
+            return;
+        }
         match event.as_str() {
             "SessionStart" => {
                 self.session = str_at(&input, "/session_id").map(str::to_owned);
@@ -764,16 +993,11 @@ impl Driver {
         } else {
             outcome
         };
-        let last = last.filter(|t| !t.trim().is_empty());
-        if let Some(l) = &last
-            && l.trim() != turn.text
-        {
-            // Its last words, not yet in the transcript when the turn ended.
-            self.emit(Event::Said {
-                text: l.trim().to_owned(),
-            });
-        }
-        let text = last.unwrap_or(turn.text);
+        // Its last words, which the turn's end carries (not said again on a line of their own).
+        let text = last
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().to_owned())
+            .unwrap_or(turn.text);
         if !turn.ours {
             self.emit(Event::Note {
                 text: "a turn typed in the terminal ended".into(),
@@ -877,6 +1101,23 @@ mod tests {
         assert_eq!(keep, Some(2));
         let (_, keep) = osc_7501(b"xx\x1b]75");
         assert_eq!(keep, Some(2));
+    }
+
+    #[test]
+    fn reads_agy_reports() {
+        let s = status_of(
+            "state=blocked:kind=permission:app=antigravity:msg=QXBwcm92ZSBCYXNoOiBybSAtZiBSRUFETUUubWQ=",
+        )
+        .expect("a status");
+        assert_eq!(s.state, "blocked");
+        assert_eq!(s.kind.as_deref(), Some("permission"));
+        assert_eq!(s.msg.as_deref(), Some("Approve Bash: rm -f README.md"));
+        assert_eq!(
+            dialog_request("Approve Bash: rm -f README.md"),
+            ("Bash".into(), "rm -f README.md".into())
+        );
+        assert_eq!(dialog_request("Trust this folder?").0, "permission");
+        assert_eq!(base64("ZG9uZQ"), Some(b"done".to_vec()));
     }
 
     #[test]
