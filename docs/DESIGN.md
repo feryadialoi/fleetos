@@ -1509,6 +1509,10 @@ PTY that fleetosd holds, joinable from any terminal.
   running `fleetos terminal-hook`, which acts only when `FLEETOS_TERMINAL` is set.
 - Not yet: codex, opencode and pi as terminal workers, attaching across the mesh, agy's token
   counts, and background commands (a terminal worker's turn ends without waiting for them).
+- A spawn may name the worker for its job: `--name "add receipt function"` (MCP `name`) gives
+  `claude.add-receipt-function`, at most 4 words of letters and digits, `-2` and on when the
+  name is held. The name is the worker's address (approve, attach, mail), so it is set once:
+  a later task keeps it. Without one it is `<kind>.<project>.w<n>` as before.
 - `fleetos events` showed approvals and task ends only, so a running worker looked silent:
   it now shows each task given, tool call, first line of what the agent said, steer and
   stall as well.

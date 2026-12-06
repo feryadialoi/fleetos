@@ -410,6 +410,39 @@ pub(super) struct SpawnParams {
     /// Run the CLI's own default model when the tier has none for this kind.
     #[serde(default)]
     allow_default_model: Option<bool>,
+    /// What it is for, in at most 4 words: it is named `<kind>.<words-joined-by-dashes>`
+    /// instead of `<kind>.<project>.w<n>`.
+    name: Option<String>,
+}
+
+/// The longest name a spawn may give, in words.
+const NAME_WORDS: usize = 4;
+
+/// `add receipt function` as a worker name's part: lowercase words of letters and digits,
+/// joined by dashes. Refused when it has none, or more than [`NAME_WORDS`].
+fn name_part(name: &str) -> Result<String, RpcError> {
+    let words: Vec<String> = name
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        .map(|w| {
+            w.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "name {name:?} has no letters or digits to name a worker by"
+        )));
+    }
+    if words.len() > NAME_WORDS {
+        return Err(RpcError::invalid_params(format!(
+            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS}",
+            words.len()
+        )));
+    }
+    Ok(words.join("-"))
 }
 
 #[derive(Deserialize)]
@@ -1374,6 +1407,7 @@ impl Daemon {
                 "{cwd} is not a directory"
             )));
         }
+        let named = p.name.as_deref().map(name_part).transpose()?;
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model,
@@ -1411,7 +1445,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
@@ -1470,6 +1504,7 @@ impl Daemon {
         worktree: bool,
         base: Option<String>,
         mode: Mode,
+        named: Option<String>,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1487,7 +1522,11 @@ impl Daemon {
         let mut n = 0u32;
         let name = loop {
             n += 1;
-            let name = format!("{kind}.{project}.w{n}");
+            let name = match (&named, n) {
+                (Some(part), 1) => format!("{kind}.{part}"),
+                (Some(part), n) => format!("{kind}.{part}-{n}"),
+                (None, n) => format!("{kind}.{project}.w{n}"),
+            };
             if self.reserve_name(&name, &lineage, root.as_deref())? {
                 break name;
             }
@@ -2379,6 +2418,7 @@ impl Daemon {
             false,
             None,
             mode,
+            None,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -3164,7 +3204,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -3473,6 +3513,15 @@ fn answer_note(allow: bool, note: Option<&str>, held: Option<&str>) -> Option<St
 mod tests {
 
     #[test]
+    fn a_spawn_name_is_at_most_four_words() {
+        assert_eq!(name_part("Add receipt function").unwrap(), "add-receipt-function");
+        assert_eq!(name_part("fix  the_login-bug!").unwrap(), "fix-the-login-bug");
+        assert!(name_part("one two three four five").is_err());
+        assert!(name_part(" -- ").is_err());
+    }
+
+
+    #[test]
     fn a_denied_held_request_tells_the_worker_the_rest_may_run() {
         let held = Some("matched hold rule: cmd:git push *");
         let n = answer_note(false, None, held).expect("note");
@@ -3657,6 +3706,7 @@ mod tests {
             worktree,
             None,
             Mode::default(),
+            None,
         )
             .map(|w| w.name)
     }

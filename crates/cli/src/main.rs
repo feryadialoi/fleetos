@@ -148,6 +148,10 @@ enum Cmd {
         /// Do not open a pane that shows a terminal worker (one opens in Rex or tmux).
         #[arg(long)]
         no_pane: bool,
+        /// What it is for, in at most 4 words: "add receipt function" names it
+        /// claude.add-receipt-function.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -553,6 +557,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             no_hold,
             allow_default_model,
             no_pane,
+            name,
         } => {
             let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
             let hold = no_hold.then_some(false);
@@ -563,7 +568,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true) });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name });
             let mut spawned = Client::new(paths).call("spawn", p).await;
             if let Ok(v) = &mut spawned {
                 show(v, no_pane);

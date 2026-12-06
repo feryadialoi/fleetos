@@ -275,6 +275,7 @@ From the terminal, as the human supervisor:
 
 ```sh
 fleetos spawn --kind pi --tier fast --worktree --base origin/dev   # -> pi.myproject.w1
+fleetos spawn --kind claude --name "add receipt function"   # -> claude.add-receipt-function
 fleetos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
 fleetos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in its directory
 fleetos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
