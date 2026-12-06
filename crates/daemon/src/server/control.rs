@@ -3514,8 +3514,8 @@ mod tests {
 
     #[test]
     fn a_spawn_name_is_at_most_four_words() {
-        assert_eq!(name_part("Add receipt function").unwrap(), "add-receipt-function");
-        assert_eq!(name_part("fix  the_login-bug!").unwrap(), "fix-the-login-bug");
+        assert_eq!(name_part("Add receipt function").ok().as_deref(), Some("add-receipt-function"));
+        assert_eq!(name_part("fix  the_login-bug!").ok().as_deref(), Some("fix-the-login-bug"));
         assert!(name_part("one two three four five").is_err());
         assert!(name_part(" -- ").is_err());
     }
