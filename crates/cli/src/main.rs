@@ -1,4 +1,4 @@
-//! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
+//! The `fleetos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
 mod bench;
 mod events;
@@ -11,19 +11,19 @@ mod update;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use comos_daemon::{Client, Paths};
-use comos_proto::{Address, AgentKind};
+use fleetos_daemon::{Client, Paths};
+use fleetos_proto::{Address, AgentKind};
 use serde_json::{Value, json};
 
-/// The release version CI stamps in through `COMOS_VERSION`, else the crate's.
-const VERSION: &str = match option_env!("COMOS_VERSION") {
+/// The release version CI stamps in through `FLEETOS_VERSION`, else the crate's.
+const VERSION: &str = match option_env!("FLEETOS_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
 
 #[derive(Parser)]
 #[command(
-    name = "comos",
+    name = "fleetos",
     version = VERSION,
     about = "Messaging, orchestration and control mesh for coding agents"
 )]
@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run comosd in the foreground. `comos mcp` starts it on demand.
+    /// Run fleetosd in the foreground. `fleetos mcp` starts it on demand.
     Daemon {
         /// Exit cleanly after this many seconds with no connections, live workers, or running
         /// wakes (0 disables). Omit when running by hand or under a service manager.
@@ -46,7 +46,7 @@ enum Cmd {
         /// Which agent runs this server.
         #[arg(long)]
         kind: AgentKind,
-        /// Project name for endpoint names; defaults to $COMOS_PROJECT, then the cwd's basename.
+        /// Project name for endpoint names; defaults to $FLEETOS_PROJECT, then the cwd's basename.
         #[arg(long)]
         project: Option<String>,
     },
@@ -76,7 +76,7 @@ enum Cmd {
     /// This machine's mesh fingerprint and the paired hosts.
     Hosts,
     /// Pair a host: trust its fingerprint and call it LABEL in addresses (pi@@LABEL).
-    /// Run it on both machines, each with the other's fingerprint from `comos hosts`.
+    /// Run it on both machines, each with the other's fingerprint from `fleetos hosts`.
     Pair {
         label: String,
         fingerprint: String,
@@ -145,7 +145,7 @@ enum Cmd {
         #[arg(long)]
         allow_default_model: bool,
     },
-    /// Print this worker's provider and model, from COMOS_PROVIDER and COMOS_MODEL.
+    /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
     /// Give a worker (<worker>@<host> on a paired host) a task.
     Dispatch {
@@ -309,7 +309,7 @@ enum Cmd {
         #[arg(long, value_name = "DUR")]
         older_than: Option<String>,
     },
-    /// Update ComOS and restart the daemon when it is safe.
+    /// Update FleetOS and restart the daemon when it is safe.
     Update {
         /// Run <checkout>/install.sh instead of downloading install.sh.
         #[arg(long, value_name = "CHECKOUT")]
@@ -321,7 +321,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Developer measurement on a temp home: ask to reply round trip between two `comos mcp`
+    /// Developer measurement on a temp home: ask to reply round trip between two `fleetos mcp`
     /// processes, and the bytes of each tool result and of tools/list.
     Bench {
         #[arg(long, default_value_t = 200)]
@@ -334,7 +334,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// List the agent kinds ComOS knows.
+    /// List the agent kinds FleetOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
     Parse { address: String },
@@ -353,8 +353,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Cmd::Remark => match remark(
-            std::env::var("COMOS_PROVIDER").ok().as_deref(),
-            std::env::var("COMOS_MODEL").ok().as_deref(),
+            std::env::var("FLEETOS_PROVIDER").ok().as_deref(),
+            std::env::var("FLEETOS_MODEL").ok().as_deref(),
         ) {
             Ok(line) => {
                 println!("{line}");
@@ -377,7 +377,7 @@ fn main() -> ExitCode {
             keep,
             tail,
         } => run::run(command, keep, tail),
-        // Uses its own temp home, never $COMOS_HOME.
+        // Uses its own temp home, never $FLEETOS_HOME.
         Cmd::Bench { rounds, wake, json } => match tokio::runtime::Runtime::new() {
             Ok(rt) => rt.block_on(bench::run(rounds, wake, json)),
             Err(e) => fail(e),
@@ -399,29 +399,29 @@ fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
     }
 }
 
-/// Who the control commands act as: the worker whose shell or tool this is, which comosd
-/// marks with `COMOS_WORKER`, else the human. A worker so keeps its own limits and may do only
+/// Who the control commands act as: the worker whose shell or tool this is, which fleetosd
+/// marks with `FLEETOS_WORKER`, else the human. A worker so keeps its own limits and may do only
 /// what its MCP tools may (DESIGN.md section 10).
 fn caller() -> String {
-    std::env::var("COMOS_WORKER")
+    std::env::var("FLEETOS_WORKER")
         .ok()
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| "human".into())
 }
 
-/// `remark: (<provider> - <model>)`, or an error outside a worker, where comosd sets neither.
+/// `remark: (<provider> - <model>)`, or an error outside a worker, where fleetosd sets neither.
 fn remark(provider: Option<&str>, model: Option<&str>) -> Result<String, &'static str> {
     match (
         provider.filter(|v| !v.is_empty()),
         model.filter(|v| !v.is_empty()),
     ) {
         (Some(p), Some(m)) => Ok(format!("remark: ({p} - {m})")),
-        _ => Err("COMOS_PROVIDER and COMOS_MODEL are not set: not running inside a comos worker"),
+        _ => Err("FLEETOS_PROVIDER and FLEETOS_MODEL are not set: not running inside a fleetos worker"),
     }
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {
-    eprintln!("comos: {e}");
+    eprintln!("fleetos: {e}");
     ExitCode::FAILURE
 }
 
@@ -433,7 +433,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
     match cmd {
         Cmd::Daemon { idle_exit } => {
             let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
-            match comos_daemon::serve_in(zone, paths, idle_exit).await {
+            match fleetos_daemon::serve_in(zone, paths, idle_exit).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             }
@@ -442,7 +442,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             let cwd = std::env::current_dir().ok();
             let project = project
                 .or_else(|| {
-                    std::env::var("COMOS_PROJECT")
+                    std::env::var("FLEETOS_PROJECT")
                         .ok()
                         .filter(|p| !p.is_empty())
                 })
@@ -456,31 +456,31 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 Ok(e) => e,
                 Err(e) => return fail(e),
             };
-            let worker = std::env::var("COMOS_WORKER")
+            let worker = std::env::var("FLEETOS_WORKER")
                 .ok()
                 .filter(|w| !w.is_empty());
-            let cfg = comos_mcp::Config {
+            let cfg = fleetos_mcp::Config {
                 kind,
                 paths,
                 exe,
                 project,
-                session: std::env::var("COMOS_SESSION")
+                session: std::env::var("FLEETOS_SESSION")
                     .ok()
                     .filter(|s| !s.is_empty()),
                 cwd: cwd.map(|c| c.display().to_string()),
-                endpoint: std::env::var("COMOS_ENDPOINT")
+                endpoint: std::env::var("FLEETOS_ENDPOINT")
                     .ok()
                     .filter(|s| !s.is_empty())
-                    // A server the agent starts from its own config gets no name from comosd,
+                    // A server the agent starts from its own config gets no name from fleetosd,
                     // but in a worker it inherits the worker's.
                     .or_else(|| worker.clone()),
                 worker: worker.is_some(),
-                hops: std::env::var("COMOS_HOPS")
+                hops: std::env::var("FLEETOS_HOPS")
                     .ok()
                     .and_then(|h| h.parse().ok())
                     .unwrap_or(0),
             };
-            match comos_mcp::serve(cfg).await {
+            match fleetos_mcp::serve(cfg).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             }
@@ -779,12 +779,12 @@ fn print_result(v: &Value) {
 
 async fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    comos_daemon::ensure_running(paths, &exe)
+    fleetos_daemon::ensure_running(paths, &exe)
         .await
         .map_err(|e| e.to_string())
 }
 
-fn print(r: Result<Value, comos_daemon::client::ClientError>) -> ExitCode {
+fn print(r: Result<Value, fleetos_daemon::client::ClientError>) -> ExitCode {
     match r {
         Ok(v) => {
             println!(

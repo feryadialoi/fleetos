@@ -1,5 +1,5 @@
 //! Idle exit for auto-started daemons (DESIGN.md section 9.8).
-//! Real `comos daemon` processes, real unix sockets, real shell scripts, no mocks.
+//! Real `fleetos daemon` processes, real unix sockets, real shell scripts, no mocks.
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths, Presence};
+use fleetos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
 struct ChildGuard(Child);
@@ -24,7 +24,7 @@ impl Drop for ChildGuard {
 }
 
 fn daemon_holds_lock(home: &Path) -> bool {
-    let lock_path = home.join("comosd.lock");
+    let lock_path = home.join("fleetosd.lock");
     let Ok(file) = File::options().write(true).open(&lock_path) else {
         return false;
     };
@@ -32,18 +32,18 @@ fn daemon_holds_lock(home: &Path) -> bool {
 }
 
 fn spawn_daemon(home: &Path, idle_exit: Option<u64>) -> ChildGuard {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
     cmd.arg("daemon");
     if let Some(secs) = idle_exit {
         cmd.arg("--idle-exit").arg(secs.to_string());
     }
     let child = cmd
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn comos daemon");
+        .expect("spawn fleetos daemon");
     ChildGuard(child)
 }
 
@@ -118,7 +118,7 @@ async fn daemon_without_flag_stays_up() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
-    // Even with a short idle_exit_s in config.toml, a direct `comos daemon` never exits on idle.
+    // Even with a short idle_exit_s in config.toml, a direct `fleetos daemon` never exits on idle.
     std::fs::write(
         home.join("config.toml"),
         "[daemon]\nidle_exit_s = 1\n[wake]\nenabled = false\n",
@@ -161,8 +161,8 @@ async fn auto_started_daemon_uses_config_idle_exit_s() {
 
     let _guard = common::DaemonGuard::new(&home);
     let paths = Paths::new(&home);
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    comos_daemon::ensure_running(&paths, exe)
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    fleetos_daemon::ensure_running(&paths, exe)
         .await
         .expect("ensure_running");
     let client = Client::new(paths.clone());

@@ -1,29 +1,29 @@
-//! `comos update`: bring this machine's ComOS up to date and restart comosd safely.
+//! `fleetos update`: bring this machine's FleetOS up to date and restart fleetosd safely.
 //!
 //! Install first by re-running `install.sh` (downloaded, or `<checkout>/install.sh` with
 //! `--from`); if that fails, stop and report its exit status, restart nothing. Then restart
 //! the daemon only when it is safe: never with no daemon running, never while a worker is
 //! busy, awaiting approval or checking unless `--force`, through `systemctl --user restart
-//! comosd` when a `comosd` user unit is active (Linux), else SIGTERM the pid in
-//! `<COMOS_HOME>/comosd.lock`, wait for it to go, and start it again with
-//! [`comos_daemon::ensure_running`], the same call `comos mcp` uses, so the mesh reconnects
+//! fleetosd` when a `fleetosd` user unit is active (Linux), else SIGTERM the pid in
+//! `<FLEETOS_HOME>/fleetosd.lock`, wait for it to go, and start it again with
+//! [`fleetos_daemon::ensure_running`], the same call `fleetos mcp` uses, so the mesh reconnects
 //! at once. The restart decision itself is the pure [`restart_action`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
 /// The installer fetched when no `--from` checkout is given.
-pub const INSTALL_URL: &str = "https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh";
+pub const INSTALL_URL: &str = "https://raw.githubusercontent.com/feryadialoi/fleetos/main/install.sh";
 
-/// Worker states that mean a task is in flight; restarting comosd would lose it.
+/// Worker states that mean a task is in flight; restarting fleetosd would lose it.
 pub const BUSY_STATES: [&str; 3] = ["busy", "awaiting_approval", "checking"];
 
-/// Longest `comos update` waits for the old comosd to go after SIGTERM, before starting again.
+/// Longest `fleetos update` waits for the old fleetosd to go after SIGTERM, before starting again.
 const WAIT_GONE: Duration = Duration::from_secs(30);
 
 /// One worker's name and state, as the daemon `status` method reports it.
@@ -33,7 +33,7 @@ pub struct WorkerState {
     pub state: String,
 }
 
-/// What `comos update` should do to comosd. Pure output of [`restart_action`].
+/// What `fleetos update` should do to fleetosd. Pure output of [`restart_action`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartAction {
     /// No daemon answers; there is nothing to restart.
@@ -41,15 +41,15 @@ pub enum RestartAction {
     /// Workers are busy, awaiting approval or checking; do not restart without `--force`.
     /// Carries the names of those workers.
     Busy(Vec<String>),
-    /// Restart the systemd user unit `comosd`.
+    /// Restart the systemd user unit `fleetosd`.
     Systemd,
-    /// Send SIGTERM to comosd and start it again with `ensure_running`.
+    /// Send SIGTERM to fleetosd and start it again with `ensure_running`.
     Manual,
 }
 
 /// The restart decision, pure. `worker_states` are the daemon's workers (name + state);
 /// `daemon_answers` whether `ping` succeeds; `force` is `--force`; `systemd_managed` whether a
-/// systemd user unit named `comosd` is active.
+/// systemd user unit named `fleetosd` is active.
 pub fn restart_action(
     worker_states: &[WorkerState],
     daemon_answers: bool,
@@ -76,7 +76,7 @@ pub fn restart_action(
     }
 }
 
-/// `comos update` arguments.
+/// `fleetos update` arguments.
 #[derive(Debug, Default, Clone)]
 pub struct UpdateOpts {
     /// Build and install from this checkout's `install.sh` instead of downloading it.
@@ -87,7 +87,7 @@ pub struct UpdateOpts {
     pub force: bool,
 }
 
-/// Run `comos update`.
+/// Run `fleetos update`.
 pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
     // Capture the executable path before `install.sh` may replace it on disk (on Linux,
     // `/proc/self/exe` gains a ` (deleted)` suffix once the old binary is unlinked).
@@ -99,7 +99,7 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
         Some(checkout) => {
             let script = checkout.join("install.sh");
             if !script.is_file() {
-                eprintln!("comos update: no install.sh in {}", checkout.display());
+                eprintln!("fleetos update: no install.sh in {}", checkout.display());
                 return ExitCode::FAILURE;
             }
             script
@@ -107,8 +107,8 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
         None => {
             if !command_exists("curl") {
                 eprintln!(
-                    "comos update: curl is required to download {INSTALL_URL}; \
-                     install curl, or use `comos update --from <checkout>`"
+                    "fleetos update: curl is required to download {INSTALL_URL}; \
+                     install curl, or use `fleetos update --from <checkout>`"
                 );
                 return ExitCode::FAILURE;
             }
@@ -118,7 +118,7 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
                     tmp_script.clone()
                 }
                 Err(e) => {
-                    eprintln!("comos update: {e}");
+                    eprintln!("fleetos update: {e}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -136,10 +136,10 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
             match e.code {
                 Some(code) => {
                     eprintln!(
-                        "comos update: install.sh failed (exit status {code}); not restarting"
+                        "fleetos update: install.sh failed (exit status {code}); not restarting"
                     )
                 }
-                None => eprintln!("comos update: install.sh failed ({e}); not restarting"),
+                None => eprintln!("fleetos update: install.sh failed ({e}); not restarting"),
             }
             return match e.code {
                 Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
@@ -156,12 +156,12 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
             Ok(w) => (true, w),
             Err(e) if opts.force => {
                 eprintln!(
-                    "comos update: warning: could not read worker status ({e}); continuing with --force"
+                    "fleetos update: warning: could not read worker status ({e}); continuing with --force"
                 );
                 (true, Vec::new())
             }
             Err(e) => {
-                eprintln!("comos update: could not read worker status ({e}); not restarting");
+                eprintln!("fleetos update: could not read worker status ({e}); not restarting");
                 return ExitCode::FAILURE;
             }
         },
@@ -170,11 +170,11 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
 
     match restart_action(&workers, daemon_answers, opts.force, systemd_managed) {
         RestartAction::NoDaemon => {
-            println!("comos updated; no daemon running; nothing to restart");
+            println!("fleetos updated; no daemon running; nothing to restart");
             ExitCode::SUCCESS
         }
         RestartAction::Busy(busy) => {
-            println!("comos update: not restarting the daemon; busy workers:");
+            println!("fleetos update: not restarting the daemon; busy workers:");
             for name in &busy {
                 let state = workers
                     .iter()
@@ -184,11 +184,11 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
                 println!("  {name} ({state})");
             }
             println!(
-                "comos update: `comos update --force` restarts anyway; a running task then fails, while idle workers resume after the restart"
+                "fleetos update: `fleetos update --force` restarts anyway; a running task then fails, while idle workers resume after the restart"
             );
             let noun = if busy.len() == 1 { "worker" } else { "workers" };
             println!(
-                "comos updated; daemon not restarted ({} {noun} busy)",
+                "fleetos updated; daemon not restarted ({} {noun} busy)",
                 busy.len()
             );
             ExitCode::SUCCESS
@@ -198,7 +198,7 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
             let exe = match exe {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("comos update: cannot find this binary to restart comosd: {e}");
+                    eprintln!("fleetos update: cannot find this binary to restart fleetosd: {e}");
                     return ExitCode::FAILURE;
                 }
             };
@@ -244,7 +244,7 @@ fn run_install(script: &Path, no_agents: bool) -> Result<(), InstallError> {
 
 /// `curl -fsSL <INSTALL_URL>` into a temp file. The caller removes it.
 fn download_install_script() -> Result<PathBuf, String> {
-    let tmp = std::env::temp_dir().join(format!("comos-install-{}.sh", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("fleetos-install-{}.sh", std::process::id()));
     let status = Command::new("curl")
         .args(["-fsSL", INSTALL_URL, "-o"])
         .arg(&tmp)
@@ -270,41 +270,41 @@ fn command_exists(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Whether a systemd user unit named `comosd` is active. Only on Linux.
+/// Whether a systemd user unit named `fleetosd` is active. Only on Linux.
 fn systemd_managed() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
     Command::new("systemctl")
-        .args(["--user", "is-active", "comosd"])
+        .args(["--user", "is-active", "fleetosd"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
 
-/// Restart through `systemctl --user restart comosd`, then report the pid change.
+/// Restart through `systemctl --user restart fleetosd`, then report the pid change.
 async fn restart_systemd(paths: &Paths, client: &Client) -> ExitCode {
     let pid_before = read_pid(&paths.lock());
     let status = Command::new("systemctl")
-        .args(["--user", "restart", "comosd"])
+        .args(["--user", "restart", "fleetosd"])
         .status();
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
             eprintln!(
-                "comos update: systemctl --user restart comosd failed (exit status {})",
+                "fleetos update: systemctl --user restart fleetosd failed (exit status {})",
                 s.code().unwrap_or(1)
             );
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("comos update: cannot run systemctl: {e}");
+            eprintln!("fleetos update: cannot run systemctl: {e}");
             return ExitCode::FAILURE;
         }
     }
     if !wait_answering(client).await {
-        eprintln!("comos update: comosd did not answer ping after systemctl restart");
+        eprintln!("fleetos update: fleetosd did not answer ping after systemctl restart");
         return ExitCode::FAILURE;
     }
     closing_restarted(paths, client, pid_before).await
@@ -316,7 +316,7 @@ async fn restart_manual(paths: &Paths, client: &Client, exe: &Path) -> ExitCode 
         Some(pid) => pid,
         None => {
             eprintln!(
-                "comos update: no pid in {}; cannot restart",
+                "fleetos update: no pid in {}; cannot restart",
                 paths.lock().display()
             );
             return ExitCode::FAILURE;
@@ -324,23 +324,23 @@ async fn restart_manual(paths: &Paths, client: &Client, exe: &Path) -> ExitCode 
     };
 
     if let Err(e) = send_sigterm(pid_before) {
-        eprintln!("comos update: cannot signal comosd pid {pid_before}: {e}");
+        eprintln!("fleetos update: cannot signal fleetosd pid {pid_before}: {e}");
         return ExitCode::FAILURE;
     }
     if let Err(e) = wait_gone(paths, client, pid_before).await {
-        eprintln!("comos update: {e}");
+        eprintln!("fleetos update: {e}");
         return ExitCode::FAILURE;
     }
 
-    // Start it again with the same call `comos mcp` uses, so the mesh reconnects at once.
-    if let Err(e) = comos_daemon::ensure_running(paths, exe).await {
-        eprintln!("comos update: cannot restart comosd: {e}");
+    // Start it again with the same call `fleetos mcp` uses, so the mesh reconnects at once.
+    if let Err(e) = fleetos_daemon::ensure_running(paths, exe).await {
+        eprintln!("fleetos update: cannot restart fleetosd: {e}");
         return ExitCode::FAILURE;
     }
     closing_restarted(paths, client, Some(pid_before)).await
 }
 
-/// One closing line: `comos updated; daemon restarted (pid X -> Y); N workers resumed`.
+/// One closing line: `fleetos updated; daemon restarted (pid X -> Y); N workers resumed`.
 async fn closing_restarted(paths: &Paths, client: &Client, pid_before: Option<u32>) -> ExitCode {
     let pid_after = read_pid(&paths.lock());
     let resumed = resumed_workers(client).await;
@@ -351,11 +351,11 @@ async fn closing_restarted(paths: &Paths, client: &Client, pid_before: Option<u3
         .map(|p| p.to_string())
         .unwrap_or_else(|| "?".to_string());
     let noun = if resumed == 1 { "worker" } else { "workers" };
-    println!("comos updated; daemon restarted (pid {before} -> {after}); {resumed} {noun} resumed");
+    println!("fleetos updated; daemon restarted (pid {before} -> {after}); {resumed} {noun} resumed");
     ExitCode::SUCCESS
 }
 
-/// Workers comosd has after a restart, excluding exited ones.
+/// Workers fleetosd has after a restart, excluding exited ones.
 async fn resumed_workers(client: &Client) -> usize {
     worker_states(client)
         .await
@@ -395,7 +395,7 @@ async fn wait_answering(client: &Client) -> bool {
     }
 }
 
-/// Wait until comosd pid `old` is gone, up to [`WAIT_GONE`]. A pid left as a zombie counts as
+/// Wait until fleetosd pid `old` is gone, up to [`WAIT_GONE`]. A pid left as a zombie counts as
 /// gone, and so does the socket answering ping from a new pid.
 async fn wait_gone(paths: &Paths, client: &Client, old: u32) -> Result<(), String> {
     let start = Instant::now();
@@ -403,7 +403,7 @@ async fn wait_gone(paths: &Paths, client: &Client, old: u32) -> Result<(), Strin
         if !process_alive(old) {
             return Ok(());
         }
-        // The old pid may linger as a zombie of an older `comos mcp`; a new daemon answering
+        // The old pid may linger as a zombie of an older `fleetos mcp`; a new daemon answering
         // ping from a different pid means it has already been restarted.
         if client.call("ping", Value::Null).await.is_ok()
             && read_pid(&paths.lock()).is_some_and(|pid| pid != old)
@@ -412,7 +412,7 @@ async fn wait_gone(paths: &Paths, client: &Client, old: u32) -> Result<(), Strin
         }
         if start.elapsed() >= WAIT_GONE {
             return Err(format!(
-                "comosd pid {old} did not exit within {}s",
+                "fleetosd pid {old} did not exit within {}s",
                 WAIT_GONE.as_secs()
             ));
         }
@@ -461,7 +461,7 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// The pid comosd wrote into `<COMOS_HOME>/comosd.lock`.
+/// The pid fleetosd wrote into `<FLEETOS_HOME>/fleetosd.lock`.
 fn read_pid(lock: &Path) -> Option<u32> {
     std::fs::read_to_string(lock).ok()?.trim().parse().ok()
 }

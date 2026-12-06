@@ -1,6 +1,6 @@
 //! A session stays registered across a daemon restart without a tool call (DESIGN.md section 8:
 //! an idle session must stay visible to peers and to its own hooks). Real daemon, real
-//! `comos mcp`, no mocks.
+//! `fleetos mcp`, no mocks.
 
 mod common;
 
@@ -12,11 +12,11 @@ use common::{DaemonGuard, Mcp, stop_daemon};
 use serde_json::{Value, json};
 
 fn live(home: &Path, name: &str) -> bool {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .arg("peers")
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         .output()
-        .expect("comos peers");
+        .expect("fleetos peers");
     let peers: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     peers
         .as_array()
@@ -24,7 +24,7 @@ fn live(home: &Path, name: &str) -> bool {
 }
 
 fn daemon_pid(home: &Path) -> String {
-    std::fs::read_to_string(home.join("comosd.lock"))
+    std::fs::read_to_string(home.join("fleetosd.lock"))
         .unwrap_or_default()
         .trim()
         .to_owned()
@@ -39,7 +39,7 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     let _guard = DaemonGuard::new(&home);
 
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
-    let name = a.tool("comos_whoami", json!({}))["name"].clone();
+    let name = a.tool("fleetos_whoami", json!({}))["name"].clone();
     assert_eq!(name, json!("claude.p.1"));
     let first = daemon_pid(&home);
 

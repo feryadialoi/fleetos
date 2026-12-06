@@ -1,4 +1,4 @@
-//! What `comos top` knows and where the user is in it: the daemon's answers, the history built
+//! What `fleetos top` knows and where the user is in it: the daemon's answers, the history built
 //! from its events, the supervision tree with its rollups, and keys as state changes. No IO.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -63,7 +63,7 @@ pub struct WorkerRow {
     #[serde(default)]
     pub root: String,
     pub state: String,
-    /// Stopped by `comos_kill`: never shown. A daemon older than the field says nothing.
+    /// Stopped by `fleetos_kill`: never shown. A daemon older than the field says nothing.
     #[serde(default)]
     pub killed: bool,
     pub current_task: Option<String>,

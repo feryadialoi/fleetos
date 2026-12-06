@@ -51,7 +51,7 @@ impl Pi {
 
     fn send(&mut self, mut v: Value, out: &mut Out) {
         self.next += 1;
-        v["id"] = json!(format!("comos-{}", self.next));
+        v["id"] = json!(format!("fleetos-{}", self.next));
         out.write(v);
     }
 
@@ -80,7 +80,7 @@ impl Protocol for Pi {
             a.extend(["--model".to_owned(), m]);
         }
         if self.mcp {
-            // comos comes from ~/.pi/agent/mcp.json; pi settings may switch MCP off.
+            // fleetos comes from ~/.pi/agent/mcp.json; pi settings may switch MCP off.
             a.extend(["-e".to_owned(), "builtin:mcp".to_owned()]);
         }
         if !self.mcp_off.is_empty() {
@@ -220,7 +220,7 @@ impl Protocol for Pi {
 mod tests {
     use super::*;
     use crate::tests::{Step, captured, run, spec, usage, usages};
-    use comos_proto::AgentKind;
+    use fleetos_proto::AgentKind;
 
     #[test]
     fn prompt_steer_abort() {

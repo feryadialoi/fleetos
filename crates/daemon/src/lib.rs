@@ -1,6 +1,6 @@
-//! comosd: the per-machine daemon (DESIGN.md sections 3, 6 and 12) and the client that reaches it.
+//! fleetosd: the per-machine daemon (DESIGN.md sections 3, 6 and 12) and the client that reaches it.
 //!
-//! Wire: JSON-RPC 2.0, one JSON object per line, over `$COMOS_HOME/comosd.sock`.
+//! Wire: JSON-RPC 2.0, one JSON object per line, over `$FLEETOS_HOME/fleetosd.sock`.
 //! A connection that calls `register` holds that endpoint live until it closes.
 //! Every other call names its caller with the `as` param.
 

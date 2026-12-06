@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths, Presence};
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
 use common::{DaemonGuard, Mcp};
@@ -19,7 +19,7 @@ use common::{DaemonGuard, Mcp};
 /// A worker that serves any number of turns, each using 1234 tokens. A prompt with
 /// `please-hold` runs until it is steered or aborted, one with `please-quit` ends the process,
 /// one with `please-linger` runs likewise and takes a second to end once told to, and one with
-/// `please-run` first runs the shell script `run-$COMOS_WORKER` beside this one,
+/// `please-run` first runs the shell script `run-$FLEETOS_WORKER` beside this one,
 /// as an agent runs its shell tool: in a child of the worker process, with its environment.
 const WORKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
@@ -40,7 +40,7 @@ while read -r line; do
         *please-hold*) ;;
         *please-linger*) linger=1 ;;
         *please-run*)
-          run="$(dirname "$0")/run-$COMOS_WORKER"
+          run="$(dirname "$0")/run-$FLEETOS_WORKER"
           sh "$run" </dev/null >"$run.out" 2>&1
           echo $? >"$run.code"
           end_turn ;;
@@ -54,7 +54,7 @@ done
 const ASKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
 say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push origin main"}}}'
@@ -117,9 +117,9 @@ impl Daemon {
     }
 
     fn run(&self) {
-        let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+        let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
         self.rt
-            .block_on(comos_daemon::ensure_running(&Paths::new(&self.home), exe))
+            .block_on(fleetos_daemon::ensure_running(&Paths::new(&self.home), exe))
             .expect("start daemon");
     }
 
@@ -165,7 +165,7 @@ impl Daemon {
         self.refused("spawn", self.spawn_params(caller))
     }
 
-    /// Make a worker's name a live endpoint, as its own `comos mcp` would, so it can
+    /// Make a worker's name a live endpoint, as its own `fleetos mcp` would, so it can
     /// supervise. The script has no MCP server.
     fn register(&self, worker: &str) -> Presence {
         let project = worker.split('.').nth(1).expect("project in the name");
@@ -227,13 +227,13 @@ impl Daemon {
     }
 
     /// Run `script` in the shell of `worker`, a [`WORKER`], during a turn of its own. In it
-    /// `comos` is the binary under test, with only the environment the worker gives its
-    /// shell: nothing here sets `COMOS_HOME` or `COMOS_WORKER`. Returns its exit status and
+    /// `fleetos` is the binary under test, with only the environment the worker gives its
+    /// shell: nothing here sets `FLEETOS_HOME` or `FLEETOS_WORKER`. Returns its exit status and
     /// output.
     fn shell(&self, worker: &str, script: &str) -> (bool, String) {
         let run = self.dir.path().join(format!("run-{worker}"));
-        let bin = env!("CARGO_BIN_EXE_comos");
-        std::fs::write(&run, format!("comos() {{ '{bin}' \"$@\"; }}\n{script}\n"))
+        let bin = env!("CARGO_BIN_EXE_fleetos");
+        std::fs::write(&run, format!("fleetos() {{ '{bin}' \"$@\"; }}\n{script}\n"))
             .expect("write the shell script");
         let task = self.dispatch(worker, "please-run");
         self.until_task(&task, "done");
@@ -431,7 +431,7 @@ fn a_refused_worktree_spawn_leaves_nothing_behind() {
     std::fs::create_dir_all(&repo).expect("repo");
     git(&repo, &["init", "-q", "-b", "scratch"]);
     for (key, value) in [
-        ("user.name", "comos test"),
+        ("user.name", "fleetos test"),
         ("user.email", "test@example.invalid"),
         ("commit.gpgsign", "false"),
     ] {
@@ -446,10 +446,10 @@ fn a_refused_worktree_spawn_leaves_nothing_behind() {
     let untouched = || {
         let branches = git(
             &repo,
-            &["branch", "--list", "comos/*", "--format=%(refname:short)"],
+            &["branch", "--list", "fleetos/*", "--format=%(refname:short)"],
         );
-        assert_eq!(branches, "comos/pi.repo.w1");
-        let trees = std::fs::read_dir(repo.join(".comos/worktrees"))
+        assert_eq!(branches, "fleetos/pi.repo.w1");
+        let trees = std::fs::read_dir(repo.join(".fleetos/worktrees"))
             .expect("worktrees")
             .count();
         assert_eq!(trees, 1);
@@ -554,23 +554,23 @@ fn a_resumed_workers_token_total_survives_a_daemon_restart() {
     assert_eq!(d.status(&worker)["usage"], total);
     // A worker that has had no turn has no usage, as before the restart.
     assert_eq!(d.status(&idle)["usage"], json!(null));
-    let comos = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let fleetos = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .args(args)
-            .env("COMOS_HOME", &d.home)
+            .env("FLEETOS_HOME", &d.home)
             .env("COLUMNS", "100")
-            .env_remove("COMOS_WORKER")
+            .env_remove("FLEETOS_WORKER")
             .output()
-            .expect("run comos");
+            .expect("run fleetos");
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let status: Value = serde_json::from_str(&comos(&["status"])).expect("status as JSON");
+    let status: Value = serde_json::from_str(&fleetos(&["status"])).expect("status as JSON");
     let of_worker = status.as_array().and_then(|all| {
         all.iter().find(|w| w["name"] == json!(worker))
     });
     assert_eq!(of_worker.expect("the worker")["usage"], total);
-    let frame = comos(&["top", "--once"]);
+    let frame = fleetos(&["top", "--once"]);
     assert!(frame.contains("2 of 10 workers · 0 waiting on you · 2.5k tokens"), "{frame}");
 
     // The next turn adds to the restored total.
@@ -639,10 +639,10 @@ fn a_handover_spawns_at_the_depth_of_the_old_worker_and_counts_like_any_spawn() 
 fn the_mcp_tools_pass_a_refusal_through() {
     let d = Daemon::start("max_workers_per_supervisor = 1\n");
     let mut supervisor = Mcp::start(&d.home, "claude", "home", &d.cwd);
-    supervisor.tool("comos_spawn", json!({ "kind": "pi" }));
+    supervisor.tool("fleetos_spawn", json!({ "kind": "pi" }));
     let answer = supervisor.request(
         "tools/call",
-        json!({ "name": "comos_spawn", "arguments": { "kind": "pi" } }),
+        json!({ "name": "fleetos_spawn", "arguments": { "kind": "pi" } }),
     );
     assert_eq!(answer["isError"], json!(true), "{answer}");
     let said = answer["content"][0]["text"].as_str().unwrap_or("");
@@ -663,13 +663,13 @@ fn top_shows_depth_full_the_machine_limit_and_the_budget() {
     d.turn(&helper);
 
     let frame = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .args(["top", "--once"])
             .args(args)
-            .env("COMOS_HOME", &d.home)
+            .env("FLEETOS_HOME", &d.home)
             .env("COLUMNS", "100")
             .output()
-            .expect("comos top");
+            .expect("fleetos top");
         assert!(out.status.success(), "{out:?}");
         let frame = String::from_utf8_lossy(&out.stdout).into_owned();
         println!("{frame}");
@@ -730,12 +730,12 @@ fn top_shows_depth_full_the_machine_limit_and_the_budget() {
 #[test]
 fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let d = Daemon::start("max_depth = 2\n");
-    // No worker here has `comos mcp`, so none is a registered endpoint.
+    // No worker here has `fleetos mcp`, so none is a registered endpoint.
     let root = d.session();
     let lead = d.spawn(&root.name);
 
     // A spawn from its shell is its own child, not a root under the human.
-    let spawned = d.shell_json(&lead, "comos spawn --kind pi");
+    let spawned = d.shell_json(&lead, "fleetos spawn --kind pi");
     let child = name_of(&spawned["name"]);
     let status = d.status(&child);
     assert_eq!(status["supervisor"], json!(lead), "{status}");
@@ -743,14 +743,14 @@ fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     assert_eq!(status["root"], json!("claude.home.1"), "{status}");
 
     // At the depth limit the shell is refused like the MCP tools.
-    let said = d.shell_refused(&child, "comos spawn --kind pi");
+    let said = d.shell_refused(&child, "fleetos spawn --kind pi");
     let chain = format!("claude.home.1 > {lead} > {child} > new worker");
     assert!(said.contains("depth_limit: "), "{said}");
     assert!(said.contains(&chain), "{said}");
     assert_eq!(d.workers(), 2);
 
     // It controls its own workers, and only those.
-    let task = d.shell_json(&lead, &format!("comos dispatch {child} work"));
+    let task = d.shell_json(&lead, &format!("fleetos dispatch {child} work"));
     let task = name_of(&task["task"]);
     d.until_task(&task, "done");
     assert_eq!(d.task(&task)["supervisor"], json!(lead));
@@ -758,11 +758,11 @@ fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let held = d.dispatch(&other, "please-hold");
     d.until_task(&held, "running");
     for command in [
-        format!("comos dispatch {other} work"),
-        format!("comos cancel {held}"),
-        format!("comos handover {held} --to pi"),
-        format!("comos kill {other}"),
-        format!("comos kill {lead}"),
+        format!("fleetos dispatch {other} work"),
+        format!("fleetos cancel {held}"),
+        format!("fleetos handover {held} --to pi"),
+        format!("fleetos kill {other}"),
+        format!("fleetos kill {lead}"),
     ] {
         let said = d.shell_refused(&lead, &command);
         assert!(said.contains("is supervised by"), "{command}: {said}");
@@ -771,13 +771,13 @@ fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     assert_eq!(d.workers(), 3);
 
     // Reading is as it was: a worker sees everything.
-    let (ok, seen) = d.shell(&lead, "comos status && comos tasks");
+    let (ok, seen) = d.shell(&lead, "fleetos status && fleetos tasks");
     assert!(
         ok && seen.contains(&other) && seen.contains(&held),
         "{seen}"
     );
 
-    d.shell_json(&lead, &format!("comos kill {child}"));
+    d.shell_json(&lead, &format!("fleetos kill {child}"));
     d.until_exited(&child);
 }
 
@@ -789,14 +789,14 @@ fn a_workers_shell_is_held_to_its_subtree_budget() {
     // Under budget it spawns and dispatches. Once the child's turn is stored, the root's
     // subtree is over it, and the lead's shell gets no more.
     let script = r#"set -e
-child=$(comos spawn --kind pi | sed -n 's/.*"name": "\([^"]*\)".*/\1/p')
-comos dispatch "$child" work
+child=$(fleetos spawn --kind pi | sed -n 's/.*"name": "\([^"]*\)".*/\1/p')
+fleetos dispatch "$child" work
 n=0
-until comos tasks | grep -q '"state": "done"'; do
+until fleetos tasks | grep -q '"state": "done"'; do
   n=$((n+1)); [ $n -lt 600 ]; sleep 0.05
 done
-if comos spawn --kind pi; then exit 1; fi
-if comos dispatch "$child" more; then exit 1; fi"#;
+if fleetos spawn --kind pi; then exit 1; fi
+if fleetos dispatch "$child" more; then exit 1; fi"#;
     let (ok, out) = d.shell(&lead, script);
     assert!(ok, "{out}");
     let refusals = out
@@ -809,7 +809,7 @@ if comos dispatch "$child" more; then exit 1; fi"#;
 fn a_workers_shell_answers_only_what_its_mcp_tools_could() {
     let d = Daemon::start("");
     let lead = d.spawn("human");
-    let child = |d: &Daemon| name_of(&d.shell_json(&lead, "comos spawn --kind claude")["name"]);
+    let child = |d: &Daemon| name_of(&d.shell_json(&lead, "fleetos spawn --kind claude")["name"]);
     let (guarded, routine, others) = (child(&d), child(&d), d.spawn_kind("human", "claude"));
     let (_, humans) = d.ask_approval(&guarded, "human");
     let (_, own) = d.ask_approval(&routine, "supervisor");
@@ -817,24 +817,24 @@ fn a_workers_shell_answers_only_what_its_mcp_tools_could() {
 
     // The human's to answer, though the lead supervises the worker that asks.
     for answer in ["--allow", "--deny"] {
-        let said = d.shell_refused(&lead, &format!("comos approve {humans} {answer}"));
+        let said = d.shell_refused(&lead, &format!("fleetos approve {humans} {answer}"));
         assert!(said.contains("approvals go to the human"), "{said}");
     }
     // Another supervisor's worker is not its to answer for.
-    let said = d.shell_refused(&lead, &format!("comos approve {strange} --allow"));
+    let said = d.shell_refused(&lead, &format!("fleetos approve {strange} --allow"));
     assert!(said.contains("is supervised by human"), "{said}");
     let open = || d.call("approvals", json!({})).as_array().map(Vec::len);
     assert_eq!(open(), Some(3), "all are still open");
 
-    d.shell_json(&lead, &format!("comos approve {own} --allow"));
+    d.shell_json(&lead, &format!("fleetos approve {own} --allow"));
     assert_eq!(open(), Some(2));
     // The same command outside a worker is the human's.
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(["approve", &humans, "--allow"])
-        .env("COMOS_HOME", &d.home)
-        .env_remove("COMOS_WORKER")
+        .env("FLEETOS_HOME", &d.home)
+        .env_remove("FLEETOS_WORKER")
         .output()
-        .expect("comos approve");
+        .expect("fleetos approve");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(open(), Some(1));
 }
@@ -845,10 +845,10 @@ fn a_done_check_acts_as_the_worker_whose_work_it_checks() {
     let root = d.session();
     let lead = d.spawn(&root.name);
     // A check as one that runs the worker's code may be: it calls the CLI. The binary under
-    // test is all it is given; `COMOS_HOME` and `COMOS_WORKER` are the daemon's to set.
+    // test is all it is given; `FLEETOS_HOME` and `FLEETOS_WORKER` are the daemon's to set.
     let checked = |worker: &str| {
-        let bin = env!("CARGO_BIN_EXE_comos");
-        let check = format!("test \"$COMOS_MANAGED\" = 1 && '{bin}' spawn --kind pi");
+        let bin = env!("CARGO_BIN_EXE_fleetos");
+        let check = format!("test \"$FLEETOS_MANAGED\" = 1 && '{bin}' spawn --kind pi");
         let params = json!({ "as": "human", "worker": worker, "prompt": "work", "check": check });
         let task = name_of(&d.call("dispatch", params)["task"]);
         wait_for(&format!("the check of {worker}"), || {
@@ -1139,13 +1139,13 @@ fn a_killed_worker_leaves_top_and_an_exited_one_is_counted_as_hidden() {
     assert_eq!(d.status(&killed)["killed"], json!(true));
     assert_eq!(d.status(&quit)["killed"], Value::Null);
     for view in ["tree", "graph", "timeline"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .args(["top", "--once", "--view", view])
-            .env("COMOS_HOME", &d.home)
+            .env("FLEETOS_HOME", &d.home)
             .env("COLUMNS", "160")
-            .env_remove("COMOS_WORKER")
+            .env_remove("FLEETOS_WORKER")
             .output()
-            .expect("run comos top");
+            .expect("run fleetos top");
         let frame = String::from_utf8_lossy(&out.stdout);
         assert!(frame.contains(&live), "{view}: {frame}");
         assert!(!frame.contains(&quit), "{view}: {frame}");

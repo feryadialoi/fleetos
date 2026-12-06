@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-/// Where ComOS keeps its socket, database, lock and log. `$COMOS_HOME`, else `~/.comos`.
+/// Where FleetOS keeps its socket, database, lock and log. `$FLEETOS_HOME`, else `~/.fleetos`.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub home: PathBuf,
@@ -12,25 +12,25 @@ impl Paths {
     }
 
     pub fn from_env() -> std::io::Result<Self> {
-        if let Some(h) = std::env::var_os("COMOS_HOME").filter(|h| !h.is_empty()) {
+        if let Some(h) = std::env::var_os("FLEETOS_HOME").filter(|h| !h.is_empty()) {
             return Ok(Paths::new(h));
         }
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| std::io::Error::other("neither COMOS_HOME nor HOME is set"))?;
-        Ok(Paths::new(Path::new(&home).join(".comos")))
+            .ok_or_else(|| std::io::Error::other("neither FLEETOS_HOME nor HOME is set"))?;
+        Ok(Paths::new(Path::new(&home).join(".fleetos")))
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.home.join("comosd.sock")
+        self.home.join("fleetosd.sock")
     }
 
     pub fn db(&self) -> PathBuf {
-        self.home.join("comos.db")
+        self.home.join("fleetos.db")
     }
 
     pub fn lock(&self) -> PathBuf {
-        self.home.join("comosd.lock")
+        self.home.join("fleetosd.lock")
     }
 
     pub fn config(&self) -> PathBuf {
@@ -48,7 +48,7 @@ impl Paths {
     }
 
     pub fn log(&self) -> PathBuf {
-        self.home.join("comosd.log")
+        self.home.join("fleetosd.log")
     }
 
     /// Create the home dir with mode 0700.

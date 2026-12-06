@@ -65,10 +65,10 @@ async fn start_and_wait(
         .arg(command)
         .current_dir(cwd)
         .env("PWD", cwd)
-        // As in the worker process: the `comos` CLI acts as the worker, and `comos hook`
+        // As in the worker process: the `fleetos` CLI acts as the worker, and `fleetos hook`
         // stays quiet (DESIGN.md sections 8 and 10).
-        .env("COMOS_WORKER", worker)
-        .env("COMOS_MANAGED", "1")
+        .env("FLEETOS_WORKER", worker)
+        .env("FLEETOS_MANAGED", "1")
         .stdin(Stdio::null())
         .stdout(write.try_clone()?)
         .stderr(write)
@@ -136,7 +136,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_with_the_environment_of_the_worker() {
-        let (r, _dir) = check("echo \"$COMOS_WORKER $COMOS_MANAGED\"", 10).await;
+        let (r, _dir) = check("echo \"$FLEETOS_WORKER $FLEETOS_MANAGED\"", 10).await;
         assert_eq!(r.output, "claude.p.w1 1\n");
     }
 

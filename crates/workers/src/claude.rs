@@ -133,7 +133,7 @@ impl Claude {
             self.next += 1;
             out.write(json!({
                 "type": "control_request",
-                "request_id": format!("comos-stop-{}", self.next),
+                "request_id": format!("fleetos-stop-{}", self.next),
                 "request": { "subtype": "stop_task", "task_id": id },
             }));
         }
@@ -156,7 +156,7 @@ impl Claude {
         self.next += 1;
         out.write(json!({
             "type": "control_request",
-            "request_id": format!("comos-int-{}", self.next),
+            "request_id": format!("fleetos-int-{}", self.next),
             "request": { "subtype": "interrupt" },
         }));
         for (id, _) in self.perms.drain() {
@@ -227,13 +227,13 @@ impl Protocol for Claude {
         if let Some(m) = &self.mcp {
             let env: serde_json::Map<String, Value> =
                 m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let cfg = json!({ "mcpServers": { "comos": {
+            let cfg = json!({ "mcpServers": { "fleetos": {
                 "command": m.exe.display().to_string(),
                 "args": ["mcp", "--kind", "claude"],
                 "env": env,
             }}});
             a.extend(["--mcp-config".into(), cfg.to_string()]);
-            a.extend(["--allowedTools".into(), "mcp__comos".into()]);
+            a.extend(["--allowedTools".into(), "mcp__fleetos".into()]);
         }
         if let Some(file) = &self.user_mcp {
             a.extend(["--mcp-config".into(), file.display().to_string()]);
@@ -247,7 +247,7 @@ impl Protocol for Claude {
     fn on_start(&mut self, out: &mut Out) {
         out.write(json!({
             "type": "control_request",
-            "request_id": "comos-init",
+            "request_id": "fleetos-init",
             "request": { "subtype": "initialize", "hooks": null },
         }));
     }
@@ -255,7 +255,7 @@ impl Protocol for Claude {
     fn on_line(&mut self, msg: Value, out: &mut Out) {
         match str_at(&msg, "/type") {
             Some("control_response")
-                if str_at(&msg, "/response/request_id") == Some("comos-init") =>
+                if str_at(&msg, "/response/request_id") == Some("fleetos-init") =>
             {
                 self.ready = true;
                 // The model is only told by `system`/`init`, after the first prompt.
@@ -282,7 +282,7 @@ impl Protocol for Claude {
                 } else {
                     out.write(
                         json!({ "type": "control_response", "response": { "subtype": "error",
-                        "request_id": id, "error": "not supported by comos" } }),
+                        "request_id": id, "error": "not supported by fleetos" } }),
                     );
                 }
             }
@@ -493,7 +493,7 @@ impl Protocol for Claude {
 mod tests {
     use super::*;
     use crate::tests::{Step, captured, run, spec, usage, usages};
-    use comos_proto::AgentKind;
+    use fleetos_proto::AgentKind;
 
     #[test]
     fn uses_the_stdio_permission_tool() {
@@ -532,7 +532,7 @@ mod tests {
             vec![
                 Step::Cmd(Command::Prompt("write".into())),
                 Step::Line(
-                    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+                    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "fleetos-init", "response": {} } }),
                 ),
                 Step::Line(
                     json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool",
@@ -560,7 +560,7 @@ mod tests {
             vec![
                 Step::Cmd(Command::Prompt("touch x".into())),
                 Step::Line(
-                    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+                    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "fleetos-init", "response": {} } }),
                 ),
                 // Shape from a real run with --permission-prompt-tool stdio.
                 Step::Line(
@@ -606,7 +606,7 @@ mod tests {
 
     fn ready() -> Step {
         Step::Line(
-            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "fleetos-init", "response": {} } }),
         )
     }
 
@@ -766,9 +766,9 @@ mod tests {
         let ids: Vec<&str> = writes
             .iter()
             .filter_map(|w| w["request_id"].as_str())
-            .filter(|id| id.starts_with("comos-stop-"))
+            .filter(|id| id.starts_with("fleetos-stop-"))
             .collect();
-        assert_eq!(ids, ["comos-stop-1", "comos-stop-2"]);
+        assert_eq!(ids, ["fleetos-stop-1", "fleetos-stop-2"]);
         assert_eq!(ends(&events), [(Outcome::Done, "started them")]);
         assert!(
             events.iter().any(|e| matches!(e, Event::Note { text }
@@ -975,7 +975,7 @@ mod tests {
     fn usage_from_captured_result_lines_with_the_cost_of_each_turn() {
         let mut p = Claude::new(&spec(AgentKind::Claude));
         let mut steps = vec![Step::Line(
-            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "fleetos-init", "response": {} } }),
         )];
         for line in captured(include_str!("../tests/fixtures/claude-usage.jsonl")) {
             steps.extend([Step::Cmd(Command::Prompt("p".into())), Step::Line(line)]);

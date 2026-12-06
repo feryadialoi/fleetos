@@ -1,18 +1,18 @@
 //! Every worker driver against the real CLI on this machine. Opt-in, spends tokens:
 //!
-//!     cargo test -p comos-workers --test live -- --ignored --nocapture
+//!     cargo test -p fleetos-workers --test live -- --ignored --nocapture
 //!
-//! Models default to this Mac's fast tier; override with COMOS_WORKER_MODEL_<KIND>.
+//! Models default to this Mac's fast tier; override with FLEETOS_WORKER_MODEL_<KIND>.
 
 use std::time::Duration;
 
-use comos_proto::AgentKind;
-use comos_workers::{Command, Event, Outcome, Spec, asks_approval, spawn};
+use fleetos_proto::AgentKind;
+use fleetos_workers::{Command, Event, Outcome, Spec, asks_approval, spawn};
 use tokio::time::timeout;
 
 fn model(kind: AgentKind) -> Option<String> {
     if let Ok(m) = std::env::var(format!(
-        "COMOS_WORKER_MODEL_{}",
+        "FLEETOS_WORKER_MODEL_{}",
         kind.as_str().to_uppercase()
     )) {
         return Some(m).filter(|m| !m.is_empty());
@@ -27,7 +27,7 @@ fn model(kind: AgentKind) -> Option<String> {
 }
 
 async fn next_end(
-    h: &mut comos_workers::Handle,
+    h: &mut fleetos_workers::Handle,
     log: &mut Vec<String>,
     approve: bool,
 ) -> Option<(Outcome, String)> {
@@ -134,7 +134,7 @@ async fn exercise(kind: AgentKind, root: std::path::PathBuf) -> Result<String, S
 #[ignore = "runs real agent CLIs and spends tokens"]
 async fn every_driver_against_its_real_cli() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let kinds: Vec<AgentKind> = match std::env::var("COMOS_WORKER_KINDS") {
+    let kinds: Vec<AgentKind> = match std::env::var("FLEETOS_WORKER_KINDS") {
         Ok(v) if !v.is_empty() => v.split(',').map(|k| k.parse().expect("kind")).collect(),
         _ => AgentKind::ALL.to_vec(),
     };
@@ -159,7 +159,7 @@ async fn every_driver_against_its_real_cli() {
 #[ignore = "runs real agent CLIs and spends tokens"]
 async fn resume_keeps_context_for_each_real_cli() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let kinds: Vec<AgentKind> = match std::env::var("COMOS_WORKER_KINDS") {
+    let kinds: Vec<AgentKind> = match std::env::var("FLEETOS_WORKER_KINDS") {
         Ok(v) if !v.is_empty() => v.split(',').map(|k| k.parse().expect("kind")).collect(),
         _ => AgentKind::ALL.to_vec(),
     };

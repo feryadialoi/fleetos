@@ -1,8 +1,8 @@
 //! Process ancestry, used to find which endpoint a hook belongs to (DESIGN.md section 8).
 //!
-//! An agent starts its `comos mcp` server as a direct child, and its hooks as children too
+//! An agent starts its `fleetos mcp` server as a direct child, and its hooks as children too
 //! (sometimes through a shell). So the agent is the MCP server's parent, and that parent must
-//! appear among a hook's first ancestors. `comos mcp` registers its ancestry; `comos hook` sends
+//! appear among a hook's first ancestors. `fleetos mcp` registers its ancestry; `fleetos hook` sends
 //! its own.
 //!
 //! Looking further up is wrong: a terminal multiplexer that starts agents without a shell (Rex,
@@ -13,7 +13,7 @@ use std::process::Command;
 
 /// How far above a hook its agent may sit: the hook itself, a shell, the agent.
 pub const HOOK_LEVEL: usize = 2;
-/// Where the agent sits above `comos mcp`: its parent.
+/// Where the agent sits above `fleetos mcp`: its parent.
 pub const MCP_LEVEL: usize = 1;
 
 /// This process followed by its ancestors, nearest first, stopping before pid 1. Empty when the
@@ -53,7 +53,7 @@ fn chain(start: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
     out
 }
 
-/// The candidate whose agent (the parent of its `comos mcp`) is nearest above `hook`, within
+/// The candidate whose agent (the parent of its `fleetos mcp`) is nearest above `hook`, within
 /// `HOOK_LEVEL`. Ties go to the candidate listed last (the most recent registration).
 pub fn nearest<'a>(
     hook: &[u32],
@@ -108,10 +108,10 @@ mod tests {
         // A hook run by session b directly, and one through a shell.
         assert_eq!(nearest(&[300, 200, 21, 5], eps), Some("b"));
         assert_eq!(nearest(&[301, 302, 100, 11, 5], eps), Some("a"));
-        // A session without comos (400) only shares the terminal: no match.
+        // A session without fleetos (400) only shares the terminal: no match.
         assert_eq!(nearest(&[401, 400, 41, 5], eps), None);
         // Agents a terminal multiplexer (9) starts without a shell share it as grandparent.
-        // A hook of session 600, whose own comos mcp has not registered yet, must not match.
+        // A hook of session 600, whose own fleetos mcp has not registered yet, must not match.
         let mcp_c: &[u32] = &[501, 500, 9];
         assert_eq!(nearest(&[601, 600, 9], [("c", mcp_c)]), None);
         assert_eq!(nearest(&[502, 500, 9], [("c", mcp_c)]), Some("c"));

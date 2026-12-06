@@ -86,7 +86,7 @@ pub fn compile_hold(patterns: &[String]) -> Result<Hold, String> {
 }
 
 /// Paths outside the worker's directory that its supervisor allowed for one task
-/// (`comos_dispatch` `allow_read`, `allow_write`), each with what is under it.
+/// (`fleetos_dispatch` `allow_read`, `allow_write`), each with what is under it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Extra<'a> {
     /// Read: by a read tool, or by a shell command that writes nothing.
@@ -370,8 +370,8 @@ fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> D
     for raw in &paths {
         // Joined, so that a relative path which climbs out of cwd is judged by where it lands.
         let target = cwd.join(expand_home(raw, home));
-        if is_under_real_comos(&target.to_string_lossy(), home) {
-            return Decision::Ask(format!("path targets ~/.comos: {raw}"));
+        if is_under_real_fleetos(&target.to_string_lossy(), home) {
+            return Decision::Ask(format!("path targets ~/.fleetos: {raw}"));
         }
         if path_inside_cwd(cwd, raw, home) {
             continue;
@@ -419,8 +419,8 @@ fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> D
         return Decision::Ask("no path found in file read detail".into());
     }
     for raw in &paths {
-        if is_under_real_comos(raw, home) {
-            return Decision::Ask(format!("path targets ~/.comos: {raw}"));
+        if is_under_real_fleetos(raw, home) {
+            return Decision::Ask(format!("path targets ~/.fleetos: {raw}"));
         }
         let allowed = under_any(extra.read, raw, home) || under_any(extra.write, raw, home);
         if !allowed && !is_allowed_system_path(raw, home) && !path_inside_cwd(cwd, raw, home) {
@@ -437,8 +437,8 @@ fn decide_shell(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> 
     };
     let mut rule = "shell_in_cwd";
     for raw in extract_shell_absolute_paths(&cmd) {
-        if is_under_real_comos(&raw, home) {
-            return Decision::Ask(format!("path targets ~/.comos: {raw}"));
+        if is_under_real_fleetos(&raw, home) {
+            return Decision::Ask(format!("path targets ~/.fleetos: {raw}"));
         }
         if is_allowed_system_path(&raw, home) || path_inside_cwd(cwd, &raw, home) {
             continue;
@@ -460,16 +460,16 @@ fn decide_shell(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> 
 }
 
 /// Why a call under `auto` with hold on goes to the supervisor although no hold rule matched:
-/// it writes a file under the real `~/.comos`, by an edit tool or a shell path (a redirect
+/// it writes a file under the real `~/.fleetos`, by an edit tool or a shell path (a redirect
 /// target is no longer in the text hold rules read). `None` when it does not.
-pub fn touches_real_comos(tool: &str, detail: &str) -> Option<String> {
+pub fn touches_real_fleetos(tool: &str, detail: &str) -> Option<String> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    touches_real_comos_with(tool, detail, home.as_deref())
+    touches_real_fleetos_with(tool, detail, home.as_deref())
 }
 
-fn touches_real_comos_with(tool: &str, detail: &str, home: Option<&Path>) -> Option<String> {
+fn touches_real_fleetos_with(tool: &str, detail: &str, home: Option<&Path>) -> Option<String> {
     let paths = if is_file_call(tool, detail) {
         if is_read(tool, detail) {
             return None;
@@ -483,8 +483,8 @@ fn touches_real_comos_with(tool: &str, detail: &str, home: Option<&Path>) -> Opt
     };
     paths
         .into_iter()
-        .find(|raw| is_under_real_comos(raw, home))
-        .map(|raw| format!("path targets ~/.comos: {raw}"))
+        .find(|raw| is_under_real_fleetos(raw, home))
+        .map(|raw| format!("path targets ~/.fleetos: {raw}"))
 }
 
 fn extract_edit_paths(detail: &str) -> Vec<String> {
@@ -1646,20 +1646,20 @@ fn is_allowed_system_path(raw: &str, home: Option<&Path>) -> bool {
     allowed.iter().any(|prefix| norm.starts_with(prefix))
 }
 
-fn is_under_real_comos(raw: &str, home: Option<&Path>) -> bool {
+fn is_under_real_fleetos(raw: &str, home: Option<&Path>) -> bool {
     let expanded = expand_home(raw, home);
     let norm = lexical_normalize(&expanded);
     let home_base = home
         .map(lexical_normalize)
         .unwrap_or_else(|| PathBuf::from("/__home__"));
-    let comos = home_base.join(".comos");
-    if norm.starts_with(&comos) {
+    let fleetos = home_base.join(".fleetos");
+    if norm.starts_with(&fleetos) {
         return true;
     }
-    if let (Ok(canon_comos), Some(canon_path)) =
-        (std::fs::canonicalize(&comos), canonicalize_deepest(&norm))
+    if let (Ok(canon_fleetos), Some(canon_path)) =
+        (std::fs::canonicalize(&fleetos), canonicalize_deepest(&norm))
     {
-        return canon_path.starts_with(&canon_comos);
+        return canon_path.starts_with(&canon_fleetos);
     }
     false
 }
@@ -1678,7 +1678,7 @@ mod tests {
     }
 
     fn test_cwd() -> &'static Path {
-        Path::new("/Users/tester/Project/comos/.comos/worktrees/w1")
+        Path::new("/Users/tester/Project/fleetos/.fleetos/worktrees/w1")
     }
 
     fn default_hold() -> Hold {
@@ -1803,23 +1803,23 @@ mod tests {
         eval("Bash", &detail)
     }
 
-    fn comos_in_test(tool: &str, detail: &str) -> Option<String> {
-        touches_real_comos_with(tool, detail, Some(test_home()))
+    fn fleetos_in_test(tool: &str, detail: &str) -> Option<String> {
+        touches_real_fleetos_with(tool, detail, Some(test_home()))
     }
 
     #[test]
-    fn auto_holds_writes_into_the_real_comos_home() {
+    fn auto_holds_writes_into_the_real_fleetos_home() {
         let inside = json!({ "file_path": "src/lib.rs", "new_string": "x" }).to_string();
-        assert_eq!(comos_in_test("Edit", &inside), None);
-        let edit = json!({ "file_path": "/Users/tester/.comos/config.toml", "new_string": "x" })
+        assert_eq!(fleetos_in_test("Edit", &inside), None);
+        let edit = json!({ "file_path": "/Users/tester/.fleetos/config.toml", "new_string": "x" })
             .to_string();
-        let why = comos_in_test("Edit", &edit).expect("held");
-        assert!(why.starts_with("path targets ~/.comos:"), "{why}");
+        let why = fleetos_in_test("Edit", &edit).expect("held");
+        assert!(why.starts_with("path targets ~/.fleetos:"), "{why}");
         let redirect =
-            json!({ "command": "echo x > /Users/tester/.comos/config.toml" }).to_string();
-        assert!(comos_in_test("Bash", &redirect).is_some());
+            json!({ "command": "echo x > /Users/tester/.fleetos/config.toml" }).to_string();
+        assert!(fleetos_in_test("Bash", &redirect).is_some());
         let build = json!({ "command": "cargo build" }).to_string();
-        assert_eq!(comos_in_test("Bash", &build), None);
+        assert_eq!(fleetos_in_test("Bash", &build), None);
     }
 
     fn assert_allow(d: Decision) {
@@ -1853,7 +1853,7 @@ mod tests {
         // A real path in the same command is still seen.
         assert_ask(eval_bash("sed -n '/^x/p' /etc/passwd"));
         assert_ask(eval_bash(
-            "grep -e foo /Users/tester/Project/comos/src/lib.rs",
+            "grep -e foo /Users/tester/Project/fleetos/src/lib.rs",
         ));
         assert_ask(eval_bash("cd docs && sed -i '' 's/a/b/' /etc/hosts"));
         // macOS sed -i takes a backup suffix, often empty; the script follows it.
@@ -1904,7 +1904,7 @@ mod tests {
         assert_ask(body("// see\nkey = open('~/.ssh/id_rsa').read()"));
         assert_ask(body("p = '$HOME/.zshrc'"));
         assert_ask(body("p = \"${HOME}/.zshrc\""));
-        assert_ask(body("open('/Users/tester/.comos/config.toml')"));
+        assert_ask(body("open('/Users/tester/.fleetos/config.toml')"));
         // And one in the directory, the system paths or the temp directories is allowed.
         assert_allow(body(
             "open('/tmp/notes.txt', 'w')\nopen('/usr/share/dict/words')",
@@ -1965,7 +1965,7 @@ mod tests {
 
     #[test]
     fn output_to_the_null_device_is_not_a_path_outside() {
-        assert_allow(eval_bash("cargo tree -p comos 2>/dev/null | head"));
+        assert_allow(eval_bash("cargo tree -p fleetos 2>/dev/null | head"));
         assert_allow(eval_bash("ls >/dev/stderr"));
         assert_ask(eval_bash("cat /dev/disk0"));
     }
@@ -1981,11 +1981,11 @@ mod tests {
         assert_ask(eval("git push origin main", &cmd("git push origin main")));
         assert_ask(eval("cat /etc/passwd", &cmd("cat /etc/passwd")));
 
-        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/calc.py";
+        let inside = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/calc.py";
         assert_allow(eval("File calc.py", &json!({ "Path": inside }).to_string()));
         assert_ask(eval(
             "File lib.rs",
-            &json!({ "Path": "/Users/tester/Project/comos/src/lib.rs" }).to_string(),
+            &json!({ "Path": "/Users/tester/Project/fleetos/src/lib.rs" }).to_string(),
         ));
 
         // Neither a command nor a path: still the supervisor's call.
@@ -2004,7 +2004,7 @@ mod tests {
             Decision::Allow(rule) => rule,
             Decision::Ask(why) => panic!("held: {why}"),
         };
-        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/calc.py";
+        let inside = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/calc.py";
         assert_eq!(
             rule(read("/opt/homebrew/lib/python3.13/site-packages/x/y.py")),
             "read"
@@ -2016,13 +2016,13 @@ mod tests {
             rule(read("/Users/tester/.cargo/registry/src/x/lib.rs")),
             "read"
         );
-        // Elsewhere a read is held, and so is the real ~/.comos.
+        // Elsewhere a read is held, and so is the real ~/.fleetos.
         assert_ask(read("/Users/tester/.ssh/id_rsa"));
         assert_ask(read("~/.ssh/config"));
         assert_ask(read("/etc/passwd"));
-        assert_ask(read("/Users/tester/Project/comos/src/lib.rs"));
+        assert_ask(read("/Users/tester/Project/fleetos/src/lib.rs"));
         assert_ask(read("/opt/homebrew/../../etc/passwd"));
-        assert_ask(read("/Users/tester/.comos/config.toml"));
+        assert_ask(read("/Users/tester/.fleetos/config.toml"));
         // claude's Read asks the same way.
         assert_allow(eval(
             "Read",
@@ -2056,9 +2056,9 @@ mod tests {
 
     #[test]
     fn edit_tools_claude_allow_and_ask() {
-        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/src/lib.rs";
-        let outside = "/Users/tester/Project/comos/src/lib.rs";
-        let traversal = "/Users/tester/Project/comos/.comos/worktrees/w1/../../outside.rs";
+        let inside = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/src/lib.rs";
+        let outside = "/Users/tester/Project/fleetos/src/lib.rs";
+        let traversal = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/../../outside.rs";
 
         for tool in ["Edit", "Write", "MultiEdit"] {
             assert_allow(eval(tool, &json!({ "file_path": inside }).to_string()));
@@ -2079,7 +2079,7 @@ mod tests {
         }
 
         // NotebookEdit uses notebook_path.
-        let nb_in = "/Users/tester/Project/comos/.comos/worktrees/w1/nb.ipynb";
+        let nb_in = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/nb.ipynb";
         let nb_out = "/Users/tester/nb.ipynb";
         assert_allow(eval(
             "NotebookEdit",
@@ -2093,7 +2093,7 @@ mod tests {
 
     #[test]
     fn edit_tools_codex_and_acp_allow_and_ask() {
-        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/crates/a.rs";
+        let inside = "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/crates/a.rs";
         let outside = "/etc/hosts";
 
         // Codex fileChange
@@ -2124,7 +2124,7 @@ mod tests {
             "fileChange",
             &files(&[
                 inside,
-                "/Users/tester/Project/comos/.comos/worktrees/w1/b.rs",
+                "/Users/tester/Project/fleetos/.fleetos/worktrees/w1/b.rs",
             ]),
         ));
         assert_ask(eval("fileChange", &files(&[inside, outside])));
@@ -2175,21 +2175,21 @@ mod tests {
             "/tmp/../etc/passwd",
             "/var/folders/../../etc/passwd",
             "/tmpfile",
-            "~/.comos/config.toml",
+            "~/.fleetos/config.toml",
         ] {
             assert_ask(write(path));
         }
         // Every file of a change has to be allowed.
         let both = json!({ "changes": { "/tmp/a": {}, "/etc/hosts": {} } });
         assert_ask(eval("fileChange", &both.to_string()));
-        // A home in a temp directory still keeps its ~/.comos, by any spelling.
+        // A home in a temp directory still keeps its ~/.fleetos, by any spelling.
         let home = Path::new("/tmp/home");
-        for path in ["~/.comos/x", "/tmp/home/.comos/x", "../home/.comos/x"] {
+        for path in ["~/.fleetos/x", "/tmp/home/.fleetos/x", "../home/.fleetos/x"] {
             let detail = json!({ "file_path": path }).to_string();
             let cwd = Path::new("/tmp/work");
             let got = decide_with_home(cwd, "Write", &detail, &default_hold(), Some(home));
             assert!(
-                matches!(&got, Decision::Ask(why) if why.contains("~/.comos")),
+                matches!(&got, Decision::Ask(why) if why.contains("~/.fleetos")),
                 "{path}: {got:?}"
             );
         }
@@ -2209,7 +2209,7 @@ mod tests {
             link("etc", "/etc").join("hosts"),
             link("hosts", "/etc/hosts"),
             // Writing through a link to nothing creates its target.
-            link("dangling", "/etc/comos-no-such-file"),
+            link("dangling", "/etc/fleetos-no-such-file"),
         ] {
             assert_ask(eval("Write", &json!({ "file_path": path }).to_string()));
         }
@@ -2324,7 +2324,7 @@ mod tests {
         assert_allow(eval_bash("rm -r ./build"));
         assert_ask(eval_bash("rm -r /usr/local/foo"));
         assert_ask(eval_bash(
-            "rm -rf /Users/tester/Project/comos/.comos/worktrees/w1/sub",
+            "rm -rf /Users/tester/Project/fleetos/.fleetos/worktrees/w1/sub",
         ));
         assert_ask(eval_bash("rm -f -r /var/tmp/x"));
     }
@@ -2333,7 +2333,7 @@ mod tests {
     fn hold_rule_kill_pkill_killall() {
         assert_allow(eval_bash("cargo test kill_worker"));
         assert_ask(eval_bash("kill 12345"));
-        assert_ask(eval_bash("pkill -f comosd"));
+        assert_ask(eval_bash("pkill -f fleetosd"));
         assert_ask(eval_bash("killall node"));
     }
 
@@ -2356,17 +2356,17 @@ mod tests {
         assert_ask(eval_bash("timeout 5 sh -lc 'git push origin main'"));
         assert_ask(eval_bash("eval \"sudo ls\""));
         assert_ask(eval_bash("sh <<'EOF'\nkill 123\nEOF"));
-        assert_ask(eval_bash("echo \"stopped $(pgrep comosd | xargs kill)\""));
-        assert_ask(eval_bash("echo `pkill comosd`"));
-        assert_ask(eval_bash("cargo test && kill $(cat h/comosd.lock)"));
+        assert_ask(eval_bash("echo \"stopped $(pgrep fleetosd | xargs kill)\""));
+        assert_ask(eval_bash("echo `pkill fleetosd`"));
+        assert_ask(eval_bash("cargo test && kill $(cat h/fleetosd.lock)"));
         // A quoted absolute path with a space is still a path.
         assert_ask(eval_bash("rm -rf \"/Users/tester/My Project\""));
     }
 
     #[test]
     fn rm_of_a_temp_directory_is_scratch_work() {
-        assert_allow(eval_bash("rm -rf /tmp/comos-w1-probe && echo removed"));
-        assert_allow(eval_bash("rm -rf /private/tmp/comos-w1/home /tmp/w7-m"));
+        assert_allow(eval_bash("rm -rf /tmp/fleetos-w1-probe && echo removed"));
+        assert_allow(eval_bash("rm -rf /private/tmp/fleetos-w1/home /tmp/w7-m"));
         // The temp directory itself, a glob over it, a climb out and a path elsewhere are held.
         assert_ask(eval_bash("rm -rf /tmp"));
         assert_ask(eval_bash("rm -rf /tmp/*"));
@@ -2385,19 +2385,19 @@ mod tests {
         assert_allow(eval_bash("cargo test launchctl_note"));
         assert_ask(eval_bash("launchctl list"));
         assert_allow(eval_bash("cargo test systemctl_note"));
-        assert_ask(eval_bash("systemctl status comosd"));
+        assert_ask(eval_bash("systemctl status fleetosd"));
     }
 
     #[test]
-    fn hold_rule_real_comos_dir_not_repo_worktree() {
-        // Path inside the repo's .comos/worktrees/w1 must be allowed.
+    fn hold_rule_real_fleetos_dir_not_repo_worktree() {
+        // Path inside the repo's .fleetos/worktrees/w1 must be allowed.
         assert_allow(eval_bash(
-            "cat /Users/tester/Project/comos/.comos/worktrees/w1/Cargo.toml",
+            "cat /Users/tester/Project/fleetos/.fleetos/worktrees/w1/Cargo.toml",
         ));
-        // Real ~/.comos must always ask.
-        assert_ask(eval_bash("cat ~/.comos/config.toml"));
-        assert_ask(eval_bash("cat $HOME/.comos/comos.db"));
-        assert_ask(eval_bash("ls /Users/tester/.comos"));
+        // Real ~/.fleetos must always ask.
+        assert_ask(eval_bash("cat ~/.fleetos/config.toml"));
+        assert_ask(eval_bash("cat $HOME/.fleetos/fleetos.db"));
+        assert_ask(eval_bash("ls /Users/tester/.fleetos"));
     }
 
     #[test]

@@ -9,13 +9,13 @@ rust-version = "1.94"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-comos-proto = { path = "crates/proto" }
-comos-store = { path = "crates/store" }
-comos-daemon = { path = "crates/daemon" }
-comos-mcp = { path = "crates/mcp" }
-comos-adapters = { path = "crates/adapters" }
-comos-workers = { path = "crates/workers" }
-comos-mesh = { path = "crates/mesh" }
+fleetos-proto = { path = "crates/proto" }
+fleetos-store = { path = "crates/store" }
+fleetos-daemon = { path = "crates/daemon" }
+fleetos-mcp = { path = "crates/mcp" }
+fleetos-adapters = { path = "crates/adapters" }
+fleetos-workers = { path = "crates/workers" }
+fleetos-mesh = { path = "crates/mesh" }
 
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

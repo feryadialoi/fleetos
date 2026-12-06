@@ -1,20 +1,20 @@
 [package]
-name = "comos"
-description = "ComOS: messaging, orchestration and control mesh for coding agents"
+name = "fleetos"
+description = "FleetOS: messaging, orchestration and control mesh for coding agents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "comos"
+name = "fleetos"
 path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-comos-daemon.workspace = true
-comos-mcp.workspace = true
-comos-proto.workspace = true
+fleetos-daemon.workspace = true
+fleetos-mcp.workspace = true
+fleetos-proto.workspace = true
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rustix = { version = "1", features = ["system"] }
 serde.workspace = true
@@ -25,8 +25,8 @@ tokio = { workspace = true }
 unicode-width.workspace = true
 
 [dev-dependencies]
-comos-adapters.workspace = true
-comos-store.workspace = true
+fleetos-adapters.workspace = true
+fleetos-store.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 time.workspace = true

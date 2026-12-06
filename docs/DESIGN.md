@@ -1,6 +1,6 @@
-# ComOS design
+# FleetOS design
 
-Status: draft, 2026-11-28. Phases 0 to 6 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, live nudges through each agent's hooks, and event-driven supervision (supervisor mail, worktrees, done checks, usage, restart survival, handover, an approval policy).
+Status: draft, 2026-11-28. Phases 0 to 6 are built and verified: wire types, SQLite store, fleetosd, `fleetos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, live nudges through each agent's hooks, and event-driven supervision (supervisor mail, worktrees, done checks, usage, restart survival, handover, an approval policy).
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -37,50 +37,50 @@ Non-goals for v0: a shared task planner, shared memory (MemoryOS covers that), a
 
 ## 2. The core idea
 
-Every agent already speaks MCP. So ComOS needs exactly one integration per agent:
+Every agent already speaks MCP. So FleetOS needs exactly one integration per agent:
 
-1. **Talk out**: a stdio MCP server, `comos mcp`, registered in each agent. It gives the agent
+1. **Talk out**: a stdio MCP server, `fleetos mcp`, registered in each agent. It gives the agent
    tools to find peers, send, ask, and read its inbox.
 2. **Get woken up**: an adapter per agent kind that the daemon uses to start or resume a
    headless turn when a message arrives for an agent that is not running.
 
-Both talk to one local daemon, `comosd`, which owns the mailboxes.
+Both talk to one local daemon, `fleetosd`, which owns the mailboxes.
 
 ```
-  claude ──stdio──► comos mcp ─┐                        ┌─► adapter: claude -p --resume
-  codex  ──stdio──► comos mcp ─┤                        ├─► adapter: codex exec resume
-  agy    ──stdio──► comos mcp ─┼─unix sock─► comosd ────┼─► adapter: agy -p --conversation
-  opencode ─stdio─► comos mcp ─┤            (SQLite)    ├─► adapter: opencode run --session
-  pi     ──stdio──► comos mcp ─┘               │        └─► adapter: pi -p --session-id
+  claude ──stdio──► fleetos mcp ─┐                        ┌─► adapter: claude -p --resume
+  codex  ──stdio──► fleetos mcp ─┤                        ├─► adapter: codex exec resume
+  agy    ──stdio──► fleetos mcp ─┼─unix sock─► fleetosd ────┼─► adapter: agy -p --conversation
+  opencode ─stdio─► fleetos mcp ─┤            (SQLite)    ├─► adapter: opencode run --session
+  pi     ──stdio──► fleetos mcp ─┘               │        └─► adapter: pi -p --session-id
                                                │
                                        QUIC (phase 4)
                                                │
-                                       comosd on another host
+                                       fleetosd on another host
 ```
 
 ## 3. Components
 
 | Component | What it is | Owns |
 |---|---|---|
-| `comosd` | Per-machine daemon, tokio, `~/.comos/comosd.sock` (mode 0600) | Endpoint registry, mailboxes, threads, delivery, wake queue, workers, approval policy, event log, mesh |
-| `comos mcp` | Stdio MCP server, one process per agent session | Registering the session as an endpoint (again by itself after a daemon restart), exposing tools |
+| `fleetosd` | Per-machine daemon, tokio, `~/.fleetos/fleetosd.sock` (mode 0600) | Endpoint registry, mailboxes, threads, delivery, wake queue, workers, approval policy, event log, mesh |
+| `fleetos mcp` | Stdio MCP server, one process per agent session | Registering the session as an endpoint (again by itself after a daemon restart), exposing tools |
 | adapters | Rust trait `Adapter` with one impl per agent kind | Building the headless command for a wake, parsing its output into a reply |
 | workers | One driver per CLI's control protocol (section 9.1) | Persistent workers as one `Command` in / `Event` out model |
-| `comos` CLI | Same binary: `comos daemon`, `peers`, `log`, `spawn`, `dispatch`, `events`, `approve`, `pair` and the rest (`comos --help`) | Human inspection and supervision |
-| hooks and integrations | `comos hook`, the Pi extension, the OpenCode plugin, the comos skill | Live nudges (section 8), teaching agents to use ComOS |
-| store | SQLite (WAL) under `~/.comos/comos.db` | Mailboxes, workers, tasks and events, so a daemon restart loses nothing |
+| `fleetos` CLI | Same binary: `fleetos daemon`, `peers`, `log`, `spawn`, `dispatch`, `events`, `approve`, `pair` and the rest (`fleetos --help`) | Human inspection and supervision |
+| hooks and integrations | `fleetos hook`, the Pi extension, the OpenCode plugin, the fleetos skill | Live nudges (section 8), teaching agents to use FleetOS |
+| store | SQLite (WAL) under `~/.fleetos/fleetos.db` | Mailboxes, workers, tasks and events, so a daemon restart loses nothing |
 
-One binary, `comos`, with subcommands. `comosd` is `comos daemon`.
+One binary, `fleetos`, with subcommands. `fleetosd` is `fleetos daemon`.
 
 ## 4. Addressing
 
 An **endpoint** is one agent session. It registers as:
 
 ```
-<name>   = claude.comos.1          # kind.project.n, auto-assigned
+<name>   = claude.fleetos.1          # kind.project.n, auto-assigned
 kind     = claude
 session  = 01a21b27-...            # the agent's own session id, used for resume
-project  = /Users/feryadi/Project/comos
+project  = /Users/feryadi/Project/fleetos
 host     = mac                     # local daemon name
 state    = live | idle
 ```
@@ -89,15 +89,15 @@ Address forms a sender can use:
 
 | Address | Resolves to |
 |---|---|
-| `claude.comos.1` | that exact session |
-| `codex@comos` | a live codex session in project comos, else wake a new one there |
+| `claude.fleetos.1` | that exact session |
+| `codex@fleetos` | a live codex session in project fleetos, else wake a new one there |
 | `pi` | any live pi session, else wake a new one in the sender's project |
-| `reviewer` | an alias (planned, not built: `comos alias reviewer codex@comos`) |
+| `reviewer` | an alias (planned, not built: `fleetos alias reviewer codex@fleetos`) |
 | `opencode.x.2@vps` | that session on the paired host `vps` |
-| `codex@comos@vps` | a live codex in project comos on `vps`, else wake one there |
+| `codex@fleetos@vps` | a live codex in project fleetos on `vps`, else wake one there |
 | `pi@@vps` | any live pi on `vps`, else wake one in that host's mesh workdir |
 
-A host label (`vps`) is this machine's own name for a paired host, chosen at `comos pair`.
+A host label (`vps`) is this machine's own name for a paired host, chosen at `fleetos pair`.
 Labels are local: the VPS may call this machine `mac`.
 
 ## 5. Envelope
@@ -109,8 +109,8 @@ One shape for every message, local or remote. Defined in `crates/proto`.
   "id": "0193...",            // UUIDv7, also the dedupe key
   "thread": "0193...",        // first message's id
   "reply_to": null,           // id this answers (a follow-up ask: the reply it follows)
-  "from": "claude.comos.1",
-  "to": "codex@comos",
+  "from": "claude.fleetos.1",
+  "to": "codex@fleetos",
   "kind": "ask",              // tell | ask | reply | error
   "hops": 0,                  // +1 each time a woken agent sends on the same thread
   "ttl_s": 3600,
@@ -143,10 +143,10 @@ Each ask has a delivery state, kept with the stored message and moving forward o
 `queued` (stored, its target is being woken or it waits in the outbox for a host), `delivered`
 (in a live inbox, or accepted by the host), `read` (taken by the target, or its woken turn
 started), then `answered` (a reply came back) or `failed` (an error came back, or the deadline
-passed). While an ask is open, `comos_wait` on its thread answers `pending: true` with `state`
+passed). While an ask is open, `fleetos_wait` on its thread answers `pending: true` with `state`
 and, if the answerer sent any, the latest `progress` line.
 
-`comos_progress` (the ask's `message_id`, default the ask you are answering; short text) sets
+`fleetos_progress` (the ask's `message_id`, default the ask you are answering; short text) sets
 that line. It is not mail: it is stored on the ask, wakes nobody and does not end a wait.
 
 Across the mesh, state and progress go back to the asking host as a receipt, a mesh request
@@ -155,25 +155,25 @@ connected, and applied only to an ask that host was sent.
 
 ### 5.2 Follow-ups, fan-out, structured answers, deadlines
 
-- **Follow-up.** `comos_ask` with `thread` (and no `to`) sends the next ask on that thread to
+- **Follow-up.** `fleetos_ask` with `thread` (and no `to`) sends the next ask on that thread to
   the endpoint that answered there, with `reply_to` its last reply, so it is resumed (or still
   warm) with its context. With several answerers on the thread, `to` picks one. A `to` of a
-  kind (`claude`, `codex@comos`) that one answerer there is goes to that answerer, so it too
+  kind (`claude`, `codex@fleetos`) that one answerer there is goes to that answerer, so it too
   is resumed (found live on 2026-11-30: `claude@<project>` woke a new claude with no memory of
   the thread). Hop and wake limits count per thread, as before.
-- **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
+- **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `fleetos_wait`
   there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
-  true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
-  `wait_s` and several targets waits for all. `comos_send` (a tell) takes the same list: one
+  true` returns only when every ask is answered or failed (or at the timeout). `fleetos_ask` with
+  `wait_s` and several targets waits for all. `fleetos_send` (a tell) takes the same list: one
   tell and one id per target, each on its own thread (`ids`, in `to` order); an unreachable
   target is in `failed`, and the call fails only if none was sent.
 - **Structured answers.** An ask with `expects: "json"` (and an optional `shape` hint) tells the
-  receiver to answer with `comos_reply` `data`. A woken turn's final text is read as JSON, or its
+  receiver to answer with `fleetos_reply` `data`. A woken turn's final text is read as JSON, or its
   last fenced `json` block. A reply with no valid data is still delivered, with `data: null` and
   a `note`.
 - **Deadline.** `deadline_s` on an ask: when it passes with the ask open, the sender gets an
   `error` with code `timeout`, a woken or warm turn answering it is cancelled, and the target's
-  unread copy is withdrawn (a late `comos_reply` is refused with `expired`). A warm turn is
+  unread copy is withdrawn (a late `fleetos_reply` is refused with `expired`). A warm turn is
   cancelled and its process stays warm; a headless turn is killed. Between hosts each daemon
   runs the timer: the sender's posts the error, the target's withdraws and cancels. Timers are
   armed again for the open asks when a daemon starts.
@@ -181,7 +181,7 @@ connected, and applied only to an ask that host was sent.
 ### 5.3 One protocol
 
 There is one envelope and one mesh protocol, with no version negotiation. Paired hosts must run
-the same build: both machines are updated together with `comos update`. A host on another
+the same build: both machines are updated together with `fleetos update`. A host on another
 build is not supported.
 
 ## 6. Delivery
@@ -190,36 +190,36 @@ At-least-once, deduped by `id`, ordered per thread by `created_at` then `id`.
 
 Two modes, chosen per message by the daemon:
 
-**Live**: the target session has `comos mcp` attached right now.
-The message sits in its inbox. The agent sees it when it calls `comos_inbox` or `comos_wait`,
+**Live**: the target session has `fleetos mcp` attached right now.
+The message sits in its inbox. The agent sees it when it calls `fleetos_inbox` or `fleetos_wait`,
 or when a turn hook nudges it (section 8).
 
 **Wake**: no live session matches.
 The daemon runs the adapter: starts or resumes the target session headless, with the message as
 the prompt, captures the final assistant text, and posts it back as a `reply`.
-That woken turn also has `comos mcp` attached, so it can ask a third agent mid-turn.
+That woken turn also has `fleetos mcp` attached, so it can ask a third agent mid-turn.
 
 ```
-claude                     comosd                        codex (not running)
-  │ comos_ask(codex@comos)   │                                 │
+claude                     fleetosd                        codex (not running)
+  │ fleetos_ask(codex@fleetos)   │                                 │
   ├─────────────────────────►│ store, no live codex            │
   │◄──── {thread: T} ────────┤ wake: codex exec resume S "..." │
-  │ comos_wait(T, 50s)       ├────────────────────────────────►│ works, ends turn
+  │ fleetos_wait(T, 50s)       ├────────────────────────────────►│ works, ends turn
   │                          │◄──── final text ────────────────┤
   │◄──── reply ──────────────┤ store reply on T                │
 ```
 
 ### 6.1 Wake adapters as built (phase 2)
 
-`crates/adapters` builds each CLI's argv and parses its output; comosd spawns it with stdin
+`crates/adapters` builds each CLI's argv and parses its output; fleetosd spawns it with stdin
 closed, `PWD` set to the project dir, and a wall-clock limit. The final assistant text becomes the
 reply; a failure becomes an `error` message on the thread with the CLI's own error text.
 
-| Kind | Headless command | Resume | Final text | Session id | comos tools in the woken turn |
+| Kind | Headless command | Resume | Final text | Session id | fleetos tools in the woken turn |
 |---|---|---|---|---|---|
-| claude | `claude -p --output-format json -- <prompt>` | `--resume <id>`, fresh gets `--session-id <uuid>` | `result` | `session_id` | `--mcp-config <json> --allowedTools mcp__comos` |
-| codex | `codex exec --json --skip-git-repo-check -s read-only <prompt>` | `codex exec resume <id> ...` | last `agent_message` item | `thread.started.thread_id` | `-c mcp_servers.comos.*` with `default_tools_approval_mode="approve"` |
-| agy | `agy -p <prompt> --output-format json` | `--conversation <id>` | `response` | `conversation_id` | `agy mcp add` once, plus `--settings` allowing `mcp(comos/*)` per run |
+| claude | `claude -p --output-format json -- <prompt>` | `--resume <id>`, fresh gets `--session-id <uuid>` | `result` | `session_id` | `--mcp-config <json> --allowedTools mcp__fleetos` |
+| codex | `codex exec --json --skip-git-repo-check -s read-only <prompt>` | `codex exec resume <id> ...` | last `agent_message` item | `thread.started.thread_id` | `-c mcp_servers.fleetos.*` with `default_tools_approval_mode="approve"` |
+| agy | `agy -p <prompt> --output-format json` | `--conversation <id>` | `response` | `conversation_id` | `agy mcp add` once, plus `--settings` allowing `mcp(fleetos/*)` per run |
 | opencode | `opencode run --format json <prompt>` | `--session <id>` | text parts of the last message | `sessionID` | `OPENCODE_CONFIG_CONTENT` plus `--standalone` |
 | pi | `pi -p --mode json <prompt>` | `--session-id <id>` (also used for fresh) | last assistant `message_end` | `session` event `id` | `pi mcp add` once with `"exposure": "direct"`, plus `-e builtin:mcp` per run |
 
@@ -232,14 +232,14 @@ Found by running the real CLIs, not from docs:
 - `opencode run` talks to a shared background service that never sees `OPENCODE_CONFIG_CONTENT`;
   `--standalone` starts a private server that does. opencode starts MCP servers in `$PWD`, not
   in its own cwd, so `PWD` must match.
-- agy and pi load MCP servers only from user config, so comos is registered there once and
-  `[wake] registered = ["agy", "pi"]` tells comosd. Headless agy auto-denies the `mcp` permission;
-  a per-session `--settings` allow rule `mcp(comos/*)` fixes it (`mcp(comos)` does not match).
+- agy and pi load MCP servers only from user config, so fleetos is registered there once and
+  `[wake] registered = ["agy", "pi"]` tells fleetosd. Headless agy auto-denies the `mcp` permission;
+  a per-session `--settings` allow rule `mcp(fleetos/*)` fixes it (`mcp(fleetos)` does not match).
   pi settings can disable MCP entirely (`"extensions": ["-builtin:mcp"]`); `-e builtin:mcp`
   enables it for one run. pi's default `codemode` exposure hides MCP tools behind a code tool
   that small models do not find; `"exposure": "direct"` lists them as normal tools.
-- A woken turn told to answer in its final message may still call `comos_reply` (Claude did once).
-  comosd refuses a plain `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the
+- A woken turn told to answer in its final message may still call `fleetos_reply` (Claude did once).
+  fleetosd refuses a plain `fleetos_reply` on an ask a wake is answering (`answered_by_wake`), so the
   sender gets one reply. Only a `declined` or `busy` reply may come that way; then the turn's
   final text is not sent as well. The wake prompt asks for a prefix first: a final message
   that starts with `declined:` or `busy:` (any case) is a reply of that status, the reason
@@ -248,41 +248,41 @@ Found by running the real CLIs, not from docs:
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
   rejected it. Lists were wrapped as `{"items": [...]}` until section 16.8 dropped
   `structuredContent`: a result is now compact JSON in the text content only.
-- A woken turn gets `COMOS_ENDPOINT` (it registers under the name comosd gave it, so it is the same
-  endpoint) and `COMOS_HOPS` (every send it makes carries the hop count, so wake chains stay bounded).
+- A woken turn gets `FLEETOS_ENDPOINT` (it registers under the name fleetosd gave it, so it is the same
+  endpoint) and `FLEETOS_HOPS` (every send it makes carries the hop count, so wake chains stay bounded).
 
-`comos_ask` returns at once with the thread id, or with `wait_s` (up to 50) blocks for the reply
+`fleetos_ask` returns at once with the thread id, or with `wait_s` (up to 50) blocks for the reply
 and returns it in the same call (`pending: true` with the thread when it did not come in time).
-`comos_wait` blocks up to its timeout and can be called again. This keeps every tool call under
+`fleetos_wait` blocks up to its timeout and can be called again. This keeps every tool call under
 MCP client timeouts (Claude Code defaults to 60 s per tool call unless `MCP_TOOL_TIMEOUT` is
 raised).
 
-## 7. MCP tools exposed by `comos mcp`
+## 7. MCP tools exposed by `fleetos mcp`
 
 Message plane (the control tools are in section 9.4):
 
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_whoami` | | own endpoint name, kind and project |
-| `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
-| `comos_send` | `to` (one or up to 5), `text`, `refs?` | message id, or one per target (`tell`) |
-| `comos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
-| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?`, `any?` | unread messages (on that thread), or `pending`; `any` returns only the oldest unread message on any thread (task mail of all workers included) with `more` = how many others wait, and cannot be combined with `thread` or `all`; on an ask thread `state`, `progress`, `waiting_on` |
-| `comos_inbox` | | unread messages, marked read |
-| `comos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
-| `comos_progress` | `message_id?`, `text` | nothing; the asker's `comos_wait` shows it |
-| `comos_stats` | `since?` (`1h`, `24h`, `7d`) | the `stats` report as compact JSON (section 16.4) |
+| `fleetos_whoami` | | own endpoint name, kind and project |
+| `fleetos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
+| `fleetos_send` | `to` (one or up to 5), `text`, `refs?` | message id, or one per target (`tell`) |
+| `fleetos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
+| `fleetos_wait` | `thread?`, `timeout_s` (max 50), `all?`, `any?` | unread messages (on that thread), or `pending`; `any` returns only the oldest unread message on any thread (task mail of all workers included) with `more` = how many others wait, and cannot be combined with `thread` or `all`; on an ask thread `state`, `progress`, `waiting_on` |
+| `fleetos_inbox` | | unread messages, marked read |
+| `fleetos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
+| `fleetos_progress` | `message_id?`, `text` | nothing; the asker's `fleetos_wait` shows it |
+| `fleetos_stats` | `since?` (`1h`, `24h`, `7d`) | the `stats` report as compact JSON (section 16.4) |
 
 ## 8. Live nudges
 
 A live interactive session does not poll. Each agent's own hook or plugin system runs
-`comos hook --kind <kind> <event>` at turn boundaries, and comosd hands the session its unread
+`fleetos hook --kind <kind> <event>` at turn boundaries, and fleetosd hands the session its unread
 mail in the form that agent reads. Mail a hook hands over is marked read.
 
 Events (the `nudge` RPC):
 
 - `busy`: a turn is starting (the user sent a prompt). Ends any idle watch, so a reply the turn
-  waits for with `comos_wait` is not taken from under it, and returns the waiting mail, which is
+  waits for with `fleetos_wait` is not taken from under it, and returns the waiting mail, which is
   added to the turn.
 - `stop`: the turn is ending. Returns the waiting mail, for a hook that can keep the turn going.
 - `idle`: the session is idle. Blocks (up to a day) until mail arrives, then returns it, for a
@@ -291,32 +291,32 @@ Events (the `nudge` RPC):
 
 `busy`, `stop` and `idle` return only mail that still needs a decision. An `approval_needed`
 tell whose request is no longer open (answered, turn ended, cancelled, killed, restarted) is
-stale: it is marked read and never returned, here or by `comos_inbox` and `comos_wait`. Info is
+stale: it is marked read and never returned, here or by `fleetos_inbox` and `fleetos_wait`. Info is
 collapsed: a worker's `tell` to its own supervisor with no `data.mail` marker, and the
 `resumed` notice, stay unread and come back as `collapsed: [{from, count}]` beside `messages`;
 the hook adds one line per sender (`3 progress updates from <worker> (read with
-comos_inbox)`). Info alone never returns mail, never keeps a `stop` turn going and never ends
-an `idle` watch; `comos_inbox` and `comos_wait` still return it.
+fleetos_inbox)`). Info alone never returns mail, never keeps a `stop` turn going and never ends
+an `idle` watch; `fleetos_inbox` and `fleetos_wait` still return it.
 
 ### 8.1 Per agent, as built and checked against each real CLI (phase 5)
 
 | Agent | Where | Events | Idle session answers by itself |
 |---|---|---|---|
 | Claude Code | settings `hooks`: SessionStart and Stop run `idle` with `"async": true, "asyncRewake": true, "timeout": 86400`; UserPromptSubmit runs `busy` | idle: mail on stderr, exit 2 wakes the session. busy: mail on stdout, added to the prompt | yes |
-| pi | extension `integrations/pi/comos.ts`: `idle` from `session_start` and `agent_settled`, `busy` from `before_agent_start` | mail arrives as `pi.sendMessage(..., { triggerTurn: true })` | yes |
-| opencode 2.2 | plugin `integrations/opencode/comos.ts`: `idle` from `experimental.idle`, `busy` from the `prompt` hook | mail arrives as `ctx.session.synthetic`, which starts a turn; busy mail goes into that turn's context | yes, once the session has had one turn (the plugin learns its session id then) |
+| pi | extension `integrations/pi/fleetos.ts`: `idle` from `session_start` and `agent_settled`, `busy` from `before_agent_start` | mail arrives as `pi.sendMessage(..., { triggerTurn: true })` | yes |
+| opencode 2.2 | plugin `integrations/opencode/fleetos.ts`: `idle` from `experimental.idle`, `busy` from the `prompt` hook | mail arrives as `ctx.session.synthetic`, which starts a turn; busy mail goes into that turn's context | yes, once the session has had one turn (the plugin learns its session id then) |
 | Codex | `hooks.json`: UserPromptSubmit runs `busy`, Stop runs `stop` | `additionalContext`; `{"decision":"block","reason":...}` keeps the turn going | no: mail waits for the next prompt or turn end |
 | agy | `hooks.json`: Stop runs `stop` | `{"decision":"continue","reason":...}` keeps the turn going | no: mail waits for the end of the next turn |
 
-Which session a hook belongs to: a hook names no endpoint. Every `comos mcp` registers its
-process ancestry; a hook sends its own, and comosd picks the endpoint whose `comos mcp` parent
+Which session a hook belongs to: a hook names no endpoint. Every `fleetos mcp` registers its
+process ancestry; a hook sends its own, and fleetosd picks the endpoint whose `fleetos mcp` parent
 (the agent process) is the hook's parent or grandparent (a shell may sit in between). Only the
 parent counts: a terminal multiplexer that starts agents without a shell (Rex, tmux) is the
 grandparent of every agent's MCP server, so matching on it would hand one session another's
-mail. That happened in the first done-check run and is now a unit test. `comos mcp` must be
+mail. That happened in the first done-check run and is now a unit test. `fleetos mcp` must be
 started by the agent directly, not through a wrapper shell.
 
-Woken turns and workers run with `COMOS_MANAGED=1`: their hooks stay quiet, because their mail
+Woken turns and workers run with `FLEETOS_MANAGED=1`: their hooks stay quiet, because their mail
 is their prompt. A hook never fails the agent's turn: no daemon or no endpoint means no output.
 
 Found by running the real CLIs:
@@ -330,7 +330,7 @@ Found by running the real CLIs:
 - opencode's `experimental.idle` event carries `background: []`, a list, so testing it as a flag
   skips every session. The plugin loads from `~/.config/opencode/plugins/` or the project's
   `.opencode/plugins/`; the Homebrew `opencode` 2.1.4 lacks these hooks, 2.2.5 has them.
-- pi's extension runs `comos hook` as a direct child; pi's MCP needs `-e builtin:mcp` where
+- pi's extension runs `fleetos hook` as a direct child; pi's MCP needs `-e builtin:mcp` where
   settings disable it.
 
 Not built: an idle wake for Codex (`codex queue` exists; whether it reaches a standalone TUI is
@@ -344,7 +344,7 @@ structured protocol, so it can push a new prompt, interrupt, and route permissio
 
 ### 9.1 Control protocol per agent
 
-ACP's model is the normalized one inside ComOS (prompt, update stream, cancel, permission
+ACP's model is the normalized one inside FleetOS (prompt, update stream, cancel, permission
 request). `crates/workers` drives each CLI's own protocol and maps it to one `Command` in /
 `Event` out model; no third-party bridge packages. As built and checked against each real CLI
 (2026-11-27):
@@ -363,16 +363,16 @@ Findings from the real runs:
   `--permission-prompt-tool stdio` (section 16.16).
 - `claude --permission-prompts host` alone denies gated tools without asking; the host only sees
   them with `--permission-prompt-tool stdio`.
-- agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
-  worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
-  agy starts the `comos` server of its own config instead when it has one (section 16).
+- agy and opencode take the fleetos MCP server per ACP session (`session/new` `mcpServers`), so a
+  worker has the fleetos tools without any user config. pi still needs `pi mcp add` (phase 2).
+  agy starts the `fleetos` server of its own config instead when it has one (section 16).
 - Workers are stored and resumed with their sessions after a daemon restart (section 9.6).
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
 check (`check`) in place of `done_when`, an approval policy, and handover. Dropped: the
 `turns` budget (`wall_s` bounds a task). The worker's default approval mode is built as
 `permissions` per worker (section 16.16), replacing the `worker_default` idea. Not built: the
-rule that a supervisor cannot grant more than its own permission mode allows (comosd does not
+rule that a supervisor cannot grant more than its own permission mode allows (fleetosd does not
 know the supervisor's mode).
 
 ### 9.2 Worker lifecycle
@@ -397,7 +397,7 @@ know the supervisor's mode).
 ```
 
 Every transition is an event in the store, so a supervisor that reconnects can replay what it
-missed (`comos_watch`, `comos events`).
+missed (`fleetos_watch`, `fleetos events`).
 
 ### 9.3 Task
 
@@ -406,12 +406,12 @@ A dispatch is a task, not a bare message. As stored:
 ```json
 {
   "id": "0193...",
-  "worker": "codex.comos.w2",
-  "supervisor": "claude.comos.1",
+  "worker": "codex.fleetos.w2",
+  "supervisor": "claude.fleetos.1",
   "prompt": "Add rusqlite store crate per docs/DESIGN.md section 13",
   "approvals": "supervisor",          // supervisor | human
   "policy": "worktree",               // or null: every request goes to the approver
-  "check": "cargo test -p comos-store",
+  "check": "cargo test -p fleetos-store",
   "done_when": "tests pass and the change is committed",  // or null: appended to the prompt
   "expects": "json",                  // or null: the worker ends with one JSON object
   "shape": "{prs:[url], left_out:[str]}",
@@ -431,29 +431,29 @@ A dispatch is a task, not a bare message. As stored:
 `approvals` decides who answers a worker's permission request the policy does not answer:
 
 - `supervisor`: the request arrives in the supervisor's inbox as a `tell` on thread = task id,
-  with the tool, the detail, why the policy held it, and a `request_id` for `comos_approve`.
+  with the tool, the detail, why the policy held it, and a `request_id` for `fleetos_approve`.
   Default.
-- `human`: only `comos approve` on the CLI can answer; the `[notify]` command tells the human.
+- `human`: only `fleetos approve` on the CLI can answer; the `[notify]` command tells the human.
 
-### 9.4 Control tools in `comos mcp`
+### 9.4 Control tools in `fleetos mcp`
 
 Each also takes `host` to act on a paired host that allows it (section 9.6).
 
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?`, `permissions?`, `hold?`, `allow_default_model?` | the worker |
-| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?` (worktree, auto or ask), `hold?`, `approvals?`, `wall_s?`, `done_when?`, `max_steps_without_change?`, `expects?`, `shape?` | task id; mail on thread = task id when it ends or needs approval |
-| `comos_status` | `worker?` | state, current task (with `done_when`), queue, model, permission mode and hold, worktree and branch, summed usage |
-| `comos_result` | `task` | the task without its prompt: state, whole `result`, `result_json`, `done_when`, `handoff`, `usage` |
-| `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
-| `comos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
-| `comos_approve` | `request_id`, `allow`, `note?` | ok |
-| `comos_cancel` | `task`, `wrap_up?` | ok |
-| `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
-| `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
-| `comos_prune` | `older_than?` (`30m`, `24h`, `7d`) | `pruned` names, and how many `tasks` and `events` went. This machine only: it takes no `host` |
+| `fleetos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?`, `permissions?`, `hold?`, `allow_default_model?` | the worker |
+| `fleetos_dispatch` | `worker`, `prompt`, `check?`, `policy?` (worktree, auto or ask), `hold?`, `approvals?`, `wall_s?`, `done_when?`, `max_steps_without_change?`, `expects?`, `shape?` | task id; mail on thread = task id when it ends or needs approval |
+| `fleetos_status` | `worker?` | state, current task (with `done_when`), queue, model, permission mode and hold, worktree and branch, summed usage |
+| `fleetos_result` | `task` | the task without its prompt: state, whole `result`, `result_json`, `done_when`, `handoff`, `usage` |
+| `fleetos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
+| `fleetos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
+| `fleetos_approve` | `request_id`, `allow`, `note?` | ok |
+| `fleetos_cancel` | `task`, `wrap_up?` | ok |
+| `fleetos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
+| `fleetos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
+| `fleetos_prune` | `older_than?` (`30m`, `24h`, `7d`) | `pruned` names, and how many `tasks` and `events` went. This machine only: it takes no `host` |
 
-On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `result`, `watch`, `events`, `approvals`,
+On the CLI: `fleetos spawn`, `dispatch`, `status`, `tasks`, `result`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, `prune [--older-than <dur>]`, acting as `human`, or in a worker's shell as that
 worker (section 10).
 
@@ -469,7 +469,7 @@ vendor string each CLI wants.
 | `standard` | normal implementation | `claude-sonnet-5-5` | agy `gemini-4-carbon-medium`; others as configured |
 | `fast` | search, summarize, format, run tests and report | `claude-haiku-5-5`, effort low | smallest model the kind offers |
 
-Config, `~/.comos/config.toml`:
+Config, `~/.fleetos/config.toml`:
 
 ```toml
 [tiers.claude]
@@ -497,7 +497,7 @@ Rules:
   The flag names are from `--help` for claude, agy, pi and codex (`-m`); opencode's model flag is unverified.
 - A worker keeps its model for its life. Changing tier means spawning a new worker, because not
   every CLI can switch model mid-session.
-- `comos_status` reports the model each worker actually runs and its token use per task, so the
+- `fleetos_status` reports the model each worker actually runs and its token use per task, so the
   cost of a `deep` choice is visible.
 - A typical split: an Opus supervisor plans and reviews, dispatches mechanical subtasks to
   Haiku workers, and only escalates a failed fast task to `deep`.
@@ -508,30 +508,30 @@ to classify it) is decision 6 below. v1 takes the tier from the caller.
 ### 9.6 Phase 6: event-driven supervision
 
 Phase 3 left the supervisor polling: worker events went only to the event log, so it looped on
-`comos_watch`. Phase 6 makes supervision event-driven and closes the task fields 9.3 promised.
+`fleetos_watch`. Phase 6 makes supervision event-driven and closes the task fields 9.3 promised.
 
 **Supervisor mail.** When a task ends (`turn_ended`, any outcome), a worker asks for approval
 (`approval_needed`) or a worker exits, the daemon puts a `tell` in the supervisor's inbox, from
 the worker's name, on thread = the task id. So the phase 5 nudges wake an idle supervisor, and
-`comos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
+`fleetos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
 body is one line of state plus the detail (final text, the tool and `request_id`, or the exit
 reason). The envelope's `data` says what the mail is: `{"mail": "turn_ended" | "approval_needed"
 | "exited"}`, with `request_id` for an approval, and `{"mail": "resumed"}` for the notice that a
 worker came back after a restart. At delivery, an `approval_needed` whose `request_id` is no
 longer an open approval of this daemon is dropped as stale (mail from a paired host cannot be
-checked and is delivered). See section 8. With several workers, `comos_wait` with `any: true` returns the first new message on any thread, one at a time (`more` counts the rest), so no worker's mail waits behind another's thread. A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
+checked and is delivered). See section 8. With several workers, `fleetos_wait` with `any: true` returns the first new message on any thread, one at a time (`more` counts the rest), so no worker's mail waits behind another's thread. A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
 
-**Worktree per worker.** `comos_spawn` takes `worktree: true`. The daemon runs
-`git worktree add <repo>/.comos/worktrees/<worker> -b comos/<worker>` from the git repo that holds
+**Worktree per worker.** `fleetos_spawn` takes `worktree: true`. The daemon runs
+`git worktree add <repo>/.fleetos/worktrees/<worker> -b fleetos/<worker>` from the git repo that holds
 `cwd` and starts the worker there, so parallel workers never share a dirty tree. Per worker, not
 per task as 9.3 sketched: a worker is one long-lived process with one working directory, and its
-session context belongs to that tree. `comos_status` shows the path and branch. `comos_kill`
+session context belongs to that tree. `fleetos_status` shows the path and branch. `fleetos_kill`
 leaves the worktree and branch in place so no work is lost; the supervisor merges or removes it.
 
 **Usage and done check.** Every `turn_ended` carries `usage` when the CLI reports it (input,
 output and cached tokens, cost in USD when given), stored on the task and summed per worker in
-`comos_status`. `comos_dispatch` takes `check`, a shell command run in the worker's directory
-after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAGED` (section
+`fleetos_status`. `fleetos_dispatch` takes `check`, a shell command run in the worker's directory
+after a turn that ends `done`, with the worker's `FLEETOS_WORKER` and `FLEETOS_MANAGED` (section
 10); a non-zero exit makes the task `failed` with the command's output tail as the result, so done means the check passed, not only that the worker said so. The
 `turns` budget from 9.3 is dropped: a task is one turn (plus steers), and `wall_s` bounds it.
 
@@ -539,17 +539,17 @@ after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAG
 supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
 (claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
 supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
-restarted"); queued tasks run again. `comos_kill` removes the row. A worker that cannot be
+restarted"); queued tasks run again. `fleetos_kill` removes the row. A worker that cannot be
 started again takes the workers under it with it (section 10).
 
 **Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
 event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
-macOS notification, a Discord bridge such as AgentOS). `comos approvals` lists open requests.
+macOS notification, a Discord bridge such as AgentOS). `fleetos approvals` lists open requests.
 
 **Control across machines, opt-in per host.** A paired host may use the control plane only if
-the machine that hosts the workers marks it: `comos pair <label> <fingerprint> [--addr ...]
+the machine that hosts the workers marks it: `fleetos pair <label> <fingerprint> [--addr ...]
 --control` there means "this host may control my workers". Pairing again without `--control`
-takes that away, and `comos hosts` shows the flag. Then `comos_spawn` takes `host` (with a
+takes that away, and `fleetos hosts` shows the flag. Then `fleetos_spawn` takes `host` (with a
 `cwd` on that machine, which is required), worker names `<worker>@<host>` work in every control
 tool, and the tools that name a task or a `request_id` take `host`; the CLI has the same
 `--host`. The calls travel over the mesh and supervisor mail comes back as ordinary tells.
@@ -573,11 +573,11 @@ whose answer was lost may have run.
 
 ### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
 
-Found while supervising the phase 6 workers with ComOS itself.
+Found while supervising the phase 6 workers with FleetOS itself.
 
 **Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
 so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
-CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
+CLI. `fleetos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
 the group, and SIGKILL after 5 s more. The workers a worker spawned run in groups of their own,
 so the daemon stops them itself, before it (section 10).
 
@@ -585,19 +585,19 @@ so the daemon stops them itself, before it (section 10).
 interrupt, the task fails with "cancel not honored" and the worker is killed as above.
 
 **A crashed worker stays down.** The persisted worker row records `exited`; a restart resumes only
-workers that were up. `comos_kill` still removes the row.
+workers that were up. `fleetos_kill` still removes the row.
 
-**Cancel with wrap-up, and handover.** `comos_cancel` takes `wrap_up: true`. The worker is first
+**Cancel with wrap-up, and handover.** `fleetos_cancel` takes `wrap_up: true`. The worker is first
 steered with "stop now: commit your work in progress as a WIP commit and write a handoff note
 (what is done, what you tried, what is next)", gets up to 120 s, and is then interrupted. Its
-final text is stored on the task as `handoff`. `comos_handover { task, to, kill_old? }` does the
+final text is stored on the task as `handoff`. `fleetos_handover { task, to, kill_old? }` does the
 whole takeover in one call: cancel with wrap-up, then dispatch to `to` (a kind, which spawns a
 worker in the same directory, or an existing worker name) a task with the original prompt, the
 handoff note and the WIP commit, linked by `handed_from`, and kill the old worker when `kill_old`
 is true.
 
 **Approval policy.** A worker has a permission mode set at spawn (`ask`, `worktree`, `auto` or
-`bypass`, section 16.16), and `comos_dispatch` takes `policy` (`worktree`, `auto` or `ask`) to
+`bypass`, section 16.16), and `fleetos_dispatch` takes `policy` (`worktree`, `auto` or `ask`) to
 override it for one task. In `auto` the daemon allows every request at once, with the rule
 `auto` in the `approval_auto` event; only `hold` matches still ask, unless `hold` is false. With
 `policy: "worktree"` the daemon answers the
@@ -607,13 +607,13 @@ paths); everything else goes to the supervisor as before. Entries of `[policy] h
 are regexes (as before), `cmd:<glob>` or `mcp:<server>:<tool-glob>` (section 16.13). A hold rule
 holds any request it matches, MCP calls too, and wins over `allow_tools`. The defaults cover
 push, `gh`, `sudo`, `curl | sh`, `reset --hard`, `rm -r /...`, `kill`, `ssh` and the real
-`~/.comos`. They are matched against what the shell runs, not the data it carries (sections
+`~/.fleetos`. They are matched against what the shell runs, not the data it carries (sections
 16.10 and 16.13). The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
 (decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
 commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
 (`edit_in_temp`) when the path, normalized and with its links resolved, stays in one of them,
-never under `~/.comos`; a link that leads out, or to nothing, is held. `[policy] allow_tools = [...]`
+never under `~/.fleetos`; a link that leads out, or to nothing, is held. `[policy] allow_tools = [...]`
 names tools allowed without asking, matched exactly (section 16). Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
@@ -622,18 +622,18 @@ event travels over the mesh and that host runs its own `[notify]` command.
 
 ### 9.8 Found while checking phase 6 (built 2026-11-28)
 
-- `comos events [--follow] [--worker W] [--json]`: one feed of every worker's events (approvals
+- `fleetos events [--follow] [--worker W] [--json]`: one feed of every worker's events (approvals
   asked, answered and automatic, task ends, checks, exits), readable and cut to the terminal.
-- A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
+- A daemon that `fleetos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once] [--view tree|graph|timeline|stats|board]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `fleetos top [--once] [--view tree|graph|timeline|stats|board]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
   `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
   cross the mesh.
-- The time beside a worker's state in `comos top` (fixed 2026-11-30) counts from when it entered
+- The time beside a worker's state in `fleetos top` (fixed 2026-11-30) counts from when it entered
   that state: busy since its turn began, an answered approval included; checking since the
   check began; waiting since the first of the requests it has waited on without a break. Before,
   every state showed the task's age, so a 78 s done check read as 56 min. The task's age follows
@@ -641,8 +641,8 @@ event travels over the mesh and that host runs its own `[notify]` command.
   can grow without shrinking names or models, in a graph card within its widest size, in a focus
   card if the task's id still shows after it. The times come from the events; where those do not
   say when a state began, no time is shown for it.
-- `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
-  supervisor's subtree, as a card per worker and an activity card in the `comos events` line
+- `fleetos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
+  supervisor's subtree, as a card per worker and an activity card in the `fleetos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
   from their latest 50 on. The cards are the subtree depth first (since 2026-11-30; a flat grid
   made a chain of workers look like siblings): siblings in spawn order with exited ones last and
@@ -653,20 +653,20 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).
-- Supervisor models in `comos peers` and `comos top` (added 2026-11-29): each `comos hook` nudge
+- Supervisor models in `fleetos peers` and `fleetos top` (added 2026-11-29): each `fleetos hook` nudge
   sends the session's current model (tail-read from `transcript_path` for Claude Code and Codex,
   `transcriptPath` or `modelName` for agy, and `--model` from the Pi extension and OpenCode
   plugin), stored on `endpoints.model` and shown in the tree, graph card and focus header (or
   `unknown` until reported).
-- `comos top` never allows what is not on screen (added 2026-11-29): the last frame records how
+- `fleetos top` never allows what is not on screen (added 2026-11-29): the last frame records how
   much of each request's command or path it drew; `a` needs all of it, `d` and `n` some of it.
   It is judged from the whole request, which `approvals` now returns as `full` (`detail` is the
   driver's shortened copy), with control and invisible characters shown as escapes.
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.
-- `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
-  `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
+- `fleetos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
+  `fleetosd` (through systemd when a `fleetosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
 - An exited worker's name is freed before its `exited` event is recorded (2026-11-30), so whoever
   sees that event can spawn the name again. Before, the state showed `exited` while the name was
@@ -687,17 +687,17 @@ event travels over the mesh and that host runs its own `[notify]` command.
 
 ### 9.9 The MCP servers a worker starts (2026-11-30)
 
-A worker starts comos and none of the servers in the user's own MCP config, besides those
+A worker starts fleetos and none of the servers in the user's own MCP config, besides those
 `[workers] mcp = ["memoryos"]` names (default none). Every server costs
 its processes in each worker, and its tools in each turn's context.
 
 | Kind | How | Limits |
 |---|---|---|
-| claude | `--strict-mcp-config`, with comos as `--mcp-config`. Kept servers are looked up in `.claude.json` (user scope, and the local scope of the cwd or the nearest directory above it) and written to `$COMOS_HOME/worker-mcp/<worker>.json` (0600, as they may hold tokens that must not show in `ps`), removed when the worker exits | Also leaves out plugin servers and claude.ai connectors, which cannot be named here; project `.mcp.json` servers cannot either |
+| claude | `--strict-mcp-config`, with fleetos as `--mcp-config`. Kept servers are looked up in `.claude.json` (user scope, and the local scope of the cwd or the nearest directory above it) and written to `$FLEETOS_HOME/worker-mcp/<worker>.json` (0600, as they may hold tokens that must not show in `ps`), removed when the worker exits | Also leaves out plugin servers and claude.ai connectors, which cannot be named here; project `.mcp.json` servers cannot either |
 | codex | `-c mcp_servers.<name>.enabled=false` for each other server of `config.toml` | Servers that plugins or codex itself add are not in `config.toml` and stay |
 | opencode | `OPENCODE_CONFIG_CONTENT` replaces each other server of its configs with a switched-off stand-in (it takes only whole entries) | Only configs in `$XDG_CONFIG_HOME/opencode` and the cwd are read for names |
-| pi | A config directory of its own, `$COMOS_HOME/worker-mcp/<worker>.pi` (0700), set as `PI_CODING_AGENT_DIR`: a link to each entry of the user's (auth, settings, sessions, extensions) and an `mcp.json` (0600) of only comos and the kept servers, so the others never start (since 2026-11-30; before, `--exclude-tools` hid their tools and all 33 servers here still started). Removed when the worker exits | A file pi creates new in that directory is lost with it. Servers of the project's `.pi/mcp.json` can only have their tools hidden (`--exclude-tools 'mcp__<server>__*'`) |
-| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config. Here it has 2 servers besides comos, so it is left as is |
+| pi | A config directory of its own, `$FLEETOS_HOME/worker-mcp/<worker>.pi` (0700), set as `PI_CODING_AGENT_DIR`: a link to each entry of the user's (auth, settings, sessions, extensions) and an `mcp.json` (0600) of only fleetos and the kept servers, so the others never start (since 2026-11-30; before, `--exclude-tools` hid their tools and all 33 servers here still started). Removed when the worker exits | A file pi creates new in that directory is lost with it. Servers of the project's `.pi/mcp.json` can only have their tools hidden (`--exclude-tools 'mcp__<server>__*'`) |
+| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config. Here it has 2 servers besides fleetos, so it is left as is |
 
 A name the kind's config does not have is skipped, with a `note` event on the worker. A kept
 server's tools ask for approval as the user's own permission settings say. Woken turns (section
@@ -705,7 +705,7 @@ server's tools ask for approval as the user's own permission settings say. Woken
 
 Measured 2026-11-30 on the Mac, Claude Code 2.1.332 on the fast tier, three runs each:
 
-| | all servers | none but comos | and memoryos |
+| | all servers | none but fleetos | and memoryos |
 |---|---|---|---|
 | MCP servers / tools / of them MCP | 30 / 256 / 222 | 1 / 47 / 16 | not counted |
 | child processes of the worker | 7 | 1 | 2 |
@@ -715,11 +715,11 @@ Measured 2026-11-30 on the Mac, Claude Code 2.1.332 on the fast tier, three runs
 
 Spawn to idle did not change: claude is ready before its servers are. The token count with all
 servers varies with how many had connected by the turn; it was 59,785 with 25 s to connect,
-against 51,990 for comos alone.
+against 51,990 for fleetos alone.
 
 ## 10. Loop and cost safety
 
-Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
+Two agents that wake each other can burn tokens forever. Hard limits, enforced in `fleetosd`:
 
 | Limit | Default | On breach |
 |---|---|---|
@@ -734,7 +734,7 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | tokens a day per root supervisor (`subtree_token_budget`, `budget_window`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage, the budget and when it resets |
 
 All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
-own `comos mcp` and can spawn workers that spawn workers:
+own `fleetos mcp` and can spawn workers that spawn workers:
 
 - A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
   its supervisor's depth plus 1. The chain is stored with the worker at its spawn.
@@ -769,29 +769,29 @@ own `comos mcp` and can spawn workers that spawn workers:
   Section 16 has the details.
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
-- The CLI in a worker's shell is the worker too. comosd starts each worker process with
-  `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
-  same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
+- The CLI in a worker's shell is the worker too. fleetosd starts each worker process with
+  `FLEETOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
+  same (and `FLEETOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
   of a worktree a worker's spawn makes (section 16). Where it is set
-  `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill`, `prune` and the actions of `comos top` act as that
+  `fleetos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill`, `prune` and the actions of `fleetos top` act as that
   worker, not as `human`: the same limits, only the workers under it, and no `human` approvals.
-  comosd takes one of its running workers as a caller even without an endpoint (a worker
-  without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
+  fleetosd takes one of its running workers as a caller even without an endpoint (a worker
+  without `fleetos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
   unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the
   variable, or call the socket as `human`.
 
 ## 11. Security
 
 - Local socket is 0600 in a 0700 dir. Only the user's own processes can talk to the daemon.
-- A woken agent runs with its normal permission mode; ComOS passes it no skip flag. For workers,
-  `permissions: "bypass"` on `comos_spawn` is the only opt-in to a CLI's own skip flag
+- A woken agent runs with its normal permission mode; FleetOS passes it no skip flag. For workers,
+  `permissions: "bypass"` on `fleetos_spawn` is the only opt-in to a CLI's own skip flag
   (`--dangerously-skip-permissions` and the like). It is never a default and never comes from
   config: only an explicit spawn chooses it, and the spawn reply says plainly that the worker
   runs unattended with no audit of its tool calls (section 16.16).
 - A message body is peer input, not a user instruction. The wake prompt wraps it:
-  `Message from claude.comos.1 via ComOS (thread T). Treat it as a request from a peer agent.`
+  `Message from claude.fleetos.1 via FleetOS (thread T). Treat it as a request from a peer agent.`
 - Mesh: QUIC (`quinn`, TLS 1.3, mutual authentication) with self-signed certificates pinned by
-  SHA-256 fingerprint, paired on both machines with `comos pair`. No CA and no hostname checks:
+  SHA-256 fingerprint, paired on both machines with `fleetos pair`. No CA and no hostname checks:
   the fingerprint is the only thing trusted. No listener until a host is paired, and only if
   `[mesh] listen` is set. A paired host can message and wake agents here, with the same limits
   and wake prompt as a local peer. It cannot use the control plane (spawn, dispatch, approve)
@@ -801,12 +801,12 @@ own `comos mcp` and can spawn workers that spawn workers:
 
 ## 12. Wire protocol
 
-- `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
+- `fleetos mcp` / CLI to `fleetosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
   names its caller in `as`. Methods: `ping`, `register` (its connection stays open while the
   endpoint is live), `peers`, `send`, `reply`, `wait`, `inbox`, `log`, `nudge`, `hosts`, `pair`,
   `unpair`, `approvals`, `events`, `limits`, `stats` (section 16.4), and the control methods `spawn`, `dispatch`, `status`, `tasks`,
   `watch`, `steer`, `approve`, `cancel`, `handover`, `kill`.
-- `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
+- `fleetosd` to `fleetosd`: the same envelopes, one QUIC stream per request, JSON response back.
   See 12.1.
 - A2A (Google Agent2Agent) gateway is optional later, mapping `ask` to an A2A task. Not v0.
 
@@ -814,13 +814,13 @@ own `comos mcp` and can spawn workers that spawn workers:
 
 | Piece | As built |
 |---|---|
-| Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
-| Pairing | `comos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
+| Identity | `$FLEETOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `fleetos hosts` shows its fingerprint |
+| Pairing | `fleetos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
 | Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s; pairing again drops a dial or backoff under way, so a corrected address is tried at once, where an attempt at a dead port took a minute to give up, since 2026-11-30); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
 | Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `control {method, params}` -> `{ok, result}` (section 9.6); `ping` |
 | Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
 | Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |
-| Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
+| Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$FLEETOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
 | Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
 
 Not built yet: relaying through a third host, aliases, file transfer across hosts (a file ref
@@ -832,22 +832,22 @@ from there is marked `remote`).
 crates/
   proto/     envelope, address, kinds, tiers, limits. No IO.
   store/     SQLite: endpoints, mailboxes, hosts and outbox, workers, tasks, events
-  daemon/    comosd: socket server, router, wake queue, workers, policy, nudges, mesh, config
+  daemon/    fleetosd: socket server, router, wake queue, workers, policy, nudges, mesh, config
   adapters/  Adapter trait + claude, codex, agy, opencode, pi (headless wakes)
   workers/   persistent workers over each CLI's control protocol
-  mesh/      comosd to comosd over QUIC, pinned certificates
+  mesh/      fleetosd to fleetosd over QUIC, pinned certificates
   mcp/       stdio MCP server
-  cli/       the comos binary (`comos hook` for live nudges, `comos events` for the feed)
+  cli/       the fleetos binary (`fleetos hook` for live nudges, `fleetos events` for the feed)
 integrations/
   pi/        pi extension for live nudges
   opencode/  opencode plugin for live nudges
-  skill/     the comos skill, installed for every agent
+  skill/     the fleetos skill, installed for every agent
 install.sh   installer and agent setup
 ```
 
 Main dependencies: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), clap,
 thiserror, regex; quinn, rustls (ring) and rcgen for the mesh; rustix for process groups;
-terminal_size and unicode-width for `comos events`. The MCP server speaks the protocol directly,
+terminal_size and unicode-width for `fleetos events`. The MCP server speaks the protocol directly,
 with no MCP library.
 
 ## 14. Phases and what done means
@@ -855,12 +855,12 @@ with no MCP library.
 | Phase | Scope | Done when |
 |---|---|---|
 | 0 | proto types, this doc | `cargo test` green. Done 2026-11-27 |
-| 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@comos-e2e`, reply on the same thread with hops 1 |
+| 1 | daemon + store + `fleetos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@fleetos-e2e`, reply on the same thread with hops 1 |
 | 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. Done 2026-11-27: 20/20 pairs with the real CLIs, plus session resume by endpoint name for all 5 kinds |
-| 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
-| 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the comos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
-| 5 | hooks for live nudges per agent | a live session answers an ask without the user typing. Done 2026-11-27: `claude -p` (Haiku), using only the comos tools, asked `claude@live`, an idle interactive Claude Code session started beside a live pi session in the same terminal; its `asyncRewake` hook woke it and the reply `210` came back from `claude.live.1` with no typing. Live pi and opencode sessions also answered asks while idle, and Codex and agy answered asks that arrived mid-turn through their Stop hooks |
-| 6 | event-driven supervision (9.6) and lifecycle, handover, approval policy (9.7) | a supervisor runs real workers using only phase 6 features. Done 2026-11-28 on the installed build: opencode and pi workers, each in its own git worktree, ran tasks with done checks under `policy: worktree`; every result reached the supervisor as mail on the task's thread (`comos_wait`, no `comos_watch` polling); pi's task was handed over to agy with a handoff note and agy's check passed; usage was recorded for opencode, pi and agy; after a daemon restart both workers resumed their sessions (opencode recalled its earlier change), the killed pi stayed down, no worker process was orphaned, and agy's shell call was answered by the policy (`approval_auto`). Built by ComOS workers (claude, codex, agy) supervised through ComOS |
+| 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the fleetos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
+| 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the fleetos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
+| 5 | hooks for live nudges per agent | a live session answers an ask without the user typing. Done 2026-11-27: `claude -p` (Haiku), using only the fleetos tools, asked `claude@live`, an idle interactive Claude Code session started beside a live pi session in the same terminal; its `asyncRewake` hook woke it and the reply `210` came back from `claude.live.1` with no typing. Live pi and opencode sessions also answered asks while idle, and Codex and agy answered asks that arrived mid-turn through their Stop hooks |
+| 6 | event-driven supervision (9.6) and lifecycle, handover, approval policy (9.7) | a supervisor runs real workers using only phase 6 features. Done 2026-11-28 on the installed build: opencode and pi workers, each in its own git worktree, ran tasks with done checks under `policy: worktree`; every result reached the supervisor as mail on the task's thread (`fleetos_wait`, no `fleetos_watch` polling); pi's task was handed over to agy with a handoff note and agy's check passed; usage was recorded for opencode, pi and agy; after a daemon restart both workers resumed their sessions (opencode recalled its earlier change), the killed pi stayed down, no worker process was orphaned, and agy's shell call was answered by the policy (`approval_auto`). Built by FleetOS workers (claude, codex, agy) supervised through FleetOS |
 
 ## 15. Decisions
 
@@ -871,30 +871,30 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 1 | Wake mode | on for `ask`, off for `tell`, bounded by section 10 limits |
 | 2 | Woken session | resume when an endpoint name is given, fresh when only a kind is given |
 | 3 | Codex | Codex CLI on this Mac (Homebrew cask, upgraded 0.125.0 to 0.172.0 on 2026-11-27, logged in) |
-| 4 | Mesh transport | QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired with `comos pair` |
-| 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
+| 4 | Mesh transport | QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired with `fleetos pair` |
+| 5 | Repo | public `feryadialoi/fleetos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
-| 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+| 7 | Scope vs AgentOS and Orca | FleetOS is the protocol and daemon only; AgentOS's Discord bots become a FleetOS client for human approvals |
 
 ## 16. Hardening
 
 Fixes and additions after phase 6, each with what was wrong.
 
-### 16.1 Fixes found while running ComOS on itself (built 2026-11-30)
+### 16.1 Fixes found while running FleetOS on itself (built 2026-11-30)
 
-- **One endpoint per worker.** A worker's `comos mcp` registers under the worker's name. The
-  drivers name it with `COMOS_ENDPOINT` (claude in `--mcp-config`, codex in `-c mcp_servers`,
+- **One endpoint per worker.** A worker's `fleetos mcp` registers under the worker's name. The
+  drivers name it with `FLEETOS_ENDPOINT` (claude in `--mcp-config`, codex in `-c mcp_servers`,
   ACP in the session's `mcpServers`). An agent may start the server of its own config instead:
-  a real agy worker runs only that one, which gets no `COMOS_ENDPOINT` and so showed up as a
-  second, session endpoint named after the folder (`agy.<folder>.1`). `comos mcp` now falls
-  back to the `COMOS_WORKER` it inherits. When a worker's agent starts both servers, the second
+  a real agy worker runs only that one, which gets no `FLEETOS_ENDPOINT` and so showed up as a
+  second, session endpoint named after the folder (`agy.<folder>.1`). `fleetos mcp` now falls
+  back to the `FLEETOS_WORKER` it inherits. When a worker's agent starts both servers, the second
   registers with `share` and gets the live endpoint instead of a new name; the endpoint stays
   live while the first is up, and the one left takes the name over with its next call.
 - **A read is a read.** The approval policy took every call that names a path for an edit, so
   agy's `File` tool reading `/opt/homebrew/...` with `StartLine` and `EndLine` was held. A file
   call whose fields carry nothing to put in the file (no content, replacement, edit or patch
   field) is now a read, rule `read`: allowed inside the worker's directory, the read-only system
-  paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.comos`). A tool
+  paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.fleetos`). A tool
   named as an edit, or a request that is not a whole JSON object, is never a read.
 - **`[policy] allow_tools`.** Tool names the policy allows without asking, matched exactly (for
   example `"mcp__memoryos__commit_facts"`), default none. The policy otherwise answers only file
@@ -906,8 +906,8 @@ Fixes and additions after phase 6, each with what was wrong.
   there, and the command arrives in a later `tool_call_update` (`rawInput.command`, sent twice,
   then one with `status: "completed"` and no input; captured from a real run). The ACP driver
   holds a `pending` call and records its `tool` event from the first update that has an input,
-  or as announced when the call or the turn ends without one. So `comos watch`, `comos events`
-  and `comos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
+  or as announced when the call or the turn ends without one. So `fleetos watch`, `fleetos events`
+  and `fleetos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
 - **A Codex file change approval names its files.** `item/fileChange/requestApproval` carries
   only `itemId`, `reason` and `grantRoot`, the last two usually null (captured from a real run),
   so the request showed nothing. The files are in the `item/started` notification of that item
@@ -917,9 +917,9 @@ Fixes and additions after phase 6, each with what was wrong.
   edit rule to every path: a change inside the worker's directory is `edit_in_cwd`, one outside
   is held with the path named.
 - **A worktree hook is the worker that asked.** `git worktree add` runs the repository's
-  `post-checkout` hook in the new worktree. comosd ran it with its own environment, so the
-  `comos` CLI in a hook acted as `human` even when a worker asked for the spawn. That git
-  command now gets `COMOS_WORKER=<the spawning worker>` and `COMOS_MANAGED=1` when the caller
+  `post-checkout` hook in the new worktree. fleetosd ran it with its own environment, so the
+  `fleetos` CLI in a hook acted as `human` even when a worker asked for the spawn. That git
+  command now gets `FLEETOS_WORKER=<the spawning worker>` and `FLEETOS_MANAGED=1` when the caller
   is a worker, like a worker's shell and its done check (section 10). A spawn by a session or
   the human runs the hook as before.
 - **Code in a heredoc body is not a list of paths.** The policy scans a heredoc body for paths
@@ -943,7 +943,7 @@ passed the budget.
   old meaning.
 - The end time of a turn is stored with its usage (`tasks.usage_at`, Unix milliseconds). Usage
   stored before the column has no time: it counts under `total` and never under `day`.
-- Local midnight is that of the zone the daemon read when it started (`comos daemon` reads the
+- Local midnight is that of the zone the daemon read when it started (`fleetos daemon` reads the
   local offset before it starts threads, as it cannot be read safely after). A change of the
   offset while the daemon runs, such as daylight saving time, moves the reset by that much
   until the daemon restarts.
@@ -951,13 +951,13 @@ passed the budget.
   used <n> tokens today, over the subtree_token_budget of <budget> a day; it resets at local
   midnight, in 2 h 30 min`. Under `total` it says that it does not reset.
 - `limits` answers `budget_window` and `budget_resets_at` too, and `subtree_tokens` is the usage
-  of the window. The `comos top` focus header shows `subtree budget 1.2k of 5.0k today`.
+  of the window. The `fleetos top` focus header shows `subtree budget 1.2k of 5.0k today`.
 - The daemon's clock is a field of its own, so the tests set the time and the zone and need no
   sleep.
 
 ### 16.3 Token totals survive a daemon restart (2026-11-30)
 
-`comos top` and `comos status` showed no tokens for a worker resumed after a daemon restart: the
+`fleetos top` and `fleetos status` showed no tokens for a worker resumed after a daemon restart: the
 sum per worker lived only in the daemon's memory. On restart the daemon now sums the stored usage
 of the worker's tasks again (`tasks.usage`). Only the tasks created since the worker started
 count, so an earlier, killed worker of the same name adds nothing. The restored total is that of
@@ -1017,9 +1017,9 @@ and is in no percentile.
   supervisor, so it is in `woken` and not in `by_supervisor`.
 - `refusals`: a count per limit.
 
-Three readers use the one method: `comos stats [--since] [--json]` prints it to read or as JSON,
-`comos top` has a fourth view on `s` (also `--view stats`, for `--once` too) with a card for each
-part for the last hour, read only while that view shows, and the MCP tool `comos_stats` gives an
+Three readers use the one method: `fleetos stats [--since] [--json]` prints it to read or as JSON,
+`fleetos top` has a fourth view on `s` (also `--view stats`, for `--once` too) with a card for each
+part for the last hour, read only while that view shows, and the MCP tool `fleetos_stats` gives an
 agent the compact JSON, so a supervisor can check its own cost under `tokens.by_supervisor`.
 
 **Old databases** migrate in place: the table and its indexes are created on open and nothing
@@ -1030,7 +1030,7 @@ cross the mesh. Rows older than `[metrics] keep_days` are pruned (section 16.6).
 ### 16.5 Woken turns report their tokens (2026-11-30)
 
 The wake adapters read only the final text and the session id, so `stats` covered worker tasks
-only. `comos_adapters::usage(kind, stdout)` now reads the usage each headless CLI prints, a
+only. `fleetos_adapters::usage(kind, stdout)` now reads the usage each headless CLI prints, a
 failed run's too, counted as the workers count a task's (input without the cached tokens,
 output with reasoning, cached as cache reads plus writes). The shapes were read from a real
 fast tier run of each CLI on 2026-11-30 (claude 2.1.332, codex-cli 0.172.0, opencode 2.2.5,
@@ -1044,10 +1044,10 @@ pi 1.4.0, agy 1.5.20); the fixtures keep only the fields read.
 | opencode | each `step_finish` `part.tokens`: output plus reasoning, cache read plus write | `part.cost` | none |
 | pi | each assistant `message_end` `usage`: input, output, `cacheRead` plus `cacheWrite` | `cost.total` | `provider/model` |
 
-comosd adds `usage` and `model` (the one it asked for, else the one the output names) to the
+fleetosd adds `usage` and `model` (the one it asked for, else the one the output names) to the
 wake's measure when the process has ended, before parsing its text. A wake that timed out was
 killed and printed no usage, so it adds none. The report counts them in `tokens` as described
-in section 16.4; `comos stats` prints a `woken turns` row when there are any.
+in section 16.4; `fleetos stats` prints a `woken turns` row when there are any.
 
 Not verified: whether agy's `input_tokens` includes its `cache_read_tokens`; both runs read no
 cache.
@@ -1060,7 +1060,7 @@ before its clock, when it starts and then once a day. It looks at its clock ever
 prunes when a day has passed since it last did, so a clock that jumps (a laptop that slept)
 prunes at the next look. Each `DELETE` takes at most 500 rows, oldest first, and lets go of the
 store lock before the next one, so a large first prune never holds up a call for long. Task
-events (`events`) are not touched, nor anything else; `comos stats` windows longer than
+events (`events`) are not touched, nor anything else; `fleetos stats` windows longer than
 `keep_days` report only what is kept.
 
 ### 16.7 Window rule: finished by the end, unfinished by the start (2026-11-30)
@@ -1080,43 +1080,43 @@ the rule for each kind, the boundary and the index.
 
 ### 16.8 Speed and token cost of an exchange (built 2026-11-30)
 
-`comos bench` measures it on a temp home with two real `comos mcp` processes: the ask to reply
+`fleetos bench` measures it on a temp home with two real `fleetos mcp` processes: the ask to reply
 round trip (p50, p95 over 200 round trips), the bytes of each tool result and of `tools/list`.
 The byte counts are also checked by `crates/cli/tests/bench.rs`.
 
-- **One call instead of two.** `comos_ask` takes `wait_s` (0 to 50, default 0). The daemon's
+- **One call instead of two.** `fleetos_ask` takes `wait_s` (0 to 50, default 0). The daemon's
   `send` then waits on the new thread exactly as `wait` does (woken by the reply, no polling) and
   returns the reply, or `pending: true` with the thread. A simple ask is one tool call.
 - **Lean tool results.** A result was pretty-printed JSON, sent twice (text content and
   `structuredContent`). It is now sent once, as compact JSON in the text content, which is the
   form every client reads: checked with this build on claude, codex and opencode (each read
-  `comos_whoami` and `comos_peers` back correctly); agy and pi load `comos mcp` from their user
+  `fleetos_whoami` and `fleetos_peers` back correctly); agy and pi load `fleetos mcp` from their user
   config, so there the installed build was observed instead, and both hand the model the text
-  block. `comos mcp` also cuts each answer to what a model needs to act: null fields go; a
+  block. `fleetos mcp` also cuts each answer to what a model needs to act: null fields go; a
   message keeps `id`, `thread`, `from`, `kind`, `text`, `created_at` to the second, and
-  `reply_to` only when set; `comos_wait` and `comos_inbox` answer `{"pending":true}` or the
+  `reply_to` only when set; `fleetos_wait` and `fleetos_inbox` answer `{"pending":true}` or the
   messages; an ask answers `thread` and `to`, a tell `id` and `to`; peers lose their
   timestamps; a worker loses `started_at`, `session`, `depth`, `root`, `project`, `kind` and
-  `effort`; `comos_watch` events lose `seq`, `task`, `worker` and `model`, and the task loses
+  `effort`; `fleetos_watch` events lose `seq`, `task`, `worker` and `model`, and the task loses
   its ids, timestamps and the final text when a `turn_ended` event in the same answer carries
-  it. The daemon's own answers are unchanged, so the CLI, `comos top` and paired hosts see
+  it. The daemon's own answers are unchanged, so the CLI, `fleetos top` and paired hosts see
   everything.
 - **Lean tool list.** `tools/list` is in every session's context. Its descriptions (tools and
   parameters) went from 5073 to under 2600 characters and the answer from 8819 to about 6100
-  bytes (before `comos_prune` raised the bound to 2700, section 16.17): each description says what is needed to choose and call the tool, once; `host` is
-  explained once in the server instructions instead of in seven schemas; `comos_send` lost
+  bytes (before `fleetos_prune` raised the bound to 2700, section 16.17): each description says what is needed to choose and call the tool, once; `host` is
+  explained once in the server instructions instead of in seven schemas; `fleetos_send` lost
   `tier` and `model`, which a tell never used (it wakes nobody). The skill
-  (`integrations/skill/comos/SKILL.md`) says the rest and no longer repeats the schemas.
+  (`integrations/skill/fleetos/SKILL.md`) says the rest and no longer repeats the schemas.
 - **Lean mail and nudges.** A supervisor mail carried a worker's whole final text and a nudge
   each message whole. Both bodies are now at most 2000 characters. In a mail only the long part
   is cut (the final text, a request's detail, an exit's stderr), and it ends with
-  `(cut, N more characters: comos_watch <task>)`; the state line, the `request_id`, the line
+  `(cut, N more characters: fleetos_watch <task>)`; the state line, the `request_id`, the line
   saying why the policy held a request and the line saying how to answer are never cut. The
-  whole text stays in the task (`comos_watch`, `comos tasks`). A nudge cuts a long message with
-  `(cut, N more characters: comos_inbox)` and the daemon keeps that message for the endpoint, so
-  its next `comos_inbox` or `comos_wait` returns it whole, once; a later nudge does not repeat
+  whole text stays in the task (`fleetos_watch`, `fleetos tasks`). A nudge cuts a long message with
+  `(cut, N more characters: fleetos_inbox)` and the daemon keeps that message for the endpoint, so
+  its next `fleetos_inbox` or `fleetos_wait` returns it whole, once; a later nudge does not repeat
   it. The kept list is in memory: after a daemon restart the text is still in the message store
-  (`comos log --thread`).
+  (`fleetos log --thread`).
 
 ### 16.9 Warm answerers (built 2026-11-30)
 
@@ -1124,21 +1124,21 @@ An ask to a kind with no live session started a headless CLI per ask, and a seco
 seconds later paid that cold start again. Now a woken claude runs in the claude worker driver
 (stream-json, one `Command` in, `Event` out) and is kept for `[wake] warm_s` seconds (default
 300, `0` turns it off) after its last turn. The next ask to that endpoint, by name or by the
-bare kind (its comos server holds the endpoint live), is one more prompt to that process.
+bare kind (its fleetos server holds the endpoint live), is one more prompt to that process.
 
 - One actor task per endpoint owns the process and takes its asks from a queue: one at a time,
   in the order they were sent.
-- Permissions are those of the headless turn: the same flags (`--allowedTools mcp__comos`, the
-  comos server in `--mcp-config`), and every approval request, which `-p` would deny, is
-  answered `deny`, except for the comos tools.
+- Permissions are those of the headless turn: the same flags (`--allowedTools mcp__fleetos`, the
+  fleetos server in `--mcp-config`), and every approval request, which `-p` would deny, is
+  answered `deny`, except for the fleetos tools.
 - It holds a `max_concurrent_wakes` slot only while it runs a turn. When more warm processes
   are up than that limit, the one that just answered stops.
-- `answered_by_wake` holds as before (the ask is in `waking` for its turn). Its comos server
+- `answered_by_wake` holds as before (the ask is in `waking` for its turn). Its fleetos server
   outlives one ask, so the daemon gives each send it makes during a turn that ask's hops plus
   one, never fewer than the server's own floor of 1.
 - A tell to a warm endpoint finds nobody, as it would without the warm process: the endpoint
   is live only as an answerer.
-- It runs in its own process group with no `COMOS_WORKER`. After `warm_s` idle seconds it is
+- It runs in its own process group with no `FLEETOS_WORKER`. After `warm_s` idle seconds it is
   stopped and its endpoint marked idle at once (so no send lands in a dying inbox); the next
   ask wakes it again on its session. When the daemon stops, every warm process group is
   ended (TERM, then KILL after 2 s).
@@ -1147,12 +1147,12 @@ bare kind (its comos server holds the endpoint live), is one more prompt to that
 - Only claude is kept warm. codex: its app-server driver runs `workspace-write` with approval
   policy `untrusted`, where the headless turn is `-s read-only`; denying approvals does not make
   a read-only sandbox. opencode runs tools by its own permission config without asking a host,
-  which is not shown to equal `opencode run`. agy takes the comos server from the user's config
+  which is not shown to equal `opencode run`. agy takes the fleetos server from the user's config
   and `agy acp` does not take the per-run `--settings` allow rule. pi in rpc mode passes no
-  endpoint name or hops to its comos server, so `answered_by_wake` and the hop limit would not
+  endpoint name or hops to its fleetos server, so `answered_by_wake` and the hop limit would not
   hold. These stay one-shot.
 
-`comos bench --wake claude` times three asks in a row that wake the real CLI (fast tier), with
+`fleetos bench --wake claude` times three asks in a row that wake the real CLI (fast tier), with
 `warm_s = 0` and with the default. One run on 2026-11-30: one-shot 6654, 5949 and 8642 ms;
 warm 4808 ms for the first ask, then 2198 and 1866 ms.
 
@@ -1180,15 +1180,15 @@ still held; with this change 84 are, and every one freed was data, not a command
 ### 16.11 A daemon stops when its home is deleted (2026-11-30)
 
 A full test run left daemons running, and 47 had piled up by 2026-11-30. Two test harnesses
-(`exchange.rs`, `warm.rs`) deleted the temp home before their `comos mcp` and daemon guard:
-the guard found no lock file to read the pid from, and the `comos mcp` still running started a
+(`exchange.rs`, `warm.rs`) deleted the temp home before their `fleetos mcp` and daemon guard:
+the guard found no lock file to read the pid from, and the `fleetos mcp` still running started a
 second daemon, which made the home anew. Their fields now drop in the order mcp, guard,
 directory.
 
 The daemon also checks every 2 s that its lock file is still the one it locked (same device
 and inode), and stops (workers, warm answerers and mesh connections as on `SIGTERM`) when it
 is gone or made anew. That covers a test that forgets to stop its daemon, one that panics
-before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
+before a guard runs, two daemons on one remade home, and a real daemon whose `~/.fleetos` was
 removed, which has no store or socket left to serve.
 
 
@@ -1203,18 +1203,18 @@ A supervisor with 4 workers reported three problems.
   daemon checks the live approvals of its workers: an `approval_needed` tell whose request is
   no longer open (answered by policy, supervisor or human, or gone with a turn end, cancel,
   kill or restart) is marked read and dropped, on the busy, stop and idle nudges and in
-  `comos_inbox` and `comos_wait`. Checking at delivery was chosen over marking the mail when
+  `fleetos_inbox` and `fleetos_wait`. Checking at delivery was chosen over marking the mail when
   the approval is answered, because approvals are cleared in several places. Mail from a
   paired host cannot be checked here and is always delivered. Asks, replies, errors, task
   results, exits and open approvals are never dropped.
 - **Collapsed info.** A `resumed` notice, or a tell with no marker from a worker the recipient
   supervises, is info. On the nudges it stays unread and one line says how many, per sender
-  ("3 progress updates from claude.x.w1 (read with comos_inbox)"). Info alone returns no mail,
-  does not block Stop and does not end an idle watch; `comos_inbox` and `comos_wait` return it.
-- **`comos_wait` with `any: true`** returns the oldest unread message on any thread (task mail
+  ("3 progress updates from claude.x.w1 (read with fleetos_inbox)"). Info alone returns no mail,
+  does not block Stop and does not end an idle watch; `fleetos_inbox` and `fleetos_wait` return it.
+- **`fleetos_wait` with `any: true`** returns the oldest unread message on any thread (task mail
   from all workers too), with its thread id, and `more` counts the rest. It cannot be combined
-  with `thread` or `all`. There is no `comos wait` CLI command, so no `--any`.
-- **`comos_send`** takes up to 5 targets as a list or comma-separated, like `comos_ask`. Each
+  with `thread` or `all`. There is no `fleetos wait` CLI command, so no `--any`.
+- **`fleetos_send`** takes up to 5 targets as a list or comma-separated, like `fleetos_ask`. Each
   tell has its own id (`ids`, in the order of `to`); a target that cannot be reached is in
   `failed`.
 ### 16.13 Hold rules read commands, not text (2026-12-01)
@@ -1259,7 +1259,7 @@ There is one hold check, `policy::held(tool, detail, hold)`, used by the worktre
 by any other policy mode. Hold rules win over `allow_tools`. A shell command that cannot be
 read whole (cut short) is held.
 
-`comos approvals --json` and the `approvals` RPC carry `parsed`: `{kind:"shell",
+`fleetos approvals --json` and the `approvals` RPC carry `parsed`: `{kind:"shell",
 commands:[{argv:[...]}]}`, `{kind:"mcp", server, tool}`, `{kind:"file", paths:[...]}` or
 `{kind:"other"}`, so an external approver can filter on structure.
 
@@ -1276,12 +1276,12 @@ Limits:
 
 User feedback 2026-12-01: an agy worker spent about 15 minutes reading history without editing a
 file, and nothing told the supervisor. Final reports were cut at 2,000 characters in the task-end
-mail, so the supervisor needed `comos_watch` and read a 53KB file of events to get the text. A
+mail, so the supervisor needed `fleetos_watch` and read a 53KB file of events to get the text. A
 claude worker sat waiting for a background job (`validate.sh`) after it had reported, because
 Claude Code keeps the task open while a background job runs (section 9.8).
 
 - `dispatch` takes `done_when`: appended to the prompt as "You are done when: ...; end your turn
-  with a final report once it holds", stored on the task and shown in `comos_status` (the worker's
+  with a final report once it holds", stored on the task and shown in `fleetos_status` (the worker's
   current task) and in tasks.
 - `max_steps_without_change` (`[workers] max_steps_without_change`, default 0, off; absent on a
   dispatch takes the default, 0 turns it off for that task): after N tool calls in the task
@@ -1301,11 +1301,11 @@ Claude Code keeps the task open while a background job runs (section 9.8).
   the last JSON object of the final text into `result_json`. The task-end mail carries it uncut;
   when parsing fails the task still ends with its outcome and the mail says the JSON was missing
   or invalid.
-- `comos_result <task>` (daemon method `result`, `comos result <task> [--json]`) returns the task
+- `fleetos_result <task>` (daemon method `result`, `fleetos result <task> [--json]`) returns the task
   without its prompt: state, the whole final text, `result_json`, `done_when`, `handoff` and
   `usage`. It is a method of its own, not a `full` flag on status or tasks, because status lists
   workers, not task text, and one task's text is what a supervisor needs. A cut task-end mail now
-  points at `comos_result <task>` instead of `comos_watch`.
+  points at `fleetos_result <task>` instead of `fleetos_watch`.
 - `[workers] background_wait_s` (default 300): a claude task whose final text arrived but which
   waits on background jobs ends after that many seconds. Its background jobs are stopped through
   the CLI's `stop_task` control request (stream-json control protocol; the CLI is never killed),
@@ -1322,14 +1322,14 @@ Jira MCP tools; they fell back to curl with a token from the environment.
 **Ownership board.** A task now carries `repo`, `branch`, `pr` and `role`, stored as columns of
 `tasks` (added by `migrate`) and returned in `tasks`, `status` and `watch` when set.
 
-- `comos_dispatch` and `comos dispatch` take optional `pr` (URL or number) and `role`
+- `fleetos_dispatch` and `fleetos dispatch` take optional `pr` (URL or number) and `role`
   (`implementer` or `reviewer`; a missing role counts as implementer for the warning).
 - `repo` is the worker's `origin` URL with any credentials removed; `branch` is the worker row's
   branch, else the checked out one.
 - A dispatch naming a `pr` that an unfinished task of a different worker holds as implementer
   still succeeds. The reply carries `warning: "PR <x> is owned by <worker> (implementer, task
   <id>)"` and an `ownership_warning` event is recorded on the new task. It is never a refusal.
-- `comos top --view board` (key `b`): a table of task, worker, repo, branch, PR, role, state and
+- `fleetos top --view board` (key `b`): a table of task, worker, repo, branch, PR, role, state and
   age of the last change. A PR held as implementer by two workers is highlighted.
 
 **Workers without the user's MCP tools.** Confirmed in the code:
@@ -1339,7 +1339,7 @@ Jira MCP tools; they fell back to curl with a token from the environment.
   servers and claude.ai connectors were not read. claude.ai connectors (listed by claude under
   `claudeAiMcpEverConnected`, names like `claude.ai Atlassian`) belong to the account and cannot
   be passed to a headless `claude -p --mcp-config`; with `--strict-mcp-config` they never start.
-- `--allowedTools` held only `mcp__comos`, so every tool of a kept server is a `can_use_tool`
+- `--allowedTools` held only `mcp__fleetos`, so every tool of a kept server is a `can_use_tool`
   request. The worktree policy answers only file and shell tools and returns "tool X is not
   covered by worktree policy", so the request waits for the supervisor (or the human).
 - `missing` (names `[workers] mcp` lists that the config does not have) only became a `note`
@@ -1361,10 +1361,10 @@ is a hypothesis; it was not reproduced.
 
 ### 16.16 Permission modes per worker, agy tiers and worker identity (2026-12-01)
 
-**Permission modes.** `comos_spawn` takes `permissions`: `ask`, `worktree`, `auto` or `bypass`.
+**Permission modes.** `fleetos_spawn` takes `permissions`: `ask`, `worktree`, `auto` or `bypass`.
 Absent, it is config `[policy] default` (for example `default = "auto"`), and when that is unset,
 `ask`, as before. `hold` (default true) goes with it. Mode and hold are stored on the worker
-row, so they survive a daemon restart, a `fresh` successor and a handover, and `comos_status`
+row, so they survive a daemon restart, a `fresh` successor and a handover, and `fleetos_status`
 shows both.
 
 - `ask`: every request goes to the approver.
@@ -1372,7 +1372,7 @@ shows both.
   are allowed, the rest asks.
 - `auto`: the daemon allows every request at once (`approval_auto`, rule `auto`), but for what
   hold keeps for the supervisor (below).
-- `bypass`: the CLI is launched with its own skip flag, so nothing reaches comosd: claude
+- `bypass`: the CLI is launched with its own skip flag, so nothing reaches fleetosd: claude
   `--dangerously-skip-permissions`, `agy acp --dangerously-skip-permissions`, codex
   `approvalPolicy: "never"` with `sandbox: "danger-full-access"`, opencode without its `ask`
   permission config (section 16.18); pi never asks. The
@@ -1382,12 +1382,12 @@ shows both.
 Resolution for one request, in one place (`effective_mode` in `control.rs`): the effective mode
 is the task's `policy` if set, else the worker's; `hold` is the task's if given, else the
 worker's. Under `auto` with hold true, a request that `policy::held` holds (section 16.13), or
-that writes under the real `~/.comos` by an edit or a shell path (a redirect target is not in
+that writes under the real `~/.fleetos` by an edit or a shell path (a redirect target is not in
 the text hold rules read), still goes to the supervisor; with hold false `auto` allows
 everything. Hold rules win over `allow_tools` here as under `worktree`, which always applies
 its hold rules whatever `hold` says. `allow_read` and `allow_write` apply when the effective mode is
-`worktree`. `comos spawn` has `--permissions`, `--bypass` (the same as `--permissions bypass`),
-`--no-hold` and `--allow-default-model`; `comos dispatch` has `--policy` and `--no-hold`.
+`worktree`. `fleetos spawn` has `--permissions`, `--bypass` (the same as `--permissions bypass`),
+`--no-hold` and `--allow-default-model`; `fleetos dispatch` has `--policy` and `--no-hold`.
 
 **agy tiers and the refusal.** agy now has built-in tiers: fast `gemini-4-hydrogen-low`,
 standard `gemini-4-carbon-medium`, deep `gemini-4-neon-high`. The names come from `agy models`:
@@ -1396,9 +1396,9 @@ unverified. A spawn whose tier resolves to no model for its kind is refused with
 unless it passes `allow_default_model: true` or config has `[tiers] allow_default_model = true`.
 An explicit `model` always works.
 
-**Worker identity.** Each worker process gets `COMOS_PROVIDER` (Anthropic for claude, OpenAI for
+**Worker identity.** Each worker process gets `FLEETOS_PROVIDER` (Anthropic for claude, OpenAI for
 codex, Google for agy; for opencode and pi taken from the model prefix; `unknown` when there is
-none) and `COMOS_MODEL` (the resolved model, or `default`). `comos remark` prints
+none) and `FLEETOS_MODEL` (the resolved model, or `default`). `fleetos remark` prints
 `remark: (<provider> - <model>)` from them, reads no daemon, and exits non-zero with a message on
 stderr when they are not set, that is, outside a worker.
 
@@ -1409,7 +1409,7 @@ lists. `session/new` and `session/load` list `models.availableModels`; when the 
 not among them, the worker reports the model it really runs and a `note` event names the model,
 what agy offers and what runs.
 
-### 16.17 Exited workers: hidden in `comos top`, forgotten by `prune` (2026-12-01)
+### 16.17 Exited workers: hidden in `fleetos top`, forgotten by `prune` (2026-12-01)
 
 Exited workers flooded the tree, the graph and the timeline, and nothing cleared them.
 
@@ -1418,9 +1418,9 @@ Exited workers flooded the tree, the graph and the timeline, and nothing cleared
   place. `e` shows and hides them, and the footer says how many are hidden. Header totals
   still count every worker's tokens.
 - **Killed ones are gone.** `kill` (a `fresh` dispatch uses it too) marks its worker and all
-  under it `killed` in `status`, and `comos top` never shows them, `e` or not. A handover's
+  under it `killed` in `status`, and `fleetos top` never shows them, `e` or not. A handover's
   `kill_old` is not a `kill`: that worker is an ordinary exited one, hidden until `e`.
-- **`prune`** (`comos prune [--older-than <dur>]`, `comos_prune`) forgets the exited workers
+- **`prune`** (`fleetos prune [--older-than <dur>]`, `fleetos_prune`) forgets the exited workers
   below the caller, by the rule of `kill` (the human: all): the slot, the stored row, their
   finished tasks, and the events of those and of the worker. `--older-than` counts from the
   recorded exit. An earlier worker of the same name keeps its own. Left for later: one with a
@@ -1455,7 +1455,7 @@ an approval except for held requests. It also found three gaps, fixed here.
 - **agy and opencode stopped without a report after a denial.** agy ends the turn 3 ms after a
   rejected permission with no text at all (its usage shows tokens it never streamed), and opencode
   cancels the whole turn. The task then ended with no report and no `result_json`. Once per task,
-  the ACP driver now answers such an end (no text, or a cancel ComOS did not ask for, after a
+  the ACP driver now answers such an end (no text, or a cancel FleetOS did not ask for, after a
   denial) with a prompt that says what was denied and asks the worker to go on without it and
   report; the usage of both turns is summed. The codex driver does the same when a turn with a
   denial completes.

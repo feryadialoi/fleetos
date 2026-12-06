@@ -1,6 +1,6 @@
 [package]
-name = "comos-mesh"
-description = "comosd to comosd over QUIC, mutual TLS with self-signed certificates pinned by fingerprint"
+name = "fleetos-mesh"
+description = "fleetosd to fleetosd over QUIC, mutual TLS with self-signed certificates pinned by fingerprint"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

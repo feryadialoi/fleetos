@@ -1,5 +1,5 @@
 //! `watch` is polled, so it does not repeat a task's prompt: the task comes without it, and the
-//! `dispatched` event carries it only from cursor 0. `comos watch` and `comos tasks` still show
+//! `dispatched` event carries it only from cursor 0. `fleetos watch` and `fleetos tasks` still show
 //! it to the human.
 
 mod common;
@@ -11,24 +11,24 @@ use std::process::Command;
 use common::DaemonGuard;
 use serde_json::{Value, json};
 
-fn comos(home: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+fn fleetos(home: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(args)
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         // These act as the human, even when the tests run in a worker's shell.
-        .env_remove("COMOS_WORKER")
+        .env_remove("FLEETOS_WORKER")
         .output()
-        .expect("run comos");
+        .expect("run fleetos");
     assert!(
         out.status.success(),
-        "comos {args:?}: {}",
+        "fleetos {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("utf-8")
 }
 
-fn comos_json(home: &Path, args: &[&str]) -> Value {
-    serde_json::from_str(&comos(home, args)).expect("json")
+fn fleetos_json(home: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&fleetos(home, args)).expect("json")
 }
 
 #[test]
@@ -49,16 +49,16 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
     )
     .expect("config");
     let _guard = DaemonGuard::new(&home);
-    comos(&home, &["hosts"]); // starts the daemon
-    let worker = comos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
+    fleetos(&home, &["hosts"]); // starts the daemon
+    let worker = fleetos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
     let worker = worker.as_str().expect("worker name");
     // Not ASCII, so a count of bytes would differ from a count of characters.
     let prompt = "naïve-prompt-marker";
-    let task = comos_json(&home, &["dispatch", worker, prompt])["task"].clone();
+    let task = fleetos_json(&home, &["dispatch", worker, prompt])["task"].clone();
     let id = task.as_str().expect("task id");
 
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let client = comos_daemon::Client::new(comos_daemon::Paths::new(&home));
+    let client = fleetos_daemon::Client::new(fleetos_daemon::Paths::new(&home));
     let watch = |since: i64| -> Value {
         rt.block_on(client.call(
             "watch",
@@ -111,15 +111,15 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
     );
     assert!(!later.to_string().contains(prompt), "{later}");
 
-    comos(&home, &["cancel", id]);
+    fleetos(&home, &["cancel", id]);
     let rest = watch(first["cursor"].as_i64().expect("cursor"));
     assert_eq!(rest["task"]["state"], json!("cancelled"), "{rest}");
     assert!(!rest.to_string().contains(prompt), "{rest}");
 
-    let shown = comos(&home, &["watch", id]);
+    let shown = fleetos(&home, &["watch", id]);
     assert_eq!(shown.matches(prompt).count(), 1, "{shown}");
     assert!(shown.ends_with("task cancelled\n"), "{shown}");
-    assert_eq!(comos_json(&home, &["tasks"])[0]["prompt"], json!(prompt));
+    assert_eq!(fleetos_json(&home, &["tasks"])[0]["prompt"], json!(prompt));
 
-    comos(&home, &["kill", worker]);
+    fleetos(&home, &["kill", worker]);
 }

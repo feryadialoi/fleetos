@@ -1,17 +1,17 @@
 [package]
-name = "comos-daemon"
-description = "comosd: local socket server, router, and the client used to reach it"
+name = "fleetos-daemon"
+description = "fleetosd: local socket server, router, and the client used to reach it"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-comos-adapters.workspace = true
-comos-proto.workspace = true
-comos-store.workspace = true
-comos-workers.workspace = true
-comos-mesh.workspace = true
+fleetos-adapters.workspace = true
+fleetos-proto.workspace = true
+fleetos-store.workspace = true
+fleetos-workers.workspace = true
+fleetos-mesh.workspace = true
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true

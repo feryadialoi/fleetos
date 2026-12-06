@@ -9,14 +9,14 @@
 
 use std::path::Path;
 
-use comos_proto::AgentKind;
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 
-/// Attach the comos MCP server to the woken turn, so it can ask other agents mid-turn.
+/// Attach the fleetos MCP server to the woken turn, so it can ask other agents mid-turn.
 #[derive(Debug, Clone)]
 pub struct McpAttach<'a> {
     pub exe: &'a Path,
-    /// Env the MCP server needs (COMOS_HOME, COMOS_ENDPOINT, COMOS_HOPS). Some CLIs do not pass
+    /// Env the MCP server needs (FLEETOS_HOME, FLEETOS_ENDPOINT, FLEETOS_HOPS). Some CLIs do not pass
     /// their own env through to MCP servers, so it is set explicitly where the CLI allows.
     pub env: &'a [(String, String)],
 }
@@ -49,7 +49,7 @@ pub struct Outcome {
 }
 
 /// The tokens a woken turn used, as its CLI reports them, counted as the workers count a
-/// task's (`comos_workers::Usage`).
+/// task's (`fleetos_workers::Usage`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Usage {
     /// Input tokens that did not come through the prompt cache.
@@ -88,7 +88,7 @@ pub fn supports_mcp_attach(kind: AgentKind) -> bool {
     )
 }
 
-/// Kinds whose comos tools come from the user's own MCP config. For these, `McpAttach` only
+/// Kinds whose fleetos tools come from the user's own MCP config. For these, `McpAttach` only
 /// switches on what that config needs: pi's MCP extension, which pi settings may disable.
 pub fn mcp_from_user_config(kind: AgentKind) -> bool {
     matches!(kind, AgentKind::Agy | AgentKind::Pi)
@@ -128,13 +128,13 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             if let Some(mcp) = &req.mcp {
                 let env: serde_json::Map<String, Value> =
                     mcp.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                let cfg = json!({ "mcpServers": { "comos": {
+                let cfg = json!({ "mcpServers": { "fleetos": {
                     "command": mcp.exe.display().to_string(),
                     "args": ["mcp", "--kind", "claude"],
                     "env": env,
                 }}});
                 args.extend([s("--mcp-config"), cfg.to_string()]);
-                args.extend([s("--allowedTools"), s("mcp__comos")]);
+                args.extend([s("--allowedTools"), s("mcp__fleetos")]);
             }
             // --mcp-config and --allowedTools take several values; `--` ends them.
             args.extend([s("--"), s(req.prompt)]);
@@ -164,16 +164,16 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
                 args.extend([
                     s("-c"),
                     format!(
-                        "mcp_servers.comos.command={}",
+                        "mcp_servers.fleetos.command={}",
                         toml_str(&mcp.exe.display().to_string())
                     ),
                     s("-c"),
-                    s(r#"mcp_servers.comos.args=["mcp","--kind","codex"]"#),
+                    s(r#"mcp_servers.fleetos.args=["mcp","--kind","codex"]"#),
                     s("-c"),
-                    format!("mcp_servers.comos.env={{{}}}", envs.join(",")),
+                    format!("mcp_servers.fleetos.env={{{}}}", envs.join(",")),
                     // exec runs with approval policy `never`, which otherwise rejects every MCP call.
                     s("-c"),
-                    s(r#"mcp_servers.comos.default_tools_approval_mode="approve""#),
+                    s(r#"mcp_servers.fleetos.default_tools_approval_mode="approve""#),
                 ]);
             }
             args.push(s(req.prompt));
@@ -192,8 +192,8 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             }
             if req.mcp.is_some() {
                 // Headless agy auto-denies the "mcp" permission. --settings applies to this
-                // session only and is never saved; `mcp(comos)` alone does not match the tools.
-                let settings = json!({ "permissions": { "allow": ["mcp(comos/*)"] } });
+                // session only and is never saved; `mcp(fleetos)` alone does not match the tools.
+                let settings = json!({ "permissions": { "allow": ["mcp(fleetos/*)"] } });
                 args.extend([s("--settings"), settings.to_string()]);
             }
         }
@@ -213,7 +213,7 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             if let Some(mcp) = &req.mcp {
                 let environment: serde_json::Map<String, Value> =
                     mcp.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                let cfg = json!({ "mcp": { "comos": {
+                let cfg = json!({ "mcp": { "fleetos": {
                     "type": "local",
                     "command": [mcp.exe.display().to_string(), "mcp", "--kind", "opencode"],
                     "environment": environment,
@@ -237,7 +237,7 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             }
             if req.mcp.is_some() {
                 // `"extensions": ["-builtin:mcp"]` in pi settings turns MCP off; -e turns it on
-                // for this run only. The comos server itself comes from ~/.pi/agent/mcp.json.
+                // for this run only. The fleetos server itself comes from ~/.pi/agent/mcp.json.
                 args.extend([s("-e"), s("builtin:mcp")]);
             }
             args.push(s(req.prompt));
@@ -669,26 +669,26 @@ mod tests {
 
     #[test]
     fn attaches_mcp_where_the_cli_allows() {
-        let env = vec![("COMOS_HOME".to_owned(), "/h".to_owned())];
-        let exe = Path::new("/bin/comos");
+        let env = vec![("FLEETOS_HOME".to_owned(), "/h".to_owned())];
+        let exe = Path::new("/bin/fleetos");
         for kind in AgentKind::ALL {
             let mut r = req(kind);
             r.mcp = Some(McpAttach { exe, env: &env });
             let inv = build(&r);
             let all = format!("{:?} {:?}", inv.args, inv.env);
             assert_eq!(
-                all.contains("/bin/comos"),
+                all.contains("/bin/fleetos"),
                 supports_mcp_attach(kind),
                 "{kind}: {all}"
             );
             if supports_mcp_attach(kind) {
-                assert!(all.contains("COMOS_HOME"), "{kind}: {all}");
+                assert!(all.contains("FLEETOS_HOME"), "{kind}: {all}");
             }
             match kind {
                 AgentKind::Codex => assert!(all.contains("default_tools_approval_mode"), "{all}"),
                 AgentKind::Opencode => assert!(inv.args.contains(&"--standalone".to_owned())),
                 AgentKind::Pi => assert!(inv.args.windows(2).any(|w| w == ["-e", "builtin:mcp"])),
-                AgentKind::Agy => assert!(all.contains("mcp(comos/*)"), "{all}"),
+                AgentKind::Agy => assert!(all.contains("mcp(fleetos/*)"), "{all}"),
                 _ => {}
             }
         }

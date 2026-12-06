@@ -5,8 +5,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths};
 use serde_json::json;
 
 use common::DaemonGuard;
@@ -33,7 +33,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn init_git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).expect("create repo dir");
     git(dir, &["init"]);
-    git(dir, &["config", "user.name", "ComOS Test"]);
+    git(dir, &["config", "user.name", "FleetOS Test"]);
     git(dir, &["config", "user.email", "test@example.com"]);
     std::fs::write(dir.join("hello.txt"), "hello\n").expect("write hello.txt");
     git(dir, &["add", "hello.txt"]);
@@ -59,8 +59,8 @@ fn spawn_worktree_refused_outside_git_repo() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
 
@@ -93,11 +93,11 @@ fn spawn_worktree_refused_outside_git_repo() {
         .args(["spawn", "--kind", "claude", "--tier", "fast", "--worktree"])
         .arg("--cwd")
         .arg(&plain)
-        .env("COMOS_HOME", &home)
+        .env("FLEETOS_HOME", &home)
         // It acts as the human, even when the tests run in a worker's shell.
-        .env_remove("COMOS_WORKER")
+        .env_remove("FLEETOS_WORKER")
         .output()
-        .expect("run comos spawn");
+        .expect("run fleetos spawn");
     assert!(!cli.status.success(), "CLI spawn outside git repo must fail");
     let stderr = String::from_utf8_lossy(&cli.stderr);
     assert!(
@@ -109,8 +109,8 @@ fn spawn_worktree_refused_outside_git_repo() {
     // the next name, and the old branch stays as it was.
     let repo = dir.path().join("existing");
     init_git_repo(&repo);
-    git(&repo, &["branch", "comos/claude.existing.w1"]);
-    let old = git(&repo, &["rev-parse", "comos/claude.existing.w1"]);
+    git(&repo, &["branch", "fleetos/claude.existing.w1"]);
+    let old = git(&repo, &["rev-parse", "fleetos/claude.existing.w1"]);
     let worker = rt
         .block_on(client.call(
             "spawn",
@@ -124,8 +124,8 @@ fn spawn_worktree_refused_outside_git_repo() {
         ))
         .expect("spawn skips the taken name");
     assert_eq!(worker["name"], json!("claude.existing.w2"), "{worker}");
-    assert_eq!(worker["branch"], json!("comos/claude.existing.w2"), "{worker}");
-    assert_eq!(git(&repo, &["rev-parse", "comos/claude.existing.w1"]), old);
+    assert_eq!(worker["branch"], json!("fleetos/claude.existing.w2"), "{worker}");
+    assert_eq!(git(&repo, &["rev-parse", "fleetos/claude.existing.w1"]), old);
     rt.block_on(client.call(
         "kill",
         json!({ "as": "human", "worker": "claude.existing.w2" }),
@@ -148,8 +148,8 @@ fn spawn_worktree_creates_directory_and_branch() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
 
@@ -168,8 +168,8 @@ fn spawn_worktree_creates_directory_and_branch() {
     let name = spawned["name"].as_str().expect("worker name").to_owned();
     assert_eq!(name, "claude.myrepo.w1", "{spawned}");
 
-    let expected_path = top.join(".comos").join("worktrees").join(&name);
-    let expected_branch = format!("comos/{name}");
+    let expected_path = top.join(".fleetos").join("worktrees").join(&name);
+    let expected_branch = format!("fleetos/{name}");
     assert_eq!(
         spawned["worktree"],
         json!(expected_path.display().to_string()),
@@ -245,7 +245,7 @@ fn spawn_worktree_creates_directory_and_branch() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("restart daemon");
     let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let restored = loop {
@@ -329,8 +329,8 @@ fn spawn_worktree_starts_from_a_fetched_base() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
     let spawn = |extra: serde_json::Value| {

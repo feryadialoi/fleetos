@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use comos_store::{Metric, unix_ms};
+use fleetos_store::{Metric, unix_ms};
 
 use super::*;
 
@@ -86,7 +86,7 @@ fn prune_metrics(
     now: OffsetDateTime,
     keep_days: u32,
     batch: u32,
-) -> comos_store::Result<usize> {
+) -> fleetos_store::Result<usize> {
     if keep_days == 0 {
         return Ok(0);
     }
@@ -149,9 +149,9 @@ pub(super) async fn output_timed(
 }
 
 impl Daemon {
-    fn measured(what: &str, done: comos_store::Result<()>) {
+    fn measured(what: &str, done: fleetos_store::Result<()>) {
         if let Err(e) = done {
-            eprintln!("comosd: could not measure {what}: {e}");
+            eprintln!("fleetosd: could not measure {what}: {e}");
         }
     }
 
@@ -170,8 +170,8 @@ impl Daemon {
                 if pruning.due(now) {
                     match prune_metrics(&d.store, now, keep_days, PRUNE_BATCH) {
                         Ok(0) => {}
-                        Ok(n) => eprintln!("comosd: pruned {n} measures over {keep_days} days old"),
-                        Err(e) => eprintln!("comosd: could not prune measures: {e}"),
+                        Ok(n) => eprintln!("fleetosd: pruned {n} measures over {keep_days} days old"),
+                        Err(e) => eprintln!("fleetosd: could not prune measures: {e}"),
                     }
                 }
                 tokio::time::sleep(PRUNE_CHECK).await;
@@ -318,8 +318,8 @@ impl Daemon {
         Self::measured("wake", added);
     }
 
-    /// The report of what is in the window `since`, which the CLI, `comos top` and the
-    /// `comos_stats` tool all show.
+    /// The report of what is in the window `since`, which the CLI, `fleetos top` and the
+    /// `fleetos_stats` tool all show.
     pub(super) fn stats(&self, p: StatsParams) -> RpcResult {
         let since = p.since.as_deref().unwrap_or(DEFAULT_SINCE);
         let seconds = window("since", since)?;

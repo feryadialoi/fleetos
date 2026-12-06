@@ -1,14 +1,14 @@
 [package]
-name = "comos-mcp"
-description = "comos mcp: stdio MCP server that gives an agent the ComOS tools"
+name = "fleetos-mcp"
+description = "fleetos mcp: stdio MCP server that gives an agent the FleetOS tools"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-comos-daemon.workspace = true
-comos-proto.workspace = true
+fleetos-daemon.workspace = true
+fleetos-proto.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 

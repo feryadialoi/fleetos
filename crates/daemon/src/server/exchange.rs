@@ -1,8 +1,8 @@
 //! The message plane beyond send and reply, DESIGN.md sections 5.1 and 5.2: where an ask is
 //! (its state and progress), and the receipts that carry both back to the host that asked.
 
-use comos_proto::{AskState, Expects, Ref, ReplyStatus};
-use comos_store::StoredMessage;
+use fleetos_proto::{AskState, Expects, Ref, ReplyStatus};
+use fleetos_store::StoredMessage;
 
 use super::*;
 
@@ -49,7 +49,7 @@ impl Expired {
 }
 
 /// What a woken turn is doing, by the ask it answers, so an asker can tell slow from stuck
-/// (`answering` in `comos_wait`). In memory: a turn does not outlive the daemon.
+/// (`answering` in `fleetos_wait`). In memory: a turn does not outlive the daemon.
 #[derive(Default)]
 pub(super) struct Answering {
     asks: Mutex<HashMap<Uuid, Activity>>,
@@ -163,10 +163,10 @@ pub(super) fn reply_status(s: Option<&str>) -> Result<Option<ReplyStatus>, RpcEr
 /// Check `refs` and make each relative path absolute against the sender's `cwd`, so the
 /// receiver, in another directory, can open it (DESIGN.md section 5).
 pub(super) fn checked_refs(mut refs: Vec<Ref>, cwd: Option<&str>) -> Result<Vec<Ref>, RpcError> {
-    if refs.len() > comos_proto::MAX_REFS {
+    if refs.len() > fleetos_proto::MAX_REFS {
         return Err(RpcError::invalid_params(format!(
             "at most {} refs",
-            comos_proto::MAX_REFS
+            fleetos_proto::MAX_REFS
         )));
     }
     for r in &mut refs {
@@ -204,7 +204,7 @@ pub(super) fn settle(ask: &Envelope, reply: &mut Envelope) {
     if ask.expects != Some(Expects::Json) || reply.data.is_some() {
         return;
     }
-    reply.data = comos_proto::json_in(&reply.body.text);
+    reply.data = fleetos_proto::json_in(&reply.body.text);
     if reply.data.is_none() && reply.status.is_none() {
         reply.note = Some("the answer had no valid JSON data".into());
     }
@@ -279,7 +279,7 @@ impl Daemon {
         Ok(out)
     }
 
-    /// Every open ask on this machine, newest first, for `comos top`: who asked whom, where
+    /// Every open ask on this machine, newest first, for `fleetos top`: who asked whom, where
     /// it is, and what the turn answering it is doing. Asks past their time to live are left
     /// out; nothing will answer them.
     pub(super) fn asks(&self) -> RpcResult {
@@ -382,7 +382,7 @@ impl Daemon {
 
     /// Where a follow-up ask on `thread` goes (DESIGN.md section 5.2): to `to` if given, else
     /// to the one endpoint that answered the caller there. A `to` of a kind (`claude`,
-    /// `codex@comos`) that one answerer there is goes to that answerer, not to a new session.
+    /// `codex@fleetos`) that one answerer there is goes to that answerer, not to a new session.
     /// Returns the address and the reply it follows, which becomes its `reply_to`.
     pub(super) fn follow_up(
         &self,
@@ -452,7 +452,7 @@ impl Daemon {
         Ok((to, follows))
     }
 
-    /// `comos_progress`: the answerer's latest line on an ask it is working on (DESIGN.md
+    /// `fleetos_progress`: the answerer's latest line on an ask it is working on (DESIGN.md
     /// section 5.1). Not mail: it wakes nobody and ends no wait.
     pub(super) fn progress(self: &Arc<Self>, p: ProgressParams) -> RpcResult {
         let text: String = p.text.trim().chars().take(PROGRESS_MAX).collect();
@@ -510,7 +510,7 @@ impl Daemon {
         let withdrawn = match self.store().withdraw(ask.id, OffsetDateTime::now_utc()) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("comosd: could not withdraw {}: {e}", ask.id);
+                eprintln!("fleetosd: could not withdraw {}: {e}", ask.id);
                 return;
             }
         };
@@ -526,7 +526,7 @@ impl Daemon {
                 format!("no answer within its deadline of {secs}s"),
             );
             if let Err(e) = self.store().insert(&err, name) {
-                eprintln!("comosd: could not store timeout: {e}");
+                eprintln!("fleetosd: could not store timeout: {e}");
             }
         }
         self.notify.notify_waiters();
@@ -543,7 +543,7 @@ impl Daemon {
     pub(super) fn rearm_deadlines(self: &Arc<Self>) {
         match self.store().open_asks() {
             Ok(asks) => asks.iter().for_each(|m| self.arm_deadline(&m.envelope)),
-            Err(e) => eprintln!("comosd: open asks: {e}"),
+            Err(e) => eprintln!("fleetosd: open asks: {e}"),
         }
     }
 

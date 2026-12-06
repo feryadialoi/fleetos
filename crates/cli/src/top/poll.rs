@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use comos_daemon::Client;
+use fleetos_daemon::Client;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -36,12 +36,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 async fn call(client: &Client, method: &str, params: Value) -> Result<Value, String> {
     match tokio::time::timeout(PATIENCE, client.call(method, params)).await {
         Ok(answer) => answer.map_err(|e| e.to_string()),
-        Err(_) => Err(format!("comosd did not answer {method} in time")),
+        Err(_) => Err(format!("fleetosd did not answer {method} in time")),
     }
 }
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
-    serde_json::from_value(value).map_err(|e| format!("unexpected answer from comosd: {e}"))
+    serde_json::from_value(value).map_err(|e| format!("unexpected answer from fleetosd: {e}"))
 }
 
 /// Where the reading got to. The cursors move only when a whole poll succeeded.

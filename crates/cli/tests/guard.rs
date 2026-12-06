@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 
 use common::DaemonGuard;
 
-fn comos(home: &std::path::Path, args: &[&str]) {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+fn fleetos(home: &std::path::Path, args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(args)
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         .output()
-        .expect("run comos");
+        .expect("run fleetos");
     assert!(
         out.status.success(),
-        "comos {args:?}: {}",
+        "fleetos {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -38,8 +38,8 @@ fn a_panicking_scope_leaves_no_daemon_behind() {
     // Live delivery only: never wake a real agent from this test.
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
 
-    comos(&home, &["hosts"]); // starts the daemon
-    let pid = std::fs::read_to_string(home.join("comosd.lock"))
+    fleetos(&home, &["hosts"]); // starts the daemon
+    let pid = std::fs::read_to_string(home.join("fleetosd.lock"))
         .expect("lock file holds the pid")
         .trim()
         .to_owned();
@@ -71,8 +71,8 @@ fn a_daemon_stops_when_its_home_is_deleted() {
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
 
-    comos(&home, &["hosts"]); // starts the daemon
-    let pid = std::fs::read_to_string(home.join("comosd.lock"))
+    fleetos(&home, &["hosts"]); // starts the daemon
+    let pid = std::fs::read_to_string(home.join("fleetosd.lock"))
         .expect("lock file holds the pid")
         .trim()
         .to_owned();

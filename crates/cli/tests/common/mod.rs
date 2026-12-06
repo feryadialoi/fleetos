@@ -1,4 +1,4 @@
-//! Shared by the integration tests: drive a real `comos mcp` process over stdio.
+//! Shared by the integration tests: drive a real `fleetos mcp` process over stdio.
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -18,12 +18,12 @@ pub struct Mcp {
 
 impl Mcp {
     pub fn start(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         cmd.args(["mcp", "--kind", kind, "--project", project]);
         Self::spawn(cmd, home, cwd)
     }
 
-    /// The `comos mcp` an agent running as `worker` starts: from its own config, which names
+    /// The `fleetos mcp` an agent running as `worker` starts: from its own config, which names
     /// no project and passes only the worker's inherited environment, or with `endpoint` as
     /// well, as the driver's own MCP config does.
     pub fn start_in_worker(
@@ -33,10 +33,10 @@ impl Mcp {
         worker: &str,
         endpoint: Option<&str>,
     ) -> Mcp {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         cmd.args(["mcp", "--kind", kind]);
-        let mut env = vec![("COMOS_WORKER", worker), ("COMOS_MANAGED", "1")];
-        env.extend(endpoint.map(|e| ("COMOS_ENDPOINT", e)));
+        let mut env = vec![("FLEETOS_WORKER", worker), ("FLEETOS_MANAGED", "1")];
+        env.extend(endpoint.map(|e| ("FLEETOS_ENDPOINT", e)));
         Self::spawn_with(cmd, home, cwd, &env)
     }
 
@@ -48,17 +48,17 @@ impl Mcp {
         cwd: &Path,
         env: &[(&str, &str)],
     ) -> Mcp {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         cmd.args(["mcp", "--kind", kind, "--project", project]);
         Self::spawn_with(cmd, home, cwd, env)
     }
 
-    /// Like `start`, but with a shell between this process and `comos mcp`, as an agent that
+    /// Like `start`, but with a shell between this process and `fleetos mcp`, as an agent that
     /// runs its MCP servers through a shell would have.
     pub fn start_under_shell(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
         let mut cmd = Command::new("sh");
-        // The trailing `:` keeps sh from exec-ing into comos, so sh stays the parent.
-        cmd.args(["-c", "\"$0\" \"$@\"; :", env!("CARGO_BIN_EXE_comos")])
+        // The trailing `:` keeps sh from exec-ing into fleetos, so sh stays the parent.
+        cmd.args(["-c", "\"$0\" \"$@\"; :", env!("CARGO_BIN_EXE_fleetos")])
             .args(["mcp", "--kind", kind, "--project", project]);
         Self::spawn(cmd, home, cwd)
     }
@@ -70,17 +70,17 @@ impl Mcp {
     fn spawn_with(mut cmd: Command, home: &Path, cwd: &Path, env: &[(&str, &str)]) -> Mcp {
         let mut child = cmd
             .current_dir(cwd)
-            .env("COMOS_HOME", home)
-            .env_remove("COMOS_ENDPOINT")
-            .env_remove("COMOS_HOPS")
+            .env("FLEETOS_HOME", home)
+            .env_remove("FLEETOS_ENDPOINT")
+            .env_remove("FLEETOS_HOPS")
             // A session's server is no worker's, even when the tests run in a worker's shell.
-            .env_remove("COMOS_WORKER")
+            .env_remove("FLEETOS_WORKER")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("spawn comos mcp");
+            .expect("spawn fleetos mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
         let (tx, rx) = mpsc::channel();
@@ -103,7 +103,7 @@ impl Mcp {
             "initialize",
             json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
         );
-        assert_eq!(init["serverInfo"]["name"], json!("comos"));
+        assert_eq!(init["serverInfo"]["name"], json!("fleetos"));
         writeln!(
             m.stdin,
             "{}",
@@ -155,10 +155,10 @@ impl Drop for Mcp {
     }
 }
 
-/// Wait on a thread until a reply or error arrives, calling comos_wait up to `rounds` times.
+/// Wait on a thread until a reply or error arrives, calling fleetos_wait up to `rounds` times.
 pub fn wait_reply(m: &mut Mcp, thread: &Value, rounds: u32) -> Option<Value> {
     for _ in 0..rounds {
-        let r = m.tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+        let r = m.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 50 }));
         if let Some(msg) = r["messages"].as_array().and_then(|a| a.first()) {
             return Some(msg.clone());
         }
@@ -167,12 +167,12 @@ pub fn wait_reply(m: &mut Mcp, thread: &Value, rounds: u32) -> Option<Value> {
 }
 
 pub fn stop_daemon(home: &Path) {
-    let pid = std::fs::read_to_string(home.join("comosd.lock")).expect("lock file holds the pid");
+    let pid = std::fs::read_to_string(home.join("fleetosd.lock")).expect("lock file holds the pid");
     let status = Command::new("kill").arg(pid.trim()).status().expect("kill");
     assert!(status.success(), "kill {pid}");
 }
 
-/// Stops the daemon whose pid is in `<home>/comosd.lock` when dropped, so a panicking test
+/// Stops the daemon whose pid is in `<home>/fleetosd.lock` when dropped, so a panicking test
 /// cannot leak one. Create one for every test that starts a daemon. For a stop the test needs
 /// mid-test, such as a restart, call `stop_daemon` directly.
 pub struct DaemonGuard(std::path::PathBuf);
@@ -185,7 +185,7 @@ impl DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("fleetosd.lock")) {
             let pid = pid.trim();
             // The daemon does not remove the lock file on exit, so the pid may be stale.
             if !pid.is_empty() && process_alive(pid) {

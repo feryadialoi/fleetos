@@ -1,23 +1,23 @@
-//! Phase 2 matrix (DESIGN.md section 14): a real agent of kind A, with `comos mcp` attached for
-//! this run, asks kind B. No B is live, so comosd wakes a real B headless and posts its final
+//! Phase 2 matrix (DESIGN.md section 14): a real agent of kind A, with `fleetos mcp` attached for
+//! this run, asks kind B. No B is live, so fleetosd wakes a real B headless and posts its final
 //! text back. Every agent here is the real CLI on this machine; nothing is mocked.
 //!
 //! It costs model tokens and needs every CLI logged in, so it is opt-in:
 //!
-//!     COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test matrix -- --ignored --nocapture
+//!     FLEETOS_MATRIX_CONFIG=path/to/config.toml cargo test -p fleetos --test matrix -- --ignored --nocapture
 //!
 //! The config gives the `fast` tier per kind (and `[programs]` paths); senders use the same tier.
-//! COMOS_MATRIX_SENDERS / COMOS_MATRIX_TARGETS (comma lists) narrow the run.
-//! COMOS_MATRIX_REGISTERED (comma list, such as agy,pi) names kinds whose own MCP config has
-//! `comos mcp`; agy and pi can be senders only when listed there.
+//! FLEETOS_MATRIX_SENDERS / FLEETOS_MATRIX_TARGETS (comma lists) narrow the run.
+//! FLEETOS_MATRIX_REGISTERED (comma list, such as agy,pi) names kinds whose own MCP config has
+//! `fleetos mcp`; agy and pi can be senders only when listed there.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use comos_adapters::{McpAttach, WakeRequest, build, supports_mcp_attach};
-use comos_proto::AgentKind;
+use fleetos_adapters::{McpAttach, WakeRequest, build, supports_mcp_attach};
+use fleetos_proto::AgentKind;
 use serde_json::Value;
 
 fn kinds(var: &str, default: &[AgentKind]) -> Vec<AgentKind> {
@@ -57,11 +57,11 @@ struct PairResult {
 }
 
 fn log(home: &Path) -> Vec<Value> {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(["log", "--limit", "500"])
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         .output()
-        .expect("comos log");
+        .expect("fleetos log");
     serde_json::from_slice::<Value>(&out.stdout)
         .ok()
         .and_then(|v| v.as_array().cloned())
@@ -76,13 +76,13 @@ fn run_pair(home: &Path, root: &Path, cfg: &toml::Table, a: AgentKind, b: AgentK
     std::fs::create_dir_all(&cwd).expect("pair dir");
     let token = format!("tok-{a}-{b}-{}", std::process::id());
     let prompt = format!(
-        "Use the comos tools. Call comos_ask with to=\"{b}@{project}\" and \
-         text=\"Reply with exactly this token and nothing else: {token}\". Then call comos_wait \
-         with the thread id it returned and timeout_s 50; if the result is pending, call comos_wait \
+        "Use the fleetos tools. Call fleetos_ask with to=\"{b}@{project}\" and \
+         text=\"Reply with exactly this token and nothing else: {token}\". Then call fleetos_wait \
+         with the thread id it returned and timeout_s 50; if the result is pending, call fleetos_wait \
          again the same way, at most 6 times. Finish with one line: GOT <text of the reply>"
     );
-    let env = vec![("COMOS_HOME".to_owned(), home.display().to_string())];
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    let env = vec![("FLEETOS_HOME".to_owned(), home.display().to_string())];
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
     let model = fast_model(cfg, a);
     let inv = build(&WakeRequest {
         kind: a,
@@ -215,14 +215,14 @@ fn tail(s: &str) -> String {
 #[test]
 #[ignore = "runs real agent CLIs and spends tokens"]
 fn every_sender_wakes_every_target() {
-    let cfg_path = std::env::var("COMOS_MATRIX_CONFIG").expect("set COMOS_MATRIX_CONFIG");
+    let cfg_path = std::env::var("FLEETOS_MATRIX_CONFIG").expect("set FLEETOS_MATRIX_CONFIG");
     let cfg_text = std::fs::read_to_string(&cfg_path).expect("read matrix config");
     let cfg: toml::Table = toml::from_str(&cfg_text).expect("parse matrix config");
 
     // Short path: macOS caps unix socket paths at 104 bytes.
     let dir = tempfile::Builder::new()
         .prefix("cm")
-        .tempdir_in(std::env::var("COMOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
+        .tempdir_in(std::env::var("FLEETOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
         .expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
@@ -230,18 +230,18 @@ fn every_sender_wakes_every_target() {
     let _guard = common::DaemonGuard::new(&home);
     let root = dir.path().join("p");
 
-    let registered = kinds("COMOS_MATRIX_REGISTERED", &[]);
-    let senders: Vec<AgentKind> = kinds("COMOS_MATRIX_SENDERS", &AgentKind::ALL)
+    let registered = kinds("FLEETOS_MATRIX_REGISTERED", &[]);
+    let senders: Vec<AgentKind> = kinds("FLEETOS_MATRIX_SENDERS", &AgentKind::ALL)
         .into_iter()
         .filter(|k| {
             let ok = supports_mcp_attach(*k) || registered.contains(k);
             if !ok {
-                eprintln!("skip sender {k}: needs comos mcp in its own MCP config and COMOS_MATRIX_REGISTERED");
+                eprintln!("skip sender {k}: needs fleetos mcp in its own MCP config and FLEETOS_MATRIX_REGISTERED");
             }
             ok
         })
         .collect();
-    let targets = kinds("COMOS_MATRIX_TARGETS", &AgentKind::ALL);
+    let targets = kinds("FLEETOS_MATRIX_TARGETS", &AgentKind::ALL);
     let pairs: Vec<(AgentKind, AgentKind)> = senders
         .iter()
         .flat_map(|a| {
@@ -295,22 +295,22 @@ mod common;
 
 /// Decision 2 against the real CLIs: a bare kind wakes a fresh session; asking that endpoint
 /// again by name resumes the same session, so the agent still knows what it was told.
-/// The asker is a `comos mcp` driven by this test; the woken side is the real CLI.
+/// The asker is a `fleetos mcp` driven by this test; the woken side is the real CLI.
 #[test]
 #[ignore = "runs real agent CLIs and spends tokens"]
 fn named_endpoint_resumes_its_session() {
-    let cfg_path = std::env::var("COMOS_MATRIX_CONFIG").expect("set COMOS_MATRIX_CONFIG");
+    let cfg_path = std::env::var("FLEETOS_MATRIX_CONFIG").expect("set FLEETOS_MATRIX_CONFIG");
     let cfg_text = std::fs::read_to_string(&cfg_path).expect("read matrix config");
     let dir = tempfile::Builder::new()
         .prefix("cr")
-        .tempdir_in(std::env::var("COMOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
+        .tempdir_in(std::env::var("FLEETOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
         .expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), &cfg_text).expect("config");
     let _guard = common::DaemonGuard::new(&home);
 
-    let targets = kinds("COMOS_MATRIX_TARGETS", &AgentKind::ALL);
+    let targets = kinds("FLEETOS_MATRIX_TARGETS", &AgentKind::ALL);
     let handles: Vec<_> = targets
         .into_iter()
         .map(|b| {
@@ -324,7 +324,7 @@ fn named_endpoint_resumes_its_session() {
                 let mut me = common::Mcp::start(&home, asker, &project, &cwd);
                 let word = format!("heron{}", std::process::id() % 1000);
                 let first = me.tool(
-                    "comos_ask",
+                    "fleetos_ask",
                     serde_json::json!({ "to": format!("{b}@{project}"),
                         "text": format!("Remember the code word {word}. Reply with exactly: OK") }),
                 );
@@ -336,7 +336,7 @@ fn named_endpoint_resumes_its_session() {
                     return (b, false, format!("first: {}", r1["text"]));
                 }
                 let second = me.tool(
-                    "comos_ask",
+                    "fleetos_ask",
                     serde_json::json!({ "to": name,
                         "text": "What was the code word I asked you to remember? Reply with only the word." }),
                 );
@@ -358,7 +358,7 @@ fn named_endpoint_resumes_its_session() {
     }
     let passed = results.iter().filter(|r| r.1).count();
     eprintln!("\nresume: {passed}/{} kinds passed", results.len());
-    if passed != results.len() || std::env::var_os("COMOS_MATRIX_KEEP").is_some() {
+    if passed != results.len() || std::env::var_os("FLEETOS_MATRIX_KEEP").is_some() {
         eprintln!("kept {} for inspection", dir.keep().display());
     }
     assert_eq!(passed, results.len());

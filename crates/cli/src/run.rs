@@ -1,4 +1,4 @@
-//! `comos run -- <command>`: run a command and say only how it went. A build or a test suite
+//! `fleetos run -- <command>`: run a command and say only how it went. A build or a test suite
 //! prints thousands of lines that an agent pays for in tokens on every later turn; this prints
 //! pass or fail, the exit code and the time, the lines that look like failures and the last
 //! few, and keeps the whole output in a file to read when those are not enough. No model runs.
@@ -68,7 +68,7 @@ pub fn summary(command: &str, code: Option<i32>, secs: f64, output: &str, keep: 
 
 pub fn run(command: Vec<String>, keep: usize, tail: usize) -> ExitCode {
     if command.is_empty() {
-        return crate::fail("comos run -- <command>: no command given");
+        return crate::fail("fleetos run -- <command>: no command given");
     }
     // One argument is a shell line, as an agent writes it; several are the words of one.
     let line = if command.len() == 1 {
@@ -88,7 +88,7 @@ pub fn run(command: Vec<String>, keep: usize, tail: usize) -> ExitCode {
     let secs = started.elapsed().as_secs_f64();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let log = std::env::temp_dir().join(format!(
-        "comos-run-{}-{}.log",
+        "fleetos-run-{}-{}.log",
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp()
     ));

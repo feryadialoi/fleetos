@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use comos_proto::AgentKind;
+use fleetos_proto::AgentKind;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 const KILL_CANCEL_WAIT: Duration = Duration::from_secs(10);
 const KILL_TERM_WAIT: Duration = Duration::from_secs(5);
 
-/// The comos MCP server to attach to the worker, so it can talk to other agents.
+/// The fleetos MCP server to attach to the worker, so it can talk to other agents.
 #[derive(Debug, Clone)]
 pub struct Mcp {
     pub exe: PathBuf,
@@ -49,14 +49,14 @@ pub struct UserMcp {
     /// The other kinds, which start all of them: the names to leave out.
     pub off: Vec<String>,
     /// pi: a config directory of its own for `PI_CODING_AGENT_DIR`, the same as the user's but
-    /// with an `mcp.json` of only comos and the servers kept, so the others never start.
+    /// with an `mcp.json` of only fleetos and the servers kept, so the others never start.
     pub agent_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub user_mcp: UserMcp,
-    /// The worker's name, which its process and all it runs get as `COMOS_WORKER`.
+    /// The worker's name, which its process and all it runs get as `FLEETOS_WORKER`.
     pub name: String,
     pub kind: AgentKind,
     /// The CLI to run (absolute path or name on PATH).
@@ -67,7 +67,7 @@ pub struct Spec {
     /// Existing agent session to continue after a daemon restart.
     pub resume: Option<String>,
     pub mcp: Option<Mcp>,
-    /// The worker runs with its CLI's own permission bypass, so no approval reaches comosd
+    /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
 }
@@ -360,12 +360,12 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
 }
 
 /// Like [`spawn`], for a process that answers asks and is no worker (a warm answerer, DESIGN.md
-/// section 16.9): it gets no `COMOS_WORKER`, so the `comos` CLI in it does not act as one.
+/// section 16.9): it gets no `FLEETOS_WORKER`, so the `fleetos` CLI in it does not act as one.
 pub fn spawn_answerer(spec: &Spec) -> std::io::Result<Handle> {
     spawn_as(spec, false)
 }
 
-/// The company behind a worker's model, for `COMOS_PROVIDER`. agy, opencode and pi can run
+/// The company behind a worker's model, for `FLEETOS_PROVIDER`. agy, opencode and pi can run
 /// other vendors' models, so the model name decides where it can.
 pub fn provider(kind: AgentKind, model: Option<&str>) -> String {
     let known = |name: &str| match name.to_ascii_lowercase().as_str() {
@@ -395,20 +395,20 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
-        // Driven by comosd: `comos hook` stays quiet in it (DESIGN.md section 8).
-        .env("COMOS_MANAGED", "1")
+        // Driven by fleetosd: `fleetos hook` stays quiet in it (DESIGN.md section 8).
+        .env("FLEETOS_MANAGED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if worker {
-        // The `comos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
-        cmd.env("COMOS_WORKER", &spec.name);
-        cmd.env("COMOS_PROVIDER", provider(spec.kind, spec.model.as_deref()));
-        cmd.env("COMOS_MODEL", spec.model.as_deref().unwrap_or("default"));
+        // The `fleetos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
+        cmd.env("FLEETOS_WORKER", &spec.name);
+        cmd.env("FLEETOS_PROVIDER", provider(spec.kind, spec.model.as_deref()));
+        cmd.env("FLEETOS_MODEL", spec.model.as_deref().unwrap_or("default"));
     } else {
-        cmd.env_remove("COMOS_WORKER");
-        // As the one-shot wake: on the process too, so a comos server the agent takes from its
+        cmd.env_remove("FLEETOS_WORKER");
+        // As the one-shot wake: on the process too, so a fleetos server the agent takes from its
         // own config (agy) still answers as this endpoint, with these hops.
         if let Some(m) = &spec.mcp {
             cmd.envs(m.env.iter().map(|(k, v)| (k, v)));

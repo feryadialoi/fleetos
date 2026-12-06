@@ -1,6 +1,6 @@
 //! Warm answerers (DESIGN.md section 16.9): a woken agent's process is kept for the next ask.
 //!
-//! The daemon, the asker's `comos mcp` and the answerer's `comos mcp` are real. The answering
+//! The daemon, the asker's `fleetos mcp` and the answerer's `fleetos mcp` are real. The answering
 //! CLI is a script set through `[programs]` that speaks Claude's stream-json when started as a
 //! persistent process and Claude's `-p` JSON when started headless. Every answer names the
 //! process and the turn that gave it, so the checks are on which process answered and in which
@@ -13,29 +13,29 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{DaemonGuard, Mcp, write_script};
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
-/// A stand-in `claude`. Persistent (`--input-format stream-json`): it starts the comos server
+/// A stand-in `claude`. Persistent (`--input-format stream-json`): it starts the fleetos server
 /// named in its `--mcp-config`, as Claude does, answers `initialize`, and ends each turn with
-/// `warm <pid> turn <n>`; a prompt containing `relay` first sends a tell through its comos
+/// `warm <pid> turn <n>`; a prompt containing `relay` first sends a tell through its fleetos
 /// server. It stays up until its stdin closes. Headless: one `-p` JSON answer, `cold`.
-/// A prompt containing `use-tools` asks approval for `Bash` and for a comos tool, as Claude
+/// A prompt containing `use-tools` asks approval for `Bash` and for a fleetos tool, as Claude
 /// does with `--permission-prompt-tool stdio`, and answers with what it was told.
 /// `persistent` is what the persistent mode does: `serve`, or a shell line to run instead.
 fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
     let serve = r#"
-  ep=$(printf '%s' "$*" | sed -n 's/.*"COMOS_ENDPOINT":"\([^"]*\)".*/\1/p')
+  ep=$(printf '%s' "$*" | sed -n 's/.*"FLEETOS_ENDPOINT":"\([^"]*\)".*/\1/p')
   case " $* " in *" --resume sess-1 "*) how=resumed ;; *) how=fresh ;; esac
   echo "start $$ $ep $how" >> "$LOG"
   fifo="$DIR/mcp-$$.in"; out="$DIR/mcp-$$.out"; mkfifo "$fifo"
-  COMOS_HOME="$CHOME" COMOS_ENDPOINT="$ep" COMOS_HOPS=1 "$COMOS" mcp --kind claude --project w < "$fifo" > "$out" 2>/dev/null &
+  FLEETOS_HOME="$CHOME" FLEETOS_ENDPOINT="$ep" FLEETOS_HOPS=1 "$FLEETOS" mcp --kind claude --project w < "$fifo" > "$out" 2>/dev/null &
   exec 3> "$fifo"
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}' >&3
   n=0
   while IFS= read -r line; do
     case "$line" in
-      *comos-init*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init","response":{}}}' ;;
+      *fleetos-init*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init","response":{}}}' ;;
       *'"subtype":"interrupt"'*)
         echo "interrupted" >> "$LOG"
         echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}' ;;
@@ -43,7 +43,7 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
         n=$((n+1))
         case "$line" in *relay*)
           id=$((n+100))
-          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_send\",\"arguments\":{\"to\":\"pi.w.1\",\"text\":\"relayed\"}}}" >&3
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"fleetos_send\",\"arguments\":{\"to\":\"pi.w.1\",\"text\":\"relayed\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
         esac
         # A turn that runs until it is interrupted.
@@ -51,19 +51,19 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
         case "$line" in *decline-it*)
           id=$((n+300))
           mid=$(printf '%s' "$line" | sed -n 's/.*message_id \([0-9a-f-]*\).*/\1/p')
-          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_reply\",\"arguments\":{\"message_id\":\"$mid\",\"text\":\"not mine\",\"status\":\"declined\"}}}" >&3
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"fleetos_reply\",\"arguments\":{\"message_id\":\"$mid\",\"text\":\"not mine\",\"status\":\"declined\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
         esac
         case "$line" in *report-progress*)
           id=$((n+200))
-          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_progress\",\"arguments\":{\"text\":\"half way\"}}}" >&3
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"fleetos_progress\",\"arguments\":{\"text\":\"half way\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done
           echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/src/lib.rs"}}]}}'
           until [ -e "$DIR/progress-gate" ]; do sleep 0.05; done ;;
         esac
         case "$line" in *use-tools*)
           verdicts=""
-          for tool in Bash mcp__comos__comos_peers; do
+          for tool in Bash mcp__fleetos__fleetos_peers; do
             echo "{\"type\":\"control_request\",\"request_id\":\"r-$tool\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$tool\",\"input\":{\"command\":\"touch x\"},\"tool_use_id\":\"t\"}}"
             IFS= read -r answer
             case "$answer" in *'"behavior":"allow"'*) verdicts="$verdicts $tool=allow" ;; *'"behavior":"deny"'*) verdicts="$verdicts $tool=deny" ;; *) verdicts="$verdicts $tool=?" ;; esac
@@ -77,7 +77,7 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
   done"#;
     let body = format!(
         r#"#!/bin/sh
-LOG='{log}'; DIR='{dir}'; CHOME='{home}'; COMOS='{comos}'
+LOG='{log}'; DIR='{dir}'; CHOME='{home}'; FLEETOS='{fleetos}'
 case " $* " in
 *" --input-format "*)
   {persistent}
@@ -91,7 +91,7 @@ esac
         log = dir.join("claude.log").display(),
         dir = dir.display(),
         home = home.display(),
-        comos = env!("CARGO_BIN_EXE_comos"),
+        fleetos = env!("CARGO_BIN_EXE_fleetos"),
         persistent = if persistent == "serve" {
             serve
         } else {
@@ -103,8 +103,8 @@ esac
     path
 }
 
-/// Fields drop in this order: the asking `comos mcp`, then the daemon, then the directory, so
-/// no `comos mcp` is left to start a daemon in a deleted home.
+/// Fields drop in this order: the asking `fleetos mcp`, then the daemon, then the directory, so
+/// no `fleetos mcp` is left to start a daemon in a deleted home.
 struct Setup {
     asker: Mcp,
     _guard: DaemonGuard,
@@ -149,7 +149,7 @@ fn setup(persistent: &str, config: &str) -> Setup {
 
 /// Ask and wait in one call; returns the reply message.
 fn ask(m: &mut Mcp, to: &str, text: &str) -> Value {
-    let r = m.tool("comos_ask", json!({ "to": to, "text": text, "wait_s": 50 }));
+    let r = m.tool("fleetos_ask", json!({ "to": to, "text": text, "wait_s": 50 }));
     assert_eq!(r["woken"], json!(true), "{r}");
     let reply = r["messages"][0].clone();
     assert_eq!(reply["kind"], json!("reply"), "{r}");
@@ -200,9 +200,9 @@ fn the_next_ask_goes_to_the_same_warm_process() {
     let endpoint = first["from"].as_str().expect("from").to_owned();
     assert_eq!(endpoint, "claude.w.1");
 
-    // Its comos server registers as that endpoint, as a headless woken turn's does.
+    // Its fleetos server registers as that endpoint, as a headless woken turn's does.
     until("the warm endpoint to be live", || {
-        let peers = s.asker.tool("comos_peers", json!({ "kind": "claude" }));
+        let peers = s.asker.tool("fleetos_peers", json!({ "kind": "claude" }));
         peers[0]["name"] == json!(endpoint) && peers[0]["live"] == json!(true)
     });
 
@@ -218,18 +218,18 @@ fn the_next_ask_goes_to_the_same_warm_process() {
     // A tell wakes nobody, warm or not: the endpoint is live only as an answerer.
     let told = s.asker.request(
         "tools/call",
-        json!({ "name": "comos_send", "arguments": { "to": endpoint, "text": "fyi" } }),
+        json!({ "name": "fleetos_send", "arguments": { "to": endpoint, "text": "fyi" } }),
     );
     assert_eq!(told["isError"], json!(true), "{told}");
     let why = told["content"][0]["text"].as_str().expect("text");
     assert_eq!(why, format!("no_live_endpoint: {endpoint} is not live"));
 
     // Permissions are those of the headless turn: an approval request is denied, unless it is
-    // for a comos tool.
+    // for a fleetos tool.
     let approvals = ask(&mut s.asker, &endpoint, "use-tools");
     assert_eq!(
         approvals["text"],
-        json!("approvals: Bash=deny mcp__comos__comos_peers=allow")
+        json!("approvals: Bash=deny mcp__fleetos__fleetos_peers=allow")
     );
 
     // The idle warm process holds no wake slot: with max_concurrent_wakes = 1 another kind is
@@ -238,7 +238,7 @@ fn the_next_ask_goes_to_the_same_warm_process() {
     assert_eq!(other["text"], json!("cold-codex"));
 
     // Hops: what the warm endpoint sends while it answers an ask carries that ask's hops plus
-    // one, though its comos server started with the first ask's.
+    // one, though its fleetos server started with the first ask's.
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let client = Client::new(Paths::new(&s.home));
     let call =
@@ -273,7 +273,7 @@ fn the_next_ask_goes_to_the_same_warm_process() {
         .map(|thread| {
             let back = s
                 .asker
-                .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+                .tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 50 }));
             let (answered_by, turn) = warm(&back["messages"][0]);
             assert_eq!(answered_by, pid);
             turn
@@ -286,7 +286,7 @@ fn the_next_ask_goes_to_the_same_warm_process() {
         "one process answered everything"
     );
 
-    // The daemon stops: the warm process goes with it, with its children (its comos server):
+    // The daemon stops: the warm process goes with it, with its children (its fleetos server):
     // the whole process group it leads.
     let group = format!("-{pid}");
     assert!(alive(&group));
@@ -302,12 +302,12 @@ fn a_warm_answerer_reports_progress_on_the_ask_it_answers() {
     let first = ask(&mut s.asker, "claude", "one");
     let endpoint = first["from"].as_str().expect("from").to_owned();
     let sent = s.asker.tool(
-        "comos_ask",
+        "fleetos_ask",
         json!({ "to": endpoint, "text": "report-progress" }),
     );
     let thread = sent["thread"].clone();
-    let peek = |m: &mut Mcp| m.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }));
-    // Its comos server names no ask: the one its current turn answers is meant.
+    let peek = |m: &mut Mcp| m.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 0 }));
+    // Its fleetos server names no ask: the one its current turn answers is meant.
     until("the progress line", || {
         peek(&mut s.asker)["progress"] == json!("half way")
     });
@@ -325,14 +325,14 @@ fn a_warm_answerer_reports_progress_on_the_ask_it_answers() {
     std::fs::write(gate, "").expect("gate");
     let back = s
         .asker
-        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+        .tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 50 }));
     assert_eq!(warm(&back["messages"][0]).1, 2, "{back}");
     // The turn ended: nothing is answering any more.
     assert_eq!(peek(&mut s.asker).get("answering"), None);
 }
 
 #[test]
-fn a_woken_answerer_declines_with_comos_reply_and_its_final_text_is_not_sent_too() {
+fn a_woken_answerer_declines_with_fleetos_reply_and_its_final_text_is_not_sent_too() {
     let mut s = setup("serve", "");
     let first = ask(&mut s.asker, "claude", "one");
     let endpoint = first["from"].as_str().expect("from").to_owned();
@@ -365,7 +365,7 @@ fn a_warm_turn_past_its_deadline_is_cancelled_and_the_process_stays_warm() {
     let (pid, _) = warm(&first);
     let endpoint = first["from"].as_str().expect("from").to_owned();
     let r = s.asker.tool(
-        "comos_ask",
+        "fleetos_ask",
         json!({ "to": endpoint, "text": "hold-turn", "deadline_s": 1, "wait_s": 50 }),
     );
     assert_eq!(r["messages"][0]["code"], json!("timeout"), "{r}");
@@ -392,7 +392,7 @@ fn an_idle_warm_process_ends_and_the_next_ask_resumes_its_session() {
     let endpoint = first["from"].as_str().expect("from").to_owned();
     until("the idle warm process to end", || !alive(&pid));
     until("its endpoint to go idle", || {
-        let peers = s.asker.tool("comos_peers", json!({ "kind": "claude" }));
+        let peers = s.asker.tool("fleetos_peers", json!({ "kind": "claude" }));
         peers[0]["live"] == json!(false)
     });
 

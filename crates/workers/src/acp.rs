@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use comos_proto::AgentKind;
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 
 use crate::{
@@ -219,7 +219,7 @@ impl Acp {
                 }
                 let servers = match &self.mcp {
                     Some(m) => json!([{
-                        "name": "comos",
+                        "name": "fleetos",
                         "command": m.exe.display().to_string(),
                         "args": ["mcp", "--kind", self.kind.as_str()],
                         "env": m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(),
@@ -461,9 +461,9 @@ impl Protocol for Acp {
             "initialize",
             json!({
                 "protocolVersion": 1,
-                // No fs or terminal: the agent uses its own tools, ComOS only relays.
+                // No fs or terminal: the agent uses its own tools, FleetOS only relays.
                 "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-                "clientInfo": { "name": "comos", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "fleetos", "version": env!("CARGO_PKG_VERSION") },
             }),
             Pending::Init,
             out,
@@ -508,7 +508,7 @@ impl Protocol for Acp {
             }
             (Some(_), Some(id)) => {
                 // fs/*, terminal/*: not offered in clientCapabilities.
-                out.write(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported by comos" } }));
+                out.write(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported by fleetos" } }));
             }
             (Some("session/update"), None) => {
                 let u = msg
@@ -866,7 +866,7 @@ mod tests {
             tools(&events),
             [(
                 "shell",
-                r#"{"command":"echo hello-comos > out.txt","cwd":"/tmp/comos-w1/oc/ocproj"}"#
+                r#"{"command":"echo hello-fleetos > out.txt","cwd":"/tmp/fleetos-w1/oc/ocproj"}"#
             )]
         );
     }
@@ -917,11 +917,11 @@ mod tests {
     }
 
     #[test]
-    fn passes_comos_as_a_session_mcp_server() {
+    fn passes_fleetos_as_a_session_mcp_server() {
         let mut s = spec(AgentKind::Opencode);
         s.mcp = Some(crate::Mcp {
-            exe: "/bin/comos".into(),
-            env: vec![("COMOS_HOME".into(), "/h".into())],
+            exe: "/bin/fleetos".into(),
+            env: vec![("FLEETOS_HOME".into(), "/h".into())],
         });
         let mut p = Acp::new(&s);
         let (writes, _) = run(
@@ -931,11 +931,11 @@ mod tests {
             )],
         );
         let servers = &writes[1]["params"]["mcpServers"][0];
-        assert_eq!(servers["command"], json!("/bin/comos"));
+        assert_eq!(servers["command"], json!("/bin/fleetos"));
         assert_eq!(servers["args"], json!(["mcp", "--kind", "opencode"]));
         assert_eq!(
             servers["env"],
-            json!([{ "name": "COMOS_HOME", "value": "/h" }])
+            json!([{ "name": "FLEETOS_HOME", "value": "/h" }])
         );
     }
 

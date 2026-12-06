@@ -1,7 +1,7 @@
-//! `comos hook` against a real daemon and real `comos mcp` processes (DESIGN.md section 8).
+//! `fleetos hook` against a real daemon and real `fleetos mcp` processes (DESIGN.md section 8).
 //!
 //! This test process plays the agent: `claude` is its direct child, like the MCP server an
-//! agent starts, and every `comos hook` it runs is too. `pi` runs under a shell, so it shares
+//! agent starts, and every `fleetos hook` it runs is too. `pi` runs under a shell, so it shares
 //! only a farther ancestor with those hooks and must never be the endpoint they find.
 
 mod common;
@@ -14,11 +14,11 @@ use common::{DaemonGuard, Mcp, write_script};
 use serde_json::{Value, json};
 
 fn hook_cmd(home: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_comos"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fleetos"));
     c.arg("hook")
         .args(args)
-        .env("COMOS_HOME", home)
-        .env_remove("COMOS_MANAGED")
+        .env("FLEETOS_HOME", home)
+        .env_remove("FLEETOS_MANAGED")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -26,12 +26,12 @@ fn hook_cmd(home: &Path, args: &[&str]) -> Command {
 }
 
 fn hook(home: &Path, args: &[&str]) -> Output {
-    hook_cmd(home, args).output().expect("run comos hook")
+    hook_cmd(home, args).output().expect("run fleetos hook")
 }
 
 /// Start an idle watch and give it time to arm.
 fn arm(home: &Path, args: &[&str]) -> Child {
-    let child = hook_cmd(home, args).spawn().expect("spawn comos hook");
+    let child = hook_cmd(home, args).spawn().expect("spawn fleetos hook");
     std::thread::sleep(Duration::from_millis(1500));
     child
 }
@@ -55,7 +55,7 @@ fn out(o: &Output) -> (Option<i32>, String, String) {
 }
 
 fn ask(from: &mut Mcp, to: &str, text: &str) -> Value {
-    from.tool("comos_ask", json!({ "to": to, "text": text }))
+    from.tool("fleetos_ask", json!({ "to": to, "text": text }))
 }
 
 #[test]
@@ -69,10 +69,10 @@ fn hooks_hand_each_session_its_mail() {
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
     let mut b = Mcp::start_under_shell(&home, "pi", "q", dir.path());
     assert_eq!(
-        a.tool("comos_whoami", json!({}))["name"],
+        a.tool("fleetos_whoami", json!({}))["name"],
         json!("claude.p.1")
     );
-    assert_eq!(b.tool("comos_whoami", json!({}))["name"], json!("pi.q.1"));
+    assert_eq!(b.tool("fleetos_whoami", json!({}))["name"], json!("pi.q.1"));
 
     // No mail: a hook prints nothing and lets the turn go on.
     assert_eq!(
@@ -85,23 +85,23 @@ fn hooks_hand_each_session_its_mail() {
     let (code, stdout, _) = out(&hook(&home, &["--kind", "claude", "busy"]));
     assert_eq!(code, Some(0));
     assert!(
-        stdout.starts_with("ComOS: 1 new message for you (claude.p.1)."),
+        stdout.starts_with("FleetOS: 1 new message for you (claude.p.1)."),
         "{stdout}"
     );
     assert!(stdout.contains("ask from pi.q.1"), "{stdout}");
     assert!(stdout.contains("name a prime"), "{stdout}");
-    let inbox = a.tool("comos_inbox", json!({}));
+    let inbox = a.tool("fleetos_inbox", json!({}));
     assert_eq!(inbox, json!({ "pending": true }), "{inbox}");
 
-    // The ask the hook handed over is answered with comos_reply, as the text says.
+    // The ask the hook handed over is answered with fleetos_reply, as the text says.
     let id = stdout
         .split("message_id ")
         .nth(1)
         .and_then(|s| s.split(',').next())
         .expect("message id in the text");
-    a.tool("comos_reply", json!({ "message_id": id, "text": "7" }));
+    a.tool("fleetos_reply", json!({ "message_id": id, "text": "7" }));
     let back = b.tool(
-        "comos_wait",
+        "fleetos_wait",
         json!({ "thread": t["thread"], "timeout_s": 10 }),
     );
     assert_eq!(back["messages"][0]["text"], json!("7"), "{back}");
@@ -128,7 +128,7 @@ fn hooks_hand_each_session_its_mail() {
         (Some(0), String::new(), String::new())
     );
     ask(&mut b, "claude.p.1", "after busy");
-    let inbox = a.tool("comos_inbox", json!({}));
+    let inbox = a.tool("fleetos_inbox", json!({}));
     assert_eq!(inbox["messages"][0]["text"], json!("after busy"), "{inbox}");
 
     // codex and agy read JSON that keeps the turn going.
@@ -166,14 +166,14 @@ fn hooks_hand_each_session_its_mail() {
     assert_eq!(v["messages"][0]["body"]["text"], json!("for json"), "{v}");
     assert!(v["text"].as_str().is_some_and(|t| t.contains("for json")));
 
-    // Inside a woken turn or worker (COMOS_MANAGED) the hook stays out of the way.
+    // Inside a woken turn or worker (FLEETOS_MANAGED) the hook stays out of the way.
     ask(&mut b, "claude.p.1", "managed");
     let o = hook_cmd(&home, &["--kind", "claude", "busy"])
-        .env("COMOS_MANAGED", "1")
+        .env("FLEETOS_MANAGED", "1")
         .output()
         .expect("hook");
     assert_eq!(out(&o), (Some(0), String::new(), String::new()));
-    let inbox = a.tool("comos_inbox", json!({}));
+    let inbox = a.tool("fleetos_inbox", json!({}));
     assert_eq!(inbox["messages"][0]["text"], json!("managed"), "{inbox}");
 
     // The session goes away: its watch ends.
@@ -187,7 +187,7 @@ fn hooks_hand_each_session_its_mail() {
     drop(b);
 }
 
-/// A nudge cuts a long message and points at `comos_inbox`, which then returns it whole, once.
+/// A nudge cuts a long message and points at `fleetos_inbox`, which then returns it whole, once.
 #[test]
 fn a_nudge_cuts_a_long_message_and_the_inbox_has_it_whole() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -197,26 +197,26 @@ fn a_nudge_cuts_a_long_message_and_the_inbox_has_it_whole() {
     let _guard = DaemonGuard::new(&home);
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
     let mut b = Mcp::start_under_shell(&home, "pi", "q", dir.path());
-    a.tool("comos_whoami", json!({}));
+    a.tool("fleetos_whoami", json!({}));
 
     let long = "#".repeat(5000);
-    b.tool("comos_send", json!({ "to": "claude.p.1", "text": long }));
-    b.tool("comos_send", json!({ "to": "claude.p.1", "text": "short one" }));
+    b.tool("fleetos_send", json!({ "to": "claude.p.1", "text": long }));
+    b.tool("fleetos_send", json!({ "to": "claude.p.1", "text": "short one" }));
     let (code, stdout, _) = out(&hook(&home, &["--kind", "claude", "busy"]));
     assert_eq!(code, Some(0));
-    assert!(stdout.starts_with("ComOS: 2 new messages"), "{stdout}");
+    assert!(stdout.starts_with("FleetOS: 2 new messages"), "{stdout}");
     let kept = stdout.matches('#').count();
     assert!(kept > 1900 && kept < 2000, "{kept}");
-    let note = format!("#\n(cut, {} more characters: comos_inbox)\n---", 5000 - kept);
+    let note = format!("#\n(cut, {} more characters: fleetos_inbox)\n---", 5000 - kept);
     assert!(stdout.contains(&note), "{stdout}");
     assert!(stdout.contains("---\nshort one\n---"), "{stdout}");
 
     // The pointer holds: the cut message is in the inbox whole, the short one is not repeated.
-    let inbox = a.tool("comos_inbox", json!({}));
+    let inbox = a.tool("fleetos_inbox", json!({}));
     let msgs = inbox["messages"].as_array().expect("messages");
     assert_eq!(msgs.len(), 1, "{inbox}");
     assert_eq!(msgs[0]["text"], json!(long));
-    assert_eq!(a.tool("comos_inbox", json!({})), json!({ "pending": true }));
+    assert_eq!(a.tool("fleetos_inbox", json!({})), json!({ "pending": true }));
     // And a later nudge has nothing to say about it.
     assert_eq!(
         out(&hook(&home, &["--kind", "claude", "busy"])),
@@ -260,7 +260,7 @@ fn an_ask_to_an_idle_agy_nudges_its_pane_once() {
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    // The first comos mcp starts comosd, which inherits this PATH.
+    // The first fleetos mcp starts fleetosd, which inherits this PATH.
     let mut a = Mcp::start_with_env(
         &home,
         "agy",
@@ -273,8 +273,8 @@ fn an_ask_to_an_idle_agy_nudges_its_pane_once() {
         ],
     );
     let mut b = Mcp::start_under_shell(&home, "claude", "q", dir.path());
-    assert_eq!(a.tool("comos_whoami", json!({}))["name"], json!("agy.p.1"));
-    b.tool("comos_whoami", json!({}));
+    assert_eq!(a.tool("fleetos_whoami", json!({}))["name"], json!("agy.p.1"));
+    b.tool("fleetos_whoami", json!({}));
 
     let read = || std::fs::read_to_string(&calls).unwrap_or_default();
     let wait_lines = |n: usize| {
@@ -293,10 +293,10 @@ fn an_ask_to_an_idle_agy_nudges_its_pane_once() {
     wait_lines(1);
     let first = read();
     assert!(
-        first.starts_with("send|-b|block:7|You have a ComOS message. Call comos_inbox"),
+        first.starts_with("send|-b|block:7|You have a FleetOS message. Call fleetos_inbox"),
         "{first}"
     );
-    assert!(first.contains("comos_reply.\r|"), "{first}");
+    assert!(first.contains("fleetos_reply.\r|"), "{first}");
     assert!(first.contains("server=unix:///x.sock"), "{first}");
 
     // Still the same idle period: no second nudge.
@@ -330,7 +330,7 @@ fn an_ask_to_an_idle_agy_nudges_its_pane_once() {
         dir.path(),
         &[("REX_BLOCK", "block:9")],
     );
-    c.tool("comos_whoami", json!({}));
+    c.tool("fleetos_whoami", json!({}));
     ask(&mut b, "claude.r.1", "hi");
     wait_lines(2);
 

@@ -1,9 +1,9 @@
-//! `comos stats`: the daemon's `stats` report (DESIGN.md section 16.4) as lines to read. The
-//! same lines fill the cards of the `comos top` stats view.
+//! `fleetos stats`: the daemon's `stats` report (DESIGN.md section 16.4) as lines to read. The
+//! same lines fill the cards of the `fleetos top` stats view.
 
 use std::process::ExitCode;
 
-use comos_daemon::Client;
+use fleetos_daemon::Client;
 use serde_json::{Value, json};
 
 use crate::top::layout::tokens;
@@ -214,7 +214,7 @@ pub fn sections(report: &Value) -> Vec<Section> {
 /// The report as text.
 pub fn text(report: &Value) -> String {
     let mut out = format!(
-        "comos stats · last {} · {} to {}\n",
+        "fleetos stats · last {} · {} to {}\n",
         report["since"].as_str().unwrap_or("?"),
         report["from"].as_str().unwrap_or("?"),
         report["to"].as_str().unwrap_or("?"),
@@ -228,7 +228,7 @@ pub fn text(report: &Value) -> String {
     out
 }
 
-/// `comos stats`: print the report of the last `since`, as text or as the daemon's JSON.
+/// `fleetos stats`: print the report of the last `since`, as text or as the daemon's JSON.
 pub async fn run(client: Client, since: Option<String>, as_json: bool) -> ExitCode {
     let report = match client.call("stats", json!({ "since": since })).await {
         Ok(report) => report,
@@ -249,7 +249,7 @@ pub async fn run(client: Client, since: Option<String>, as_json: bool) -> ExitCo
 pub(crate) mod tests {
     use super::*;
 
-    /// A report with every part filled, as comosd answers `stats`.
+    /// A report with every part filled, as fleetosd answers `stats`.
     pub(crate) fn report() -> Value {
         json!({
             "since": "1h", "window_s": 3600,
@@ -284,7 +284,7 @@ pub(crate) mod tests {
                     { "kind": "pi", "model": "opencode-go/claude-haiku-5-5-with-a-long-name", "tasks": 3, "input": 12_000, "output": 8_500, "cached": 50_000, "cost_usd": null },
                 ],
                 "by_supervisor": [
-                    { "supervisor": "claude.comos.1", "tasks": 7, "input": 410_000, "output": 38_000, "cached": 2_950_000, "cost_usd": 4.2 },
+                    { "supervisor": "claude.fleetos.1", "tasks": 7, "input": 410_000, "output": 38_000, "cached": 2_950_000, "cost_usd": 4.2 },
                     { "supervisor": "human", "tasks": 1, "input": 2_000, "output": 500, "cached": 0, "cost_usd": null },
                 ],
                 "woken": { "tasks": 0, "wakes": 2, "input": 1_500, "output": 300, "cached": 9_000, "cost_usd": 0.02 },
@@ -301,7 +301,7 @@ pub(crate) mod tests {
         let text = text(&report());
         println!("{text}");
         for line in [
-            "comos stats · last 1h · 2026-11-30T03:00:00Z to 2026-11-30T04:00:00Z",
+            "fleetos stats · last 1h · 2026-11-30T03:00:00Z to 2026-11-30T04:00:00Z",
             "asks · time from ask to reply",
             "  all       12 asked ·    10 answered ·    1 errors · p50   1.2s · p95  1m24s",
             "  live       8 asked ·     8 answered ·    0 errors · p50  400ms · p95   2.0s",
@@ -317,7 +317,7 @@ pub(crate) mod tests {
             "  all                          412.0k in ·  38.5k out ·   3.0M cached ·  $4.20",
             "  claude claude-sonnet-5-5     400.0k in ·  30.0k out ·   2.9M cached ·  $4.20",
             "  pi opencode-go/claude-haiku…  12.0k in ·   8.5k out ·  50.0k cached ·      -",
-            "  under claude.comos.1         410.0k in ·  38.0k out ·   3.0M cached ·  $4.20",
+            "  under claude.fleetos.1       410.0k in ·  38.0k out ·   3.0M cached ·  $4.20",
             "  under human                    2.0k in ·    500 out ·      0 cached ·      -",
             "  woken turns                    1.5k in ·    300 out ·   9.0k cached ·  $0.02",
             "  hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2",

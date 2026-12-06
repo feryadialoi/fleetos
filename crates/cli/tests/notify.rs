@@ -1,8 +1,8 @@
 //! Human approvals reach the human (DESIGN.md section 9.6): the `[notify]` command gets each
-//! event as JSON on stdin, and `comos approvals` lists the open requests. The command is a real
+//! event as JSON on stdin, and `fleetos approvals` lists the open requests. The command is a real
 //! shell script that keeps what it is given.
 //!
-//!     cargo test -p comos --test notify -- --ignored --nocapture
+//!     cargo test -p fleetos --test notify -- --ignored --nocapture
 
 mod common;
 
@@ -38,24 +38,24 @@ fn home_with_notify(dir: &Path, config: &str) -> (PathBuf, PathBuf) {
     (home, events)
 }
 
-fn comos(home: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+fn fleetos(home: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(args)
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         // These act as the human, even when the tests run in a worker's shell.
-        .env_remove("COMOS_WORKER")
+        .env_remove("FLEETOS_WORKER")
         .output()
-        .expect("run comos");
+        .expect("run fleetos");
     assert!(
         out.status.success(),
-        "comos {args:?}: {}",
+        "fleetos {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("utf-8")
 }
 
-fn comos_json(home: &Path, args: &[&str]) -> Value {
-    serde_json::from_str(&comos(home, args)).expect("json")
+fn fleetos_json(home: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&fleetos(home, args)).expect("json")
 }
 
 /// Wait for the notified event of this kind and task.
@@ -85,9 +85,9 @@ fn no_workers_means_no_open_approvals() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (home, _) = home_with_notify(dir.path(), "");
     let _guard = DaemonGuard::new(&home);
-    comos(&home, &["hosts"]); // starts the daemon
-    assert_eq!(comos_json(&home, &["approvals", "--json"]), json!([]));
-    assert_eq!(comos(&home, &["approvals"]), "no open approvals\n");
+    fleetos(&home, &["hosts"]); // starts the daemon
+    assert_eq!(fleetos_json(&home, &["approvals", "--json"]), json!([]));
+    assert_eq!(fleetos(&home, &["approvals"]), "no open approvals\n");
 }
 
 #[test]
@@ -96,8 +96,8 @@ fn a_cli_workers_exit_is_notified() {
     // `false` ignores its arguments and exits 1 at once: a worker that dies on start.
     let (home, events) = home_with_notify(dir.path(), "[programs]\nclaude = \"/usr/bin/false\"\n");
     let _guard = DaemonGuard::new(&home);
-    comos(&home, &["hosts"]); // starts the daemon
-    let worker = comos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
+    fleetos(&home, &["hosts"]); // starts the daemon
+    let worker = fleetos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
     let name = worker.as_str().expect("worker name");
     assert_eq!(
         notified(&events, "exited", &Value::Null),
@@ -119,9 +119,9 @@ fn a_human_approval_is_listed_notified_and_answered() {
     // An agent supervisor hands the approvals to the human.
     let mut sup = Mcp::start(&home, "claude", "demo", dir.path());
     let worker =
-        sup.tool("comos_spawn", json!({ "kind": "claude", "tier": "fast" }))["name"].clone();
+        sup.tool("fleetos_spawn", json!({ "kind": "claude", "tier": "fast" }))["name"].clone();
     let task = sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({
             "worker": worker,
             "approvals": "human",
@@ -136,12 +136,12 @@ fn a_human_approval_is_listed_notified_and_answered() {
     let request_id = asked["request_id"].as_str().expect("request_id");
     let text = asked["text"].as_str().expect("text");
     assert!(text.contains("touch human-approval"), "{text}");
-    assert!(text.contains("comos approve"), "{text}");
+    assert!(text.contains("fleetos approve"), "{text}");
     // The agent supervisor still hears of it, with the same text.
     let mail = wait_reply(&mut sup, &task, 2).expect("supervisor mail");
     assert_eq!(mail["text"], asked["text"]);
 
-    let open = comos_json(&home, &["approvals", "--json"]);
+    let open = fleetos_json(&home, &["approvals", "--json"]);
     assert_eq!(open.as_array().map(Vec::len), Some(1), "{open}");
     assert_eq!(open[0]["request_id"], json!(request_id));
     assert_eq!(open[0]["worker"], worker);
@@ -154,16 +154,16 @@ fn a_human_approval_is_listed_notified_and_answered() {
             .is_some_and(|d| d.contains("touch human-approval")),
         "{open}"
     );
-    let table = comos(&home, &["approvals"]);
+    let table = fleetos(&home, &["approvals"]);
     eprintln!("{table}");
     assert!(table.starts_with("REQUEST_ID"), "{table}");
     assert!(table.contains(request_id), "{table}");
 
-    comos(&home, &["approve", request_id, "--allow"]);
+    fleetos(&home, &["approve", request_id, "--allow"]);
     let ended = notified(&events, "turn_ended", &task);
     assert_eq!(ended["outcome"], json!("done"), "{ended}");
     assert!(ended.get("request_id").is_none(), "{ended}");
     assert!(dir.path().join("human-approval").exists());
-    assert_eq!(comos_json(&home, &["approvals", "--json"]), json!([]));
-    sup.tool("comos_kill", json!({ "worker": worker }));
+    assert_eq!(fleetos_json(&home, &["approvals", "--json"]), json!([]));
+    sup.tool("fleetos_kill", json!({ "worker": worker }));
 }

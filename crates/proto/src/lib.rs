@@ -1,4 +1,4 @@
-//! ComOS wire types. See `docs/DESIGN.md` sections 4, 5, 9.5 and 10.
+//! FleetOS wire types. See `docs/DESIGN.md` sections 4, 5, 9.5 and 10.
 //!
 //! This crate does no IO. The daemon, adapters and MCP server all share these types.
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The coding agents ComOS can talk to and control.
+/// The coding agents FleetOS can talk to and control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
@@ -74,9 +74,9 @@ pub enum Tier {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permissions {
-    /// The CLI's own skip-permissions flag: nothing reaches comosd, unattended and unaudited.
+    /// The CLI's own skip-permissions flag: nothing reaches fleetosd, unattended and unaudited.
     Bypass,
-    /// comosd allows every request at once, except those a `[policy] hold` rule matches when
+    /// fleetosd allows every request at once, except those a `[policy] hold` rule matches when
     /// hold is on.
     Auto,
     /// The worktree policy.
@@ -131,10 +131,10 @@ pub struct ModelChoice {
 /// Where a message goes. Parsed from the forms in DESIGN.md section 4.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Address {
-    /// `claude.comos.1` or `claude.comos.1@vps`: one exact session.
+    /// `claude.fleetos.1` or `claude.fleetos.1@vps`: one exact session.
     Endpoint { name: String, host: Option<String> },
-    /// `codex@comos` or `pi`: any live session of that kind, else wake one.
-    /// `pi@comos@vps` or `pi@@vps`: the same on the paired host `vps`.
+    /// `codex@fleetos` or `pi`: any live session of that kind, else wake one.
+    /// `pi@fleetos@vps` or `pi@@vps`: the same on the paired host `vps`.
     Kind {
         kind: AgentKind,
         project: Option<String>,
@@ -644,9 +644,9 @@ mod tests {
     #[test]
     fn parses_every_address_form() {
         assert_eq!(
-            addr("claude.comos.1"),
+            addr("claude.fleetos.1"),
             Address::Endpoint {
-                name: "claude.comos.1".into(),
+                name: "claude.fleetos.1".into(),
                 host: None
             }
         );
@@ -658,10 +658,10 @@ mod tests {
             }
         );
         assert_eq!(
-            addr("codex@comos"),
+            addr("codex@fleetos"),
             Address::Kind {
                 kind: AgentKind::Codex,
-                project: Some("comos".into()),
+                project: Some("fleetos".into()),
                 host: None
             }
         );
@@ -681,7 +681,7 @@ mod tests {
                 host: Some("vps".into())
             }
         );
-        assert_eq!(addr("pi@comos@vps").host(), Some("vps"));
+        assert_eq!(addr("pi@fleetos@vps").host(), Some("vps"));
         assert_eq!(addr("reviewer"), Address::Alias("reviewer".into()));
     }
 
@@ -692,7 +692,7 @@ mod tests {
             "@x",
             "pi@",
             "a@b@c",
-            "reviewer@comos",
+            "reviewer@fleetos",
             "pi@x@",
             "a.b@c@d",
             "pi@a@b@c",
@@ -704,12 +704,12 @@ mod tests {
     #[test]
     fn address_display_round_trips() {
         for s in [
-            "claude.comos.1",
+            "claude.fleetos.1",
             "opencode.x.2@vps",
-            "codex@comos",
+            "codex@fleetos",
             "pi",
             "pi@@vps",
-            "pi@comos@vps",
+            "pi@fleetos@vps",
             "reviewer",
         ] {
             assert_eq!(addr(s).to_string(), s);
@@ -719,14 +719,14 @@ mod tests {
     #[test]
     fn envelope_json_round_trips() {
         let mut env = Envelope::new(
-            addr("claude.comos.1"),
-            addr("codex@comos"),
+            addr("claude.fleetos.1"),
+            addr("codex@fleetos"),
             MessageKind::Ask,
             "review",
         );
         env.model.tier = Some(Tier::Fast);
         let json = serde_json::to_string(&env).expect("serialize");
-        assert!(json.contains(r#""to":"codex@comos""#), "{json}");
+        assert!(json.contains(r#""to":"codex@fleetos""#), "{json}");
         assert!(json.contains(r#""tier":"fast""#), "{json}");
         let back: Envelope = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, env);
@@ -734,8 +734,8 @@ mod tests {
 
     #[test]
     fn reply_stays_on_thread_and_counts_a_hop() {
-        let ask = Envelope::new(addr("claude.comos.1"), addr("pi"), MessageKind::Ask, "q");
-        let rep = ask.reply(addr("pi.comos.1"), "a");
+        let ask = Envelope::new(addr("claude.fleetos.1"), addr("pi"), MessageKind::Ask, "q");
+        let rep = ask.reply(addr("pi.fleetos.1"), "a");
         assert_eq!(rep.thread, ask.thread);
         assert_eq!(rep.reply_to, Some(ask.id));
         assert_eq!(rep.to, ask.from);

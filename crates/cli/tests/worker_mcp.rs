@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
 use common::DaemonGuard;
@@ -64,9 +64,9 @@ fn a_claude_worker_starts_only_the_named_servers_of_the_users() {
     std::fs::write(home.join("config.toml"), config).expect("config");
 
     // The daemon looks for the user's configs under its own home directory.
-    let daemon = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let daemon = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .arg("daemon")
-        .env("COMOS_HOME", &home)
+        .env("FLEETOS_HOME", &home)
         .env("HOME", &user)
         .env_remove("CLAUDE_CONFIG_DIR")
         .stdout(Stdio::null())
@@ -95,8 +95,8 @@ fn a_claude_worker_starts_only_the_named_servers_of_the_users() {
     let args = std::fs::read_to_string(dir.path().join("args")).expect("args");
     assert!(args.lines().any(|a| a == "--strict-mcp-config"), "{args}");
     assert!(
-        args.contains(r#""comos""#),
-        "comos is still attached: {args}"
+        args.contains(r#""fleetos""#),
+        "fleetos is still attached: {args}"
     );
     assert!(!args.contains("not-for-ps"), "{args}");
     assert!(!args.contains("discord"), "{args}");

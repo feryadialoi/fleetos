@@ -8,8 +8,8 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use comos_proto::AgentKind;
-use comos_workers::UserMcp;
+use fleetos_proto::AgentKind;
+use fleetos_workers::UserMcp;
 use serde_json::{Map, Value, json};
 
 /// Where the CLIs keep their configs: the daemon's environment, which the workers get too.
@@ -44,11 +44,11 @@ pub(super) fn plan(
     allow: bool,
     file: &Path,
 ) -> std::io::Result<(UserMcp, Vec<String>)> {
-    // comos is attached apart from these, or comes with the kind's own config.
+    // fleetos is attached apart from these, or comes with the kind's own config.
     let keep: BTreeSet<&str> = keep
         .iter()
         .map(String::as_str)
-        .filter(|name| *name != "comos")
+        .filter(|name| *name != "fleetos")
         .collect();
     let mut plan = UserMcp::default();
     let mut connectors = BTreeSet::new();
@@ -78,7 +78,7 @@ pub(super) fn plan(
             // can only have their tools hidden.
             plan.off = project
                 .iter()
-                .filter(|name| *name != "comos" && !keep.contains(name.as_str()))
+                .filter(|name| *name != "fleetos" && !keep.contains(name.as_str()))
                 .cloned()
                 .collect();
             let missing = keep
@@ -94,7 +94,7 @@ pub(super) fn plan(
     if kind != AgentKind::Claude {
         plan.off = found
             .iter()
-            .filter(|name| *name != "comos" && !keep.contains(name.as_str()))
+            .filter(|name| *name != "fleetos" && !keep.contains(name.as_str()))
             .cloned()
             .collect();
     }
@@ -306,13 +306,13 @@ fn pi_servers(
     let project = project.into_iter().map(|(name, _)| name).collect();
     let dropped = own
         .iter()
-        .any(|n| n != "comos" && !keep.contains(n.as_str()));
+        .any(|n| n != "fleetos" && !keep.contains(n.as_str()));
     if dropped
         && let Some(servers) = own_config
             .get_mut("mcpServers")
             .and_then(Value::as_object_mut)
     {
-        servers.retain(|name, _| name == "comos" || keep.contains(name.as_str()));
+        servers.retain(|name, _| name == "fleetos" || keep.contains(name.as_str()));
         if dir.symlink_metadata().is_ok() {
             // Links and one file of the last run: removing it follows none of the links.
             std::fs::remove_dir_all(dir)?;
@@ -377,7 +377,7 @@ mod tests {
 
     const CLAUDE: &str = r#"{
       "mcpServers": { "memoryos": { "command": "m", "env": { "TOKEN": "t" } },
-        "discord": { "command": "d" }, "comos": { "command": "c" } },
+        "discord": { "command": "d" }, "fleetos": { "command": "c" } },
       "projects": { "$HOME/work": { "mcpServers": { "jira": { "url": "u" } } },
         "/elsewhere": { "mcpServers": { "other": { "command": "o" } } } }
     }"#;
@@ -387,7 +387,7 @@ mod tests {
         let (plan, missing, _home) = planned(&[(".claude.json", CLAUDE)], AgentKind::Claude, &[]);
         assert_eq!((plan, missing), (UserMcp::default(), Vec::new()));
 
-        let keep = ["memoryos", "jira", "comos", "other", "nope"];
+        let keep = ["memoryos", "jira", "fleetos", "other", "nope"];
         let (plan, missing, _home) = planned(&[(".claude.json", CLAUDE)], AgentKind::Claude, &keep);
         // `other` is another project's.
         let unknown = "(not in .claude.json user or project scope, nor .mcp.json)";
@@ -421,11 +421,11 @@ mod tests {
             (
                 ".codex/config.toml",
                 "[mcp_servers.a]\ncommand = \"x\"\n[mcp_servers.b]\ncommand = \"x\"\n\
-                 [mcp_servers.comos]\ncommand = \"x\"\n",
+                 [mcp_servers.fleetos]\ncommand = \"x\"\n",
             ),
             (
                 ".config/opencode/opencode.jsonc",
-                "{ // servers\n \"mcp\": { \"a\": {}, /* b */ \"b\": {}, \"comos\": {}, }, }",
+                "{ // servers\n \"mcp\": { \"a\": {}, /* b */ \"b\": {}, \"fleetos\": {}, }, }",
             ),
         ];
         for kind in [AgentKind::Codex, AgentKind::Opencode] {
@@ -447,11 +447,11 @@ mod tests {
     #[test]
     fn pi_gets_a_config_directory_whose_mcp_json_has_only_the_servers_kept() {
         let own = r#"{"autoEnableCodemode": false,
-            "mcpServers": {"a": {"command": "a"}, "b": {"env": {"T": "t"}}, "comos": {"command": "c"}}}"#;
+            "mcpServers": {"a": {"command": "a"}, "b": {"env": {"T": "t"}}, "fleetos": {"command": "c"}}}"#;
         let files = [
             (".pi/agent/mcp.json", own),
             (".pi/agent/settings.json", "{}"),
-            (".pi/agent/extensions/comos.ts", "//"),
+            (".pi/agent/extensions/fleetos.ts", "//"),
             ("work/sub/.pi/mcp.json", r#"{"mcpServers":{"p":{},"b":{}}}"#),
         ];
         let (plan, missing, home) = planned(&files, AgentKind::Pi, &["b", "c"]);
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(
             read_json(&dir.join("mcp.json")),
             json!({ "autoEnableCodemode": false,
-                "mcpServers": { "b": { "env": { "T": "t" } }, "comos": { "command": "c" } } })
+                "mcpServers": { "b": { "env": { "T": "t" } }, "fleetos": { "command": "c" } } })
         );
         let mode = std::fs::metadata(dir.join("mcp.json"))
             .expect("file")

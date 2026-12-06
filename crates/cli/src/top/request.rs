@@ -47,12 +47,12 @@ impl Refusal {
                 "allow needs the whole command: press enter",
             ),
             Refusal::CutInDetail => (
-                "allow needs the whole command on screen: enlarge the terminal or run comos approve",
-                "too big to allow here: run comos approve",
+                "allow needs the whole command on screen: enlarge the terminal or run fleetos approve",
+                "too big to allow here: run fleetos approve",
             ),
             Refusal::Partial => (
-                "comosd sent only part of this request: restart comosd, or run comos approve",
-                "partial request: restart comosd",
+                "fleetosd sent only part of this request: restart fleetosd, or run fleetos approve",
+                "partial request: restart fleetosd",
             ),
         }
     }

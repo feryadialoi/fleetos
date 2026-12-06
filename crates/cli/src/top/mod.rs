@@ -1,4 +1,4 @@
-//! `comos top`: a live terminal dashboard for supervising workers (DESIGN.md 9.8).
+//! `fleetos top`: a live terminal dashboard for supervising workers (DESIGN.md 9.8).
 //!
 //! The screen and the keys run on the main thread. A second thread reads the daemon about once a
 //! second and does what the keys ask, so a slow daemon never stops the drawing.
@@ -15,7 +15,7 @@ use std::io::{ErrorKind, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{self, Event};
@@ -77,8 +77,8 @@ fn focused(app: &App) -> Vec<String> {
 pub fn run(once: bool, focus: Option<String>, view: Option<state::View>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
-            "top needs a terminal; for a feed use `comos events` (--follow), \
-             or `comos top --once` for one frame",
+            "top needs a terminal; for a feed use `fleetos events` (--follow), \
+             or `fleetos top --once` for one frame",
         );
     }
     let zone = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);

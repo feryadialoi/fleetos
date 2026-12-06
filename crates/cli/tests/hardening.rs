@@ -1,4 +1,4 @@
-//! Fixes found while running ComOS on itself (DESIGN.md section 16). A real daemon, real git
+//! Fixes found while running FleetOS on itself (DESIGN.md section 16). A real daemon, real git
 //! and shell scripts that speak a worker's protocol, no mocks.
 
 mod common;
@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
 use common::{DaemonGuard, Mcp};
@@ -71,10 +71,10 @@ impl Daemon {
             cwd,
             guard: Some(guard),
         };
-        let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+        let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
         daemon
             .rt
-            .block_on(comos_daemon::ensure_running(&Paths::new(&daemon.home), exe))
+            .block_on(fleetos_daemon::ensure_running(&Paths::new(&daemon.home), exe))
             .expect("start daemon");
         daemon
     }
@@ -107,8 +107,8 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// agy starts the comos server of its own config, not the one the driver names per session
-/// (seen with a real agy worker on 2026-11-30), so that server gets only `COMOS_WORKER`.
+/// agy starts the fleetos server of its own config, not the one the driver names per session
+/// (seen with a real agy worker on 2026-11-30), so that server gets only `FLEETOS_WORKER`.
 #[test]
 fn a_workers_own_config_mcp_server_registers_as_the_worker() {
     let d = Daemon::start(&[("pi", WORKER)], "");
@@ -121,29 +121,29 @@ fn a_workers_own_config_mcp_server_registers_as_the_worker() {
     };
 
     let mut own = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, None);
-    assert_eq!(own.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(own.tool("fleetos_whoami", json!({}))["name"], json!(worker));
     assert_eq!(names(&d), [(worker.clone(), true)]);
 
     // An agent that starts both servers: the second shares the name, and takes no new one.
     let mut session = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, Some(&worker));
-    assert_eq!(session.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(session.tool("fleetos_whoami", json!({}))["name"], json!(worker));
     assert_eq!(names(&d), [(worker.clone(), true)]);
 
     // The second ending leaves the endpoint live: it was never its own.
     drop(session);
     let mut session = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, Some(&worker));
-    assert_eq!(session.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(session.tool("fleetos_whoami", json!({}))["name"], json!(worker));
     assert_eq!(names(&d), [(worker.clone(), true)]);
 
     // When the first ends, the one left takes the name over with its next call.
     drop(own);
     wait_for("the endpoint going idle", || names(&d) == [(worker.clone(), false)]);
-    session.tool("comos_inbox", json!({}));
+    session.tool("fleetos_inbox", json!({}));
     assert_eq!(names(&d), [(worker.clone(), true)]);
 
     // A session's server in the same folder is still a session of its own.
     let mut other = Mcp::start(&d.home, "pi", "proj", &d.cwd);
-    assert_eq!(other.tool("comos_whoami", json!({}))["name"], json!("pi.proj.1"));
+    assert_eq!(other.tool("fleetos_whoami", json!({}))["name"], json!("pi.proj.1"));
     assert_eq!(names(&d).len(), 2);
 }
 
@@ -153,7 +153,7 @@ const TOOL_ASKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 ask() { say '{"type":"control_request","request_id":"'"$1"'","request":{"subtype":"can_use_tool","tool_name":"'"$2"'","input":{"facts":["x"]}}}'; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
 ask a1 mcp__memoryos__commit_facts
@@ -204,14 +204,14 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// `git worktree add` runs the repository's post-checkout hook. For a spawn a worker asked
-/// for, the hook is that worker, so the `comos` CLI in it cannot act as the human.
+/// for, the hook is that worker, so the `fleetos` CLI in it cannot act as the human.
 #[test]
 fn a_worktree_hook_runs_as_the_worker_that_asked_for_the_spawn() {
     let d = Daemon::start(&[("pi", WORKER)], "");
     let repo = d.cwd.clone();
     git(&repo, &["init", "-q", "-b", "scratch"]);
     for (key, value) in [
-        ("user.name", "comos test"),
+        ("user.name", "fleetos test"),
         ("user.email", "test@example.invalid"),
         ("commit.gpgsign", "false"),
     ] {
@@ -223,7 +223,7 @@ fn a_worktree_hook_runs_as_the_worker_that_asked_for_the_spawn() {
     std::fs::create_dir_all(&seen).expect("seen");
     let hook = repo.join(".git/hooks/post-checkout");
     let body = format!(
-        "#!/bin/sh\nprintf '%s|%s' \"${{COMOS_WORKER-unset}}\" \"${{COMOS_MANAGED-unset}}\" \\\n  > '{}'/\"$(basename \"$PWD\")\"\n",
+        "#!/bin/sh\nprintf '%s|%s' \"${{FLEETOS_WORKER-unset}}\" \"${{FLEETOS_MANAGED-unset}}\" \\\n  > '{}'/\"$(basename \"$PWD\")\"\n",
         seen.display()
     );
     std::fs::write(&hook, body).expect("write the hook");
@@ -234,7 +234,7 @@ fn a_worktree_hook_runs_as_the_worker_that_asked_for_the_spawn() {
     };
     let env_of = |worker: &str| std::fs::read_to_string(seen.join(worker)).expect("the hook ran");
 
-    // The human's spawn: the hook is no worker. (`COMOS_MANAGED` is whatever the daemon's own
+    // The human's spawn: the hook is no worker. (`FLEETOS_MANAGED` is whatever the daemon's own
     // environment has, as when these tests run in a worker's shell.)
     let lead = spawn("human");
     assert!(env_of(&lead).starts_with("unset|"), "{}", env_of(&lead));

@@ -1,4 +1,4 @@
-//! Two real `comos mcp` processes talk MCP over stdio; the first one starts the real daemon.
+//! Two real `fleetos mcp` processes talk MCP over stdio; the first one starts the real daemon.
 
 mod common;
 
@@ -24,45 +24,45 @@ fn two_mcp_servers_ask_and_reply() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     for t in [
-        "comos_whoami",
-        "comos_peers",
-        "comos_send",
-        "comos_ask",
-        "comos_wait",
-        "comos_inbox",
-        "comos_reply",
+        "fleetos_whoami",
+        "fleetos_peers",
+        "fleetos_send",
+        "fleetos_ask",
+        "fleetos_wait",
+        "fleetos_inbox",
+        "fleetos_reply",
     ] {
         assert!(names.contains(&t), "missing {t}");
     }
 
     assert_eq!(
-        a.tool("comos_whoami", json!({}))["name"],
+        a.tool("fleetos_whoami", json!({}))["name"],
         json!("claude.demo.1")
     );
     assert_eq!(
-        b.tool("comos_whoami", json!({}))["name"],
+        b.tool("fleetos_whoami", json!({}))["name"],
         json!("codex.demo.1")
     );
     // A list comes back as a list: the result is JSON text, sent once.
-    let peers = a.tool("comos_peers", json!({}));
+    let peers = a.tool("fleetos_peers", json!({}));
     assert_eq!(peers.as_array().map(Vec::len), Some(2), "{peers}");
 
     let sent = a.tool(
-        "comos_ask",
+        "fleetos_ask",
         json!({ "to": "codex@demo", "text": "name a prime", "tier": "fast" }),
     );
     let thread = sent["thread"].clone();
 
-    let inbox = b.tool("comos_wait", json!({ "timeout_s": 10 }));
+    let inbox = b.tool("fleetos_wait", json!({ "timeout_s": 10 }));
     let ask = &inbox["messages"][0];
     assert_eq!(ask["text"], json!("name a prime"));
     assert_eq!(ask["from"], json!("claude.demo.1"));
 
     b.tool(
-        "comos_reply",
+        "fleetos_reply",
         json!({ "message_id": ask["id"], "text": "7" }),
     );
-    let back = a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 10 }));
+    let back = a.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 10 }));
     assert_eq!(back["messages"][0]["text"], json!("7"));
     assert_eq!(back["messages"][0]["from"], json!("codex.demo.1"));
 
@@ -71,7 +71,7 @@ fn two_mcp_servers_ask_and_reply() {
     // The first MCP server started the daemon, which outlives it; the guard stops it.
 }
 
-/// `comos_ask` with `wait_s` is ask and wait in one call: it returns the reply, or
+/// `fleetos_ask` with `wait_s` is ask and wait in one call: it returns the reply, or
 /// `pending` with the thread when nothing came in time.
 #[test]
 fn ask_with_wait_s_returns_the_reply_in_the_same_call() {
@@ -82,20 +82,20 @@ fn ask_with_wait_s_returns_the_reply_in_the_same_call() {
     let _guard = DaemonGuard::new(&home);
     let mut a = Mcp::start(&home, "claude", "demo", dir.path());
     let mut b = Mcp::start(&home, "codex", "demo", dir.path());
-    b.tool("comos_whoami", json!({}));
+    b.tool("fleetos_whoami", json!({}));
 
     // B answers while A's one call is still open; each side blocks until the other has acted.
     let back = std::thread::scope(|s| {
         let asking = s.spawn(|| {
             a.tool(
-                "comos_ask",
+                "fleetos_ask",
                 json!({ "to": "codex@demo", "text": "name a prime", "wait_s": 50 }),
             )
         });
-        let inbox = b.tool("comos_wait", json!({ "timeout_s": 50 }));
+        let inbox = b.tool("fleetos_wait", json!({ "timeout_s": 50 }));
         let ask = &inbox["messages"][0];
         assert_eq!(ask["text"], json!("name a prime"), "{inbox}");
-        b.tool("comos_reply", json!({ "message_id": ask["id"], "text": "7" }));
+        b.tool("fleetos_reply", json!({ "message_id": ask["id"], "text": "7" }));
         asking.join().expect("asking thread")
     });
     assert_eq!(back["messages"][0]["text"], json!("7"), "{back}");
@@ -105,17 +105,17 @@ fn ask_with_wait_s_returns_the_reply_in_the_same_call() {
 
     // Nobody answers within wait_s: pending, with the thread to wait on later.
     let sent = a.tool(
-        "comos_ask",
+        "fleetos_ask",
         json!({ "to": "codex@demo", "text": "and another", "wait_s": 1 }),
     );
     assert_eq!(sent["pending"], json!(true), "{sent}");
     let thread = sent["thread"].clone();
     assert!(thread.is_string(), "{sent}");
-    let inbox = b.tool("comos_wait", json!({ "timeout_s": 50 }));
+    let inbox = b.tool("fleetos_wait", json!({ "timeout_s": 50 }));
     b.tool(
-        "comos_reply",
+        "fleetos_reply",
         json!({ "message_id": inbox["messages"][0]["id"], "text": "11" }),
     );
-    let later = a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+    let later = a.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 50 }));
     assert_eq!(later["messages"][0]["text"], json!("11"), "{later}");
 }
