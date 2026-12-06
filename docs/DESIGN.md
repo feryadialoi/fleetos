@@ -627,12 +627,11 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `fleetos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `fleetos top [--once] [--view tree|graph|timeline|stats|board]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
-  `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
-  for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
-  open approval and the selected worker's events. It allows, denies, cancels and hands over as
-  `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
-  cross the mesh.
+- `fleetos top [--once] [--focus <name>]`: since 2026-12-06 (section 16.19) a tree of who
+  supervises whom, one row per worker saying whether it works, is stuck or needs you, redrawn
+  when the `events` feed answers. Before that it was a ratatui dashboard with a graph, a
+  timeline, cards, stats and a board, polled once a second; the notes below on its views are
+  that version's.
 - The time beside a worker's state in `fleetos top` (fixed 2026-11-30) counts from when it entered
   that state: busy since its turn began, an answered approval included; checking since the
   check began; waiting since the first of the requests it has waited on without a break. Before,
@@ -1459,3 +1458,43 @@ an approval except for held requests. It also found three gaps, fixed here.
   denial) with a prompt that says what was denied and asks the worker to go on without it and
   report; the usage of both turns is summed. The codex driver does the same when a turn with a
   denial completes.
+
+### 16.19 Terminal workers you can join, and a top that says who needs you (2026-12-06)
+
+Headless workers (`claude -p`, `codex app-server`, ACP, pi RPC) can be steered but not joined:
+nobody can look at the agent's own screen, type to it, or answer its own dialog. Orca's workers
+are real terminals, but only inside Orca's app. A terminal worker is the agent's real TUI in a
+PTY that fleetosd holds, joinable from any terminal.
+
+- `[workers] terminal = ["claude"]` starts claude workers so (`fleetos_workers::terminal`),
+  default off. fleetosd types each prompt in as a bracketed paste and learns what happens from
+  Claude Code's hooks, given with `--settings`, each running `fleetos terminal-hook <event>`
+  (the daemon method `terminal_hook`): `SessionStart` (session, transcript), `PreToolUse` (tool
+  events), `PermissionRequest` (an approval through the same policy as headless, answered by the
+  hook's output; a held one prints nothing until answered, so Claude's own dialog waits for a
+  person too), `PostToolUse` (a request still open was answered in the dialog:
+  `ApprovalSettled`, recorded as `approval_answered` by `terminal`) and `Stop` (the turn ends).
+  The transcript gives what the agent said, its tokens and its context size; it has no cost.
+- fleetosd answers OSC 7501 (the Program Status Protocol) as the agent's terminal, so Claude
+  Code reports `idle`, `working`, `blocked` and `done`. `idle` means ready for a prompt, and
+  `idle` during a turn means the turn was interrupted, which no hook reports: that is how a
+  cancel (Esc) ends a task. A steer is Esc, then the new instruction once the turn has stopped,
+  as one task, because text typed during a turn waits for the turn to end.
+- The worker starts in `--permission-mode default` (in auto mode `PermissionRequest` never
+  fires). The trust dialog of a new folder, which no hook sees, is the one thing read off the
+  screen: "trust" is chosen, one key per redraw.
+- `fleetos attach <worker>` (and `enter` in top) joins the PTY over the daemon socket: an
+  `attach` request, then the agent's bytes one way and `[kind][len u16][data]` frames (keys, a
+  new size) the other. The PTY is as big as the smallest viewer. Ctrl-] detaches. `fleetos
+  screen <worker>` prints the screen as text.
+- Not yet: other kinds as terminal workers (their hooks must be able to answer a permission
+  request first), attaching across the mesh, and background commands (a terminal worker's turn
+  ends without waiting for them).
+
+`fleetos top` was rebuilt at the same time. The graph and cards looked good but did not answer
+the three questions a supervisor has: is it working, is it stuck, does it need me. Busy hid
+stalled workers, and workers on paired hosts never showed. Now each row is one worker in the
+supervision tree with `working` (and its last tool call and age), `needs you` (and what it
+wants), `stalled`, `checking`, or how its task ended (`done` with the check that passed). It
+redraws when the `events` long poll answers instead of polling every second.
+

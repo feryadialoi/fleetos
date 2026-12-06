@@ -491,54 +491,5 @@ fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
     );
     assert_eq!(stats["asks"]["count"], json!(0));
 
-    // The stats view of `fleetos top`, one frame at 80 columns.
-    let out = h.fleetos(&["top", "--once", "--view", "stats"]);
-    assert!(out.status.success(), "{out:?}");
-    let frame = String::from_utf8_lossy(&out.stdout).into_owned();
-    println!("{frame}");
-    assert!(frame.lines().all(|l| l.chars().count() <= 80), "{frame}");
-    for title in [
-        "╭─ asks · time from ask to reply ─",
-        "╭─ wakes · time of the woken turn ─",
-        "╭─ tasks · run time ─",
-        "╭─ approvals ─",
-        "╭─ tokens · by kind and model, and under each top supervisor ─",
-        "╭─ refusals by limit ─",
-    ] {
-        has_line(&frame, title);
-    }
-    has_line(&frame, " last 1h ─╮");
-    has_line(
-        &frame,
-        "│ 5 tasks · 2 done · 2 failed · 0 cancelled · 1 open",
-    );
-    has_line(&frame, "│ checks 2 · 1 passed (50%) · p50 ");
-    has_line(
-        &frame,
-        "│ 1 automatic · 3 asked · 1 allowed · 1 denied · 1 open",
-    );
-    has_line(
-        &frame,
-        "│ answered by supervisor 1 · by human 1 · time to answer p50 ",
-    );
-    has_line(
-        &frame,
-        "│ all                            3.0k in ·    600 out ·    102 cached ·      -",
-    );
-    has_line(
-        &frame,
-        "│ under human                    3.0k in ·    600 out ·    102 cached ·      -",
-    );
-    has_line(
-        &frame,
-        "│ hop 1 · depth 0 · supervisor 0 · machine 1 · budget 0",
-    );
-    // The request left open still waits on its card.
-    has_line(&frame, "wants to run");
-    // The other views are as before, and `--view` picks them too.
-    let tree = h.fleetos(&["top", "--once", "--view", "tree"]);
-    let tree = String::from_utf8_lossy(&tree.stdout).into_owned();
-    has_line(&tree, "tree · who supervises whom");
-    assert!(!tree.contains("refusals by limit"), "{tree}");
     drop(session);
 }

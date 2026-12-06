@@ -58,7 +58,8 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
     read.read_line(&mut answer)
         .await
         .map_err(|e| e.to_string())?;
-    let answer: Value = serde_json::from_str(&answer).map_err(|_| "fleetosd closed the connection".to_string())?;
+    let answer: Value =
+        serde_json::from_str(&answer).map_err(|_| "fleetosd closed the connection".to_string())?;
     if let Some(msg) = answer.pointer("/error/message").and_then(Value::as_str) {
         return Err(msg.to_owned());
     }
@@ -67,8 +68,8 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
     // The alternate screen keeps this terminal's own scrollback as it was.
     print!("\x1b[?1049h");
     let _ = std::io::stdout().flush();
-    let keys = Keys::start();
-    let ended = carry(read, write, &keys).await;
+    let (keys, keys_rx) = Keys::start();
+    let ended = carry(read, write, keys_rx).await;
     keys.stop();
     print!("\x1b[0m\x1b[?1049l");
     let _ = std::io::stdout().flush();
@@ -79,12 +80,11 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
 async fn carry(
     mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut write: tokio::net::unix::OwnedWriteHalf,
-    keys: &Keys,
+    mut keys_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> Ended {
     let mut resized = signal(SignalKind::window_change()).ok();
     let mut out = std::io::stdout();
     let mut buf = vec![0u8; 16 * 1024];
-    let mut keys_rx = keys.rx.lock().unwrap_or_else(|p| p.into_inner());
     loop {
         tokio::select! {
             got = read.read(&mut buf) => match got {
@@ -116,14 +116,13 @@ async fn carry(
 
 /// Keys read from stdin on a thread of their own, which stops when told: it waits on stdin and
 /// a pipe together, so it never takes a key meant for whatever runs after the attach.
-struct Keys {
-    rx: std::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+pub(crate) struct Keys {
     stop: std::os::fd::OwnedFd,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Keys {
-    fn start() -> Keys {
+    pub(crate) fn start() -> (Keys, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (stop_rx, stop) = rustix::pipe::pipe().expect("pipe");
         let thread = std::thread::spawn(move || {
@@ -154,14 +153,10 @@ impl Keys {
                 }
             }
         });
-        Keys {
-            rx: std::sync::Mutex::new(rx),
-            stop,
-            thread,
-        }
+        (Keys { stop, thread }, rx)
     }
 
-    fn stop(self) {
+    pub(crate) fn stop(self) {
         let _ = rustix::io::write(&self.stop, b"x");
         let _ = self.thread.join();
     }

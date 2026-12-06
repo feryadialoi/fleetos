@@ -75,7 +75,10 @@ impl Daemon {
     }
 
     /// Check an attach request: the terminal to join.
-    pub(super) fn attach_target(&self, p: Value) -> Result<(Arc<Terminal>, AttachParams), RpcError> {
+    pub(super) fn attach_target(
+        &self,
+        p: Value,
+    ) -> Result<(Arc<Terminal>, AttachParams), RpcError> {
         let p: AttachParams = params(p)?;
         Ok((self.terminal_of(&p.worker)?, p))
     }
@@ -89,7 +92,11 @@ impl Daemon {
         mut write: OwnedWriteHalf,
     ) -> std::io::Result<()> {
         let (id, mut screen) = term.attach(p.rows, p.cols);
-        eprintln!("fleetosd: attached to {} ({} attached)", p.worker, term.viewers());
+        eprintln!(
+            "fleetosd: attached to {} ({} attached)",
+            p.worker,
+            term.viewers()
+        );
         let mut out = tokio::spawn(async move {
             while let Some(bytes) = screen.recv().await {
                 if write.write_all(&bytes).await.is_err() {
@@ -125,7 +132,11 @@ impl Daemon {
         }
         term.detach(id);
         out.abort();
-        eprintln!("fleetosd: detached from {} ({} attached)", p.worker, term.viewers());
+        eprintln!(
+            "fleetosd: detached from {} ({} attached)",
+            p.worker,
+            term.viewers()
+        );
         Ok(())
     }
 }

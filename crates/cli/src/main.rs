@@ -241,13 +241,9 @@ enum Cmd {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
         once: bool,
-        /// Open focused on one supervisor's workers: its name, one of its workers, or their
-        /// project.
+        /// Show one supervisor's workers: its name, one of its workers, or their project.
         #[arg(long)]
         focus: Option<String>,
-        /// The view to open in: tree, graph, timeline, stats or board.
-        #[arg(long, value_enum)]
-        view: Option<top::state::View>,
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
@@ -379,7 +375,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once, focus, view } => top::run(once, focus, view),
+        Cmd::Top { once, focus } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
             command,

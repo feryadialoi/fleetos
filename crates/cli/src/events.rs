@@ -239,16 +239,6 @@ pub(crate) fn model_name(model: Option<&str>) -> String {
     }
 }
 
-/// A supervisor's model id as shown: without a provider prefix before the last `/`, and `unknown`
-/// when its hooks have not reported one yet.
-pub(crate) fn supervisor_model_name(model: Option<&str>) -> String {
-    let id = one_line(model.unwrap_or(""));
-    match id.rsplit('/').next() {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => "unknown".to_owned(),
-    }
-}
-
 /// `text` cut to `columns`, ending in `…` when something was left out: the text, the columns
 /// it takes, and whether it is whole.
 pub(crate) fn fit(text: &str, columns: usize) -> (String, usize, bool) {

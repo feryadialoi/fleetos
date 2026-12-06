@@ -571,7 +571,7 @@ fn a_resumed_workers_token_total_survives_a_daemon_restart() {
     });
     assert_eq!(of_worker.expect("the worker")["usage"], total);
     let frame = fleetos(&["top", "--once"]);
-    assert!(frame.contains("2 of 10 workers · 0 waiting on you · 2.5k tokens"), "{frame}");
+    assert!(frame.contains(" · 2 workers · 2.5k tokens"), "{frame}");
 
     // The next turn adds to the restored total.
     d.turn(&worker);
@@ -653,8 +653,8 @@ fn the_mcp_tools_pass_a_refusal_through() {
 }
 
 #[test]
-fn top_shows_depth_full_the_machine_limit_and_the_budget() {
-    let d = Daemon::start("max_workers_per_supervisor = 2\nsubtree_token_budget = 5000\nbudget_window = \"total\"\n");
+fn top_nests_workers_under_their_supervisors_and_counts_their_tokens() {
+    let d = Daemon::start("max_workers_per_supervisor = 2\n");
     let root = d.session();
     let lead = d.spawn(&root.name);
     let _lead = d.register(&lead);
@@ -662,69 +662,25 @@ fn top_shows_depth_full_the_machine_limit_and_the_budget() {
     let second = d.spawn(&lead);
     d.turn(&helper);
 
-    let frame = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
-            .args(["top", "--once"])
-            .args(args)
-            .env("FLEETOS_HOME", &d.home)
-            .env("COLUMNS", "100")
-            .output()
-            .expect("fleetos top");
-        assert!(out.status.success(), "{out:?}");
-        let frame = String::from_utf8_lossy(&out.stdout).into_owned();
-        println!("{frame}");
-        assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+        .args(["top", "--once"])
+        .env("FLEETOS_HOME", &d.home)
+        .env("COLUMNS", "100")
+        .output()
+        .expect("fleetos top");
+    assert!(out.status.success(), "{out:?}");
+    let frame = String::from_utf8_lossy(&out.stdout).into_owned();
+    println!("{frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
+    let at = |wanted: &str| {
         frame
-    };
-    let line = |frame: &str, wanted: &str| {
-        let found = frame.lines().find(|l| l.contains(wanted));
-        found
+            .lines()
+            .position(|l| l.contains(wanted))
             .unwrap_or_else(|| panic!("no line with {wanted:?} in\n{frame}"))
-            .to_owned()
     };
-    // A row may carry its tags beside it or on the line under it.
-    let row = |frame: &str, name: &str| {
-        let lines: Vec<&str> = frame.lines().collect();
-        let tree = lines.iter().take_while(|l| !l.contains("╭─ task "));
-        let at = tree
-            .clone()
-            .position(|l| l.contains(name))
-            .unwrap_or_else(|| panic!("no row of {name} in\n{frame}"));
-        let mut row = lines[at].to_owned();
-        if lines.get(at + 1).is_some_and(|l| !l.contains(" pi.")) {
-            row.push_str(lines[at + 1]);
-        }
-        row
-    };
-
-    let all = frame(&[]);
-    line(&all, "3 of 10 workers · 0 waiting on you · 1.2k tokens");
-    let of_lead = row(&all, &lead);
-    assert!(of_lead.contains("full"), "{all}");
-    assert!(!of_lead.contains("depth 1"), "{all}");
-    for helper in [&helper, &second] {
-        let of_helper = row(&all, helper);
-        assert!(of_helper.contains("depth 2 of 3"), "{all}");
-    }
-    assert!(!line(&all, "✻ claude.home.1").contains("full"), "{all}");
-
-    let focused = frame(&["--focus", &root.name]);
-    line(&focused, "1.2k tokens · subtree budget 1.2k of 5.0k");
-    line(&focused, "depth 2 of 3");
-    line(&focused, " · full · no worktree");
-
-    // A supervisor that is no worker shows it too.
-    d.spawn(&root.name);
-    let filled = frame(&[]);
-    assert!(
-        line(&filled, "✻ claude.home.1").contains("supervisor · full"),
-        "{filled}"
-    );
-    let focused = frame(&["--focus", &root.name]);
-    line(
-        &focused,
-        "─ focus: ✻ claude.home.1 · unknown · full · 1 of 1 ",
-    );
+    assert!(frame.contains(" · 3 workers · 1.2k tokens"), "{frame}");
+    assert!(at(&format!("▾ {}", root.name)) < at(&format!("└─   {lead}")), "{frame}");
+    assert!(at(&format!("   ├─   {helper}")) < at(&format!("   └─   {second}")), "{frame}");
 }
 
 #[test]
@@ -1128,7 +1084,7 @@ fn prune_forgets_only_exited_workers_below_the_caller_and_keeps_the_totals() {
 }
 
 #[test]
-fn a_killed_worker_leaves_top_and_an_exited_one_is_counted_as_hidden() {
+fn killed_and_exited_workers_leave_top() {
     let d = Daemon::start("");
     let killed = d.spawn("human");
     let quit = d.spawn("human");
@@ -1138,17 +1094,15 @@ fn a_killed_worker_leaves_top_and_an_exited_one_is_counted_as_hidden() {
     d.until_exited(&quit);
     assert_eq!(d.status(&killed)["killed"], json!(true));
     assert_eq!(d.status(&quit)["killed"], Value::Null);
-    for view in ["tree", "graph", "timeline"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
-            .args(["top", "--once", "--view", view])
-            .env("FLEETOS_HOME", &d.home)
-            .env("COLUMNS", "160")
-            .env_remove("FLEETOS_WORKER")
-            .output()
-            .expect("run fleetos top");
-        let frame = String::from_utf8_lossy(&out.stdout);
-        assert!(frame.contains(&live), "{view}: {frame}");
-        assert!(!frame.contains(&quit), "{view}: {frame}");
-        assert!(!frame.contains(&killed), "{view}: {frame}");
-    }
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+        .args(["top", "--once"])
+        .env("FLEETOS_HOME", &d.home)
+        .env("COLUMNS", "160")
+        .env_remove("FLEETOS_WORKER")
+        .output()
+        .expect("run fleetos top");
+    let frame = String::from_utf8_lossy(&out.stdout);
+    assert!(frame.contains(&live), "{frame}");
+    assert!(!frame.contains(&quit), "{frame}");
+    assert!(!frame.contains(&killed), "{frame}");
 }

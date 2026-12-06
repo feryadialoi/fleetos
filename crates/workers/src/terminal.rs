@@ -249,7 +249,11 @@ fn status_of(body: &str) -> Option<Status> {
 
 /// The agent's output: into the screen model, out to every viewer, and its OSC 7501 reports to
 /// the driver. Ends when the PTY closes.
-fn read_pty(term: Arc<Terminal>, mut reader: Box<dyn Read + Send>, status: mpsc::UnboundedSender<Status>) {
+fn read_pty(
+    term: Arc<Terminal>,
+    mut reader: Box<dyn Read + Send>,
+    status: mpsc::UnboundedSender<Status>,
+) {
     let mut buf = [0u8; 8192];
     let mut carry: Vec<u8> = Vec::new();
     loop {
@@ -335,7 +339,11 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     cmd.env("FLEETOS_MODEL", spec.model.as_deref().unwrap_or("default"));
     // A daemon started from inside a Claude Code session must not make the worker think it is
     // nested in one.
-    for var in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"] {
+    for var in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SSE_PORT",
+    ] {
         cmd.env_remove(var);
     }
     let mut child = pair
@@ -438,7 +446,8 @@ fn hook_settings(exe: &Path) -> Value {
     let quoted = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
-        let mut hook = json!({ "type": "command", "command": format!("{quoted} terminal-hook {event}") });
+        let mut hook =
+            json!({ "type": "command", "command": format!("{quoted} terminal-hook {event}") });
         if event == "PermissionRequest" {
             hook["timeout"] = json!(APPROVAL_HOOK_TIMEOUT_S);
         }
@@ -589,7 +598,8 @@ impl Driver {
                 };
                 let mut decision = json!({ "behavior": if allow { "allow" } else { "deny" } });
                 if !allow {
-                    decision["message"] = json!(note.unwrap_or_else(|| "denied by fleetosd".into()));
+                    decision["message"] =
+                        json!(note.unwrap_or_else(|| "denied by fleetosd".into()));
                 }
                 let out = json!({ "hookSpecificOutput": {
                     "hookEventName": "PermissionRequest", "decision": decision } });
@@ -759,7 +769,9 @@ impl Driver {
             && l.trim() != turn.text
         {
             // Its last words, not yet in the transcript when the turn ended.
-            self.emit(Event::Said { text: l.trim().to_owned() });
+            self.emit(Event::Said {
+                text: l.trim().to_owned(),
+            });
         }
         let text = last.unwrap_or(turn.text);
         if !turn.ours {
@@ -855,7 +867,8 @@ mod tests {
 
     #[test]
     fn finds_osc_7501_bodies_and_keeps_a_cut_one() {
-        let (found, keep) = osc_7501(b"ab\x1b]7501;state=idle:app=claude-code\x07cd\x1b]7501;?\x1b\\");
+        let (found, keep) =
+            osc_7501(b"ab\x1b]7501;state=idle:app=claude-code\x07cd\x1b]7501;?\x1b\\");
         assert_eq!(found, ["state=idle:app=claude-code", "?"]);
         assert_eq!(keep, None);
         let buf = b"xx\x1b]7501;state=wor";
@@ -880,7 +893,10 @@ mod tests {
         let mut spec = crate::tests::spec(fleetos_proto::AgentKind::Claude);
         spec.model = Some("haiku".into());
         let a = args(&spec, Path::new("/bin/fleet os"));
-        assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]), "{a:?}");
+        assert!(
+            a.windows(2).any(|w| w == ["--permission-mode", "default"]),
+            "{a:?}"
+        );
         assert!(!a.iter().any(|x| x == "-p"));
         let settings: Value = serde_json::from_str(
             &a[a.iter().position(|x| x == "--settings").expect("settings") + 1],

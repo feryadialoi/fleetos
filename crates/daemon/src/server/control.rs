@@ -3694,6 +3694,7 @@ mod tests {
                 mcp_notes: Vec::new(),
                 started_at: OffsetDateTime::now_utc(),
                 killed: false,
+                terminal: false,
             },
             commands: mpsc::unbounded_channel().0,
             kill: None,
@@ -3710,6 +3711,7 @@ mod tests {
             retries: 0,
             steps: steps::StepGuard::default(),
             background_waits: 0,
+            terminal: None,
         }
     }
 
