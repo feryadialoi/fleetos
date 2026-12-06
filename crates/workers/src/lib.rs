@@ -16,6 +16,8 @@ mod acp;
 mod claude;
 mod codex;
 mod pi;
+#[cfg(unix)]
+pub mod terminal;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -28,7 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 const KILL_CANCEL_WAIT: Duration = Duration::from_secs(10);
-const KILL_TERM_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const KILL_TERM_WAIT: Duration = Duration::from_secs(5);
 
 /// The fleetos MCP server to attach to the worker, so it can talk to other agents.
 #[derive(Debug, Clone)]
@@ -171,6 +173,9 @@ pub enum Event {
     /// A turn's final text has arrived but it stays open for background jobs (their
     /// descriptions). Emitted once per wait; the daemon bounds that wait.
     BackgroundWait { jobs: Vec<String> },
+    /// A permission request from [`Event::ApprovalNeeded`] was answered elsewhere, by a person
+    /// in the worker's own terminal: it needs no answer any more.
+    ApprovalSettled { request: String },
     /// The process ended.
     Exited { code: Option<i32>, stderr: String },
 }
@@ -300,6 +305,9 @@ pub struct Handle {
     pub kill: tokio::sync::oneshot::Sender<()>,
     /// The process group the agent and its children run in (its own, on unix).
     pub pgid: Option<u32>,
+    /// A terminal worker's PTY, to attach to.
+    #[cfg(unix)]
+    pub terminal: Option<std::sync::Arc<terminal::Terminal>>,
 }
 
 /// End a process group now, for a caller that cannot wait on its driver (the daemon stopping):
@@ -322,7 +330,7 @@ fn pgid_pid(pgid: Option<u32>) -> Option<rustix::process::Pid> {
 }
 
 #[cfg(unix)]
-fn kill_group(pgid: Option<u32>, sig: rustix::process::Signal) {
+pub(crate) fn kill_group(pgid: Option<u32>, sig: rustix::process::Signal) {
     if let Some(pid) = pgid_pid(pgid) {
         let _ = rustix::process::kill_process_group(pid, sig);
     }
@@ -565,6 +573,8 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
         events: ev_rx,
         kill: kill_tx,
         pgid,
+        #[cfg(unix)]
+        terminal: None,
     })
 }
 

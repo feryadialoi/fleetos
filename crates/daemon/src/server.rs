@@ -27,6 +27,7 @@ mod policy;
 mod result;
 mod stats;
 mod steps;
+mod terminal;
 mod warm;
 mod user_mcp;
 
@@ -474,6 +475,20 @@ impl Daemon {
                 continue;
             }
             let resp = match serde_json::from_str::<Request>(&line) {
+                // From a good answer on, the connection carries a terminal worker's PTY.
+                Ok(req) if req.method == "attach" => {
+                    let id = req.id.clone();
+                    match self.attach_target(req.params) {
+                        Ok((term, p)) => {
+                            let mut buf = serde_json::to_vec(&response(id, Ok(json!({ "ok": true }))))
+                                .map_err(std::io::Error::other)?;
+                            buf.push(b'\n');
+                            write.write_all(&buf).await?;
+                            return self.attached(term, p, lines.into_inner(), write).await;
+                        }
+                        Err(e) => response(id, Err(e)),
+                    }
+                }
                 Ok(req) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
@@ -538,6 +553,8 @@ impl Daemon {
             "stats" => self.stats(params(req.params)?),
             "prune" => self.prune(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
+            "terminal_hook" => self.terminal_hook(req.params).await,
+            "screen" => self.screen(req.params),
             other => Err(RpcError::method_not_found(other)),
         }
     }

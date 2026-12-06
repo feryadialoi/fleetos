@@ -51,6 +51,8 @@ pub(super) struct WorkerSlot {
     /// Counts the waits of the current task on background jobs, so a bound set for an
     /// earlier wait does not end a later one.
     background_waits: u64,
+    /// A terminal worker's PTY, which `fleetos attach` joins.
+    pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -250,6 +252,9 @@ pub(super) struct WorkerInfo {
     /// Stopped by `kill`, itself or as one under what was killed: `fleetos top` does not show it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     killed: bool,
+    /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    terminal: bool,
 }
 
 impl WorkerInfo {
@@ -1061,7 +1066,7 @@ fn create_worktree(
 }
 
 impl Daemon {
-    fn workers(&self) -> MutexGuard<'_, Workers> {
+    pub(super) fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -1772,7 +1777,14 @@ impl Daemon {
                 ],
             }),
         };
-        let handle = fleetos_workers::spawn(&spec).map_err(|e| {
+        let in_terminal =
+            row.kind == AgentKind::Claude && self.cfg.workers.terminal.contains(&row.kind);
+        let started = if in_terminal {
+            fleetos_workers::terminal::spawn(&spec, &self.exe, &self.home)
+        } else {
+            fleetos_workers::spawn(&spec)
+        };
+        let handle = started.map_err(|e| {
             RpcError::app(
                 "spawn_failed",
                 format!("cannot start {}: {e}", spec.program),
@@ -1802,6 +1814,7 @@ impl Daemon {
             mcp_notes: missing.clone(),
             started_at: row.started_at,
             killed: false,
+            terminal: handle.terminal.is_some(),
         };
         let mut workers = self.workers();
         // From here the slot holds the name. Released in the same locked step, and before
@@ -1826,6 +1839,7 @@ impl Daemon {
                 retries: 0,
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
+                terminal: handle.terminal,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2070,6 +2084,38 @@ impl Daemon {
                 }
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
+            Event::ApprovalSettled { request } => {
+                // Answered by a person in the worker's own terminal.
+                let mut settled = None;
+                if let Some(w) = self.workers().get_mut(name) {
+                    let public = w
+                        .approvals
+                        .iter()
+                        .find(|(_, a)| a.request == request)
+                        .map(|(id, _)| id.clone());
+                    if let Some(a) = public.as_ref().and_then(|id| w.approvals.remove(id)) {
+                        settled = Some((public.unwrap_or_default(), a, w.info.cwd.clone()));
+                    }
+                    if w.approvals.is_empty() && w.info.state == "awaiting_approval" {
+                        w.info.state = "busy";
+                    }
+                }
+                if let Some((public, a, cwd)) = settled {
+                    let _ = self.store().set_task_state(
+                        a.task,
+                        "running",
+                        None,
+                        OffsetDateTime::now_utc(),
+                    );
+                    self.event(
+                        Some(a.task),
+                        name,
+                        "approval_answered",
+                        json!({ "tool": a.tool, "detail": a.detail, "cwd": cwd,
+                            "request_id": public, "by": "terminal" }),
+                    );
+                }
+            }
             Event::Exited { code, stderr } => {
                 let exiting = self.mark_exited(name);
                 // However it ended, the workers under it have lost their supervisor.

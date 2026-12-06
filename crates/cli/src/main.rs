@@ -1,5 +1,6 @@
 //! The `fleetos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod attach;
 mod bench;
 mod events;
 mod hook;
@@ -303,6 +304,14 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Join a terminal worker's live screen from this terminal: watch it, type to it, answer
+    /// its dialogs. Ctrl-] detaches and leaves it running.
+    Attach { worker: String },
+    /// Print a terminal worker's screen as it is now.
+    Screen { worker: String },
+    /// Run by a terminal worker's hooks (fleetosd sets them up).
+    #[command(hide = true)]
+    TerminalHook { event: String },
     /// Forget exited workers, their finished tasks and events; `stats` totals stay.
     Prune {
         /// Only those that exited longer ago than this, such as 30m, 24h or 7d.
@@ -660,6 +669,28 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 .call("kill", json!({ "as": caller(), "worker": worker }))
                 .await,
         ),
+        Cmd::Attach { worker } => match attach::attach(&paths, &worker).await {
+            Ok(attach::Ended::Detached) => {
+                println!("detached from {worker}; it keeps running");
+                ExitCode::SUCCESS
+            }
+            Ok(attach::Ended::WorkerGone) => {
+                println!("{worker} ended");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Cmd::Screen { worker } => match Client::new(paths)
+            .call("screen", json!({ "worker": worker }))
+            .await
+        {
+            Ok(v) => {
+                print!("{}", v["text"].as_str().unwrap_or(""));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Cmd::TerminalHook { event } => attach::hook(paths, &event).await,
         Cmd::Prune { older_than } => print(
             Client::new(paths)
                 .call("prune", json!({ "as": caller(), "older_than": older_than }))
