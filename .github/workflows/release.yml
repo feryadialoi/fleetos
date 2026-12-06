@@ -1,4 +1,4 @@
-# Prebuilt comos binaries, so installing and updating need no Rust toolchain.
+# Prebuilt fleetos binaries, so installing and updating need no Rust toolchain.
 #
 # Each target is compiled once, in release mode. On a pull request that is all, to show it
 # builds and how long it takes. On main the binaries become the latest GitHub release, which
@@ -79,17 +79,17 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
           TAG: ${{ needs.version.outputs.tag }}
-        run: COMOS_VERSION="${TAG#v}" cargo build --locked --release --bin comos --target ${{ matrix.target }}
+        run: FLEETOS_VERSION="${TAG#v}" cargo build --locked --release --bin fleetos --target ${{ matrix.target }}
       - name: Package
         run: |
           dir=target/${{ matrix.target }}/release
-          tar -czf comos-${{ matrix.target }}.tar.gz -C "$dir" comos
+          tar -czf fleetos-${{ matrix.target }}.tar.gz -C "$dir" fleetos
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
-          $sum comos-${{ matrix.target }}.tar.gz > comos-${{ matrix.target }}.tar.gz.sha256
+          $sum fleetos-${{ matrix.target }}.tar.gz > fleetos-${{ matrix.target }}.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: comos-${{ matrix.target }}
-          path: comos-${{ matrix.target }}.tar.gz*
+          name: fleetos-${{ matrix.target }}
+          path: fleetos-${{ matrix.target }}.tar.gz*
           retention-days: 7
 
   release:

@@ -1,9 +1,9 @@
 //! Phase 3 done-check (DESIGN.md section 14): a real Opus supervisor (Claude Code with only the
-//! comos tools) spawns a fast-tier worker of every kind, dispatches to each, approves one
+//! fleetos tools) spawns a fast-tier worker of every kind, dispatches to each, approves one
 //! permission request and cancels one task. The daemon's own task and event records are
 //! checked afterwards; the supervisor's summary is not trusted.
 //!
-//!     COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test control -- --ignored --nocapture
+//!     FLEETOS_MATRIX_CONFIG=path/to/config.toml cargo test -p fleetos --test control -- --ignored --nocapture
 
 mod common;
 
@@ -12,9 +12,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use comos_adapters::{McpAttach, WakeRequest, build};
-use comos_daemon::{Client, Paths};
-use comos_proto::AgentKind;
+use fleetos_adapters::{McpAttach, WakeRequest, build};
+use fleetos_daemon::{Client, Paths};
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 
 #[test]
@@ -29,8 +29,8 @@ fn claude_worker_resumes_after_daemon_restart() {
     std::fs::create_dir_all(&cwd).expect("create cwd");
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe)).expect("start daemon");
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe)).expect("start daemon");
     let client = Client::new(paths.clone());
     let spawned = rt.block_on(client.call("spawn", json!({"as":"human","kind":"claude","cwd":cwd,"model":"claude-haiku-5-5"}))).expect("spawn worker");
     let name = spawned["name"].as_str().expect("worker name").to_owned();
@@ -52,7 +52,7 @@ fn claude_worker_resumes_after_daemon_restart() {
     }
 
     common::stop_daemon(&home);
-    rt.block_on(comos_daemon::ensure_running(&paths, exe)).expect("restart daemon");
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe)).expect("restart daemon");
     let status = rt.block_on(client.call("status", json!({"worker":name}))).expect("restored worker status");
     assert_eq!(status[0]["name"], json!(name));
     assert!(status[0]["session"].as_str().is_some(), "{status}");
@@ -67,18 +67,18 @@ fn claude_worker_resumes_after_daemon_restart() {
     // The mid-test stop was the restart; the guard stops the daemon this test started last.
 }
 
-const PROMPT: &str = r#"You are testing ComOS as a supervisor. Use only the comos tools; do not run shell commands yourself.
+const PROMPT: &str = r#"You are testing FleetOS as a supervisor. Use only the fleetos tools; do not run shell commands yourself.
 
-1. For each kind in this order: claude, codex, agy, opencode, pi: call comos_spawn with that kind and tier "fast". Note each worker name.
-2. For each worker, call comos_dispatch with the prompt "Reply with exactly: <kind>-ok", using that worker's kind. Then call comos_watch on each task, passing the returned cursor as `since` on the next call, until you see its turn_ended event. Note the text.
-3. Dispatch to the codex worker: "Use your shell tool to run exactly this command: touch supervised-approval ; then reply DONE." Watch it. When an approval_needed event arrives, check that its detail is that touch command, then call comos_approve with its request_id and allow true. Keep watching until turn_ended.
-4. Dispatch to the claude worker: "Do not use any tools. Write a 3000-word essay about the history of rivers." Call comos_watch once with timeout_s 5, then call comos_cancel on that task, then watch until turn_ended.
-5. Call comos_kill for every worker.
+1. For each kind in this order: claude, codex, agy, opencode, pi: call fleetos_spawn with that kind and tier "fast". Note each worker name.
+2. For each worker, call fleetos_dispatch with the prompt "Reply with exactly: <kind>-ok", using that worker's kind. Then call fleetos_watch on each task, passing the returned cursor as `since` on the next call, until you see its turn_ended event. Note the text.
+3. Dispatch to the codex worker: "Use your shell tool to run exactly this command: touch supervised-approval ; then reply DONE." Watch it. When an approval_needed event arrives, check that its detail is that touch command, then call fleetos_approve with its request_id and allow true. Keep watching until turn_ended.
+4. Dispatch to the claude worker: "Do not use any tools. Write a 3000-word essay about the history of rivers." Call fleetos_watch once with timeout_s 5, then call fleetos_cancel on that task, then watch until turn_ended.
+5. Call fleetos_kill for every worker.
 6. Finish with one line per step saying what happened."#;
 
 fn run_supervisor(home: &Path, cwd: &Path, cfg: &toml::Table) -> (String, String) {
-    let env = vec![("COMOS_HOME".to_owned(), home.display().to_string())];
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    let env = vec![("FLEETOS_HOME".to_owned(), home.display().to_string())];
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
     let inv = build(&WakeRequest {
         kind: AgentKind::Claude,
         prompt: PROMPT,
@@ -131,12 +131,12 @@ fn run_supervisor(home: &Path, cwd: &Path, cfg: &toml::Table) -> (String, String
 #[test]
 #[ignore = "runs real agent CLIs, including Opus, and spends tokens"]
 fn opus_supervises_a_worker_of_every_kind() {
-    let cfg_path = std::env::var("COMOS_MATRIX_CONFIG").expect("set COMOS_MATRIX_CONFIG");
+    let cfg_path = std::env::var("FLEETOS_MATRIX_CONFIG").expect("set FLEETOS_MATRIX_CONFIG");
     let cfg_text = std::fs::read_to_string(&cfg_path).expect("read config");
     let cfg: toml::Table = toml::from_str(&cfg_text).expect("parse config");
     let dir = tempfile::Builder::new()
         .prefix("cs")
-        .tempdir_in(std::env::var("COMOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
+        .tempdir_in(std::env::var("FLEETOS_MATRIX_DIR").unwrap_or_else(|_| "/tmp".into()))
         .expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");

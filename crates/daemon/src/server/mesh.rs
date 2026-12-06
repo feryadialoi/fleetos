@@ -1,4 +1,4 @@
-//! The mesh side of comosd, DESIGN.md section 12.1: paired hosts, their connections, and the
+//! The mesh side of fleetosd, DESIGN.md section 12.1: paired hosts, their connections, and the
 //! outbox that carries envelopes to them.
 //!
 //! Host labels are local: this machine calls the VPS `vps`, the VPS calls this machine `mac`.
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use comos_mesh::{Connection, Identity, Mesh, Trust};
-use comos_proto::{Address, AgentKind, AskState, Envelope, MessageKind};
+use fleetos_mesh::{Connection, Identity, Mesh, Trust};
+use fleetos_proto::{Address, AgentKind, AskState, Envelope, MessageKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -86,10 +86,10 @@ impl MeshState {
             return;
         }
         match self.net.listen(addr) {
-            Ok(()) => eprintln!("comosd: mesh listening on {addr}"),
+            Ok(()) => eprintln!("fleetosd: mesh listening on {addr}"),
             Err(e) => {
                 self.listening.store(false, Ordering::SeqCst);
-                eprintln!("comosd: mesh cannot listen on {addr}: {e}");
+                eprintln!("fleetosd: mesh cannot listen on {addr}: {e}");
             }
         }
     }
@@ -227,7 +227,7 @@ impl Daemon {
         let d = self.clone();
         tokio::spawn(async move {
             while let Some((label, conn)) = d.mesh.net.accept().await {
-                eprintln!("comosd: mesh host {label} connected");
+                eprintln!("fleetosd: mesh host {label} connected");
                 d.attach(label, conn);
             }
         });
@@ -236,7 +236,7 @@ impl Daemon {
                 self.start_dialing(h.label);
             }
         }
-        eprintln!("comosd: mesh fingerprint {}", self.mesh.net.fingerprint());
+        eprintln!("fleetosd: mesh fingerprint {}", self.mesh.net.fingerprint());
         Ok(())
     }
 
@@ -246,7 +246,7 @@ impl Daemon {
         let d = self.clone();
         let from = label.clone();
         let served = conn.clone();
-        tokio::spawn(comos_mesh::serve(conn.clone(), move |req| {
+        tokio::spawn(fleetos_mesh::serve(conn.clone(), move |req| {
             let d = d.clone();
             let from = from.clone();
             let conn = served.clone();
@@ -264,7 +264,7 @@ impl Daemon {
                 conns.remove(&label);
             }
             drop(conns);
-            eprintln!("comosd: mesh host {label} disconnected: {reason}");
+            eprintln!("fleetosd: mesh host {label} disconnected: {reason}");
         });
     }
 
@@ -296,7 +296,7 @@ impl Daemon {
                     match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
                         Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
                         Ok(None) => {
-                            Err(comos_mesh::MeshError(format!("{addr} resolves to nothing")))
+                            Err(fleetos_mesh::MeshError(format!("{addr} resolves to nothing")))
                         }
                         Err(e) => Err(e.into()),
                     }
@@ -311,13 +311,13 @@ impl Daemon {
                 };
                 match dialed {
                     Ok(conn) => {
-                        eprintln!("comosd: mesh dialed {label} at {addr}");
+                        eprintln!("fleetosd: mesh dialed {label} at {addr}");
                         backoff = Duration::from_secs(1);
                         d.attach(label.clone(), conn);
                     }
                     Err(e) => {
                         eprintln!(
-                            "comosd: mesh cannot reach {label} at {addr}: {e} (retry in {}s)",
+                            "fleetosd: mesh cannot reach {label} at {addr}: {e} (retry in {}s)",
                             backoff.as_secs()
                         );
                         tokio::select! {
@@ -340,7 +340,7 @@ impl Daemon {
             if store.host(host).map_err(store_err)?.is_none() {
                 return Err(RpcError::app(
                     "unknown_host",
-                    format!("{host} is not a paired host (comos hosts)"),
+                    format!("{host} is not a paired host (fleetos hosts)"),
                 ));
             }
             store.outbox_push(host, env).map_err(store_err)?;
@@ -365,20 +365,20 @@ impl Daemon {
         let queued = match self.store().outbox(host) {
             Ok(q) => q,
             Err(e) => {
-                eprintln!("comosd: outbox for {host}: {e}");
+                eprintln!("fleetosd: outbox for {host}: {e}");
                 return;
             }
         };
         for env in queued {
             let resp = tokio::time::timeout(
                 Duration::from_secs(30),
-                comos_mesh::request(&conn, &json!({ "op": "deliver", "envelope": env })),
+                fleetos_mesh::request(&conn, &json!({ "op": "deliver", "envelope": env })),
             )
             .await;
             match resp {
                 Ok(Ok(v)) => {
                     if let Err(e) = self.store().outbox_remove(env.id) {
-                        eprintln!("comosd: outbox remove: {e}");
+                        eprintln!("fleetosd: outbox remove: {e}");
                     }
                     if v["ok"] != json!(true) {
                         let reason = v["reason"].as_str().unwrap_or("refused");
@@ -390,11 +390,11 @@ impl Daemon {
                     }
                 }
                 Ok(Err(e)) => {
-                    eprintln!("comosd: mesh send to {host} failed, kept in outbox: {e}");
+                    eprintln!("fleetosd: mesh send to {host} failed, kept in outbox: {e}");
                     return;
                 }
                 Err(_) => {
-                    eprintln!("comosd: mesh send to {host} timed out, kept in outbox");
+                    eprintln!("fleetosd: mesh send to {host} timed out, kept in outbox");
                     return;
                 }
             }
@@ -411,11 +411,11 @@ impl Daemon {
         tokio::spawn(async move {
             let sent = tokio::time::timeout(
                 Duration::from_secs(10),
-                comos_mesh::request(&conn, &receipt),
+                fleetos_mesh::request(&conn, &receipt),
             )
             .await;
             if !matches!(sent, Ok(Ok(_))) {
-                eprintln!("comosd: receipt to {host} not sent");
+                eprintln!("fleetosd: receipt to {host} not sent");
             }
         });
     }
@@ -453,7 +453,7 @@ impl Daemon {
 
     /// Tell the local sender that `host` refused its message.
     fn bounce(&self, host: &str, env: &Envelope, reason: &str, message: &str) {
-        eprintln!("comosd: {host} refused {}: {reason}: {message}", env.id);
+        eprintln!("fleetosd: {host} refused {}: {reason}: {message}", env.id);
         if !matches!(env.kind, MessageKind::Ask | MessageKind::Tell) {
             return;
         }
@@ -466,7 +466,7 @@ impl Daemon {
             format!("{host} refused it: {reason}: {message}"),
         );
         if let Err(e) = self.store().insert(&err, name) {
-            eprintln!("comosd: could not store bounce: {e}");
+            eprintln!("fleetosd: could not store bounce: {e}");
         }
         self.notify.notify_waiters();
     }
@@ -603,7 +603,7 @@ impl Daemon {
     /// the worker it was given to. A caller on another host is no worker here, so it is above
     /// one only as the root of its chain. The task keeps that root, so a later worker of the
     /// same name does not show it.
-    fn task_seen_from(&self, task: &comos_store::Task, host: &str) -> Result<bool, RpcError> {
+    fn task_seen_from(&self, task: &fleetos_store::Task, host: &str) -> Result<bool, RpcError> {
         if supervised_from(&task.supervisor, host) {
             return Ok(true);
         }
@@ -616,7 +616,7 @@ impl Daemon {
     fn tasks_seen_from(&self, tasks: Vec<Value>, host: &str) -> Result<Vec<Value>, RpcError> {
         let mut seen = Vec::new();
         for mut item in tasks {
-            let task = comos_store::Task::deserialize(&item)
+            let task = fleetos_store::Task::deserialize(&item)
                 .map_err(|e| RpcError::app("internal", e.to_string()))?;
             if !self.task_seen_from(&task, host)? {
                 continue;
@@ -670,7 +670,7 @@ impl Daemon {
         if self.store().host(host).map_err(store_err)?.is_none() {
             return Err(RpcError::app(
                 "unknown_host",
-                format!("{host} is not a paired host (comos hosts)"),
+                format!("{host} is not a paired host (fleetos hosts)"),
             ));
         }
         let req = json!({ "op": "control", "method": method, "params": p });
@@ -689,7 +689,7 @@ impl Daemon {
         tokio::spawn(async move {
             let req = json!({ "op": "notify", "event": event });
             if let Err(e) = d.ask_host(&host, &req, Duration::from_secs(15)).await {
-                eprintln!("comosd: could not notify human@{host}: {}", e.message);
+                eprintln!("fleetosd: could not notify human@{host}: {}", e.message);
             }
         });
     }
@@ -700,7 +700,7 @@ impl Daemon {
             .mesh
             .connection(host)
             .ok_or_else(|| RpcError::app("host_unreachable", format!("{host} is not connected")))?;
-        let v = tokio::time::timeout(timeout, comos_mesh::request(&conn, req))
+        let v = tokio::time::timeout(timeout, fleetos_mesh::request(&conn, req))
             .await
             .map_err(|_| RpcError::app("host_unreachable", format!("{host} did not answer")))?
             .map_err(|e| RpcError::app("host_unreachable", e.to_string()))?;
@@ -775,8 +775,8 @@ impl Daemon {
                 "a host label is lowercase letters, digits and '-', and not an agent kind",
             ));
         }
-        let fp = comos_mesh::normalize_fingerprint(&p.fingerprint).ok_or_else(|| {
-            RpcError::invalid_params("fingerprint must be 64 hex digits (comos hosts shows it)")
+        let fp = fleetos_mesh::normalize_fingerprint(&p.fingerprint).ok_or_else(|| {
+            RpcError::invalid_params("fingerprint must be 64 hex digits (fleetos hosts shows it)")
         })?;
         if fp == self.mesh.net.fingerprint() {
             return Err(RpcError::invalid_params(
@@ -804,7 +804,7 @@ impl Daemon {
         }
         self.mesh.paired.notify_waiters();
         eprintln!(
-            "comosd: paired host {}{}",
+            "fleetosd: paired host {}{}",
             p.label,
             if p.control {
                 " (may control workers)"

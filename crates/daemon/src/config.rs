@@ -1,4 +1,4 @@
-//! `$COMOS_HOME/config.toml`. Every field is optional; DESIGN.md sections 9.5, 9.8 and 10.
+//! `$FLEETOS_HOME/config.toml`. Every field is optional; DESIGN.md sections 9.5, 9.8 and 10.
 //!
 //! ```toml
 //! [daemon]              # DESIGN.md section 9.8
@@ -6,8 +6,8 @@
 //!
 //! [wake]
 //! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
-//! attach_mcp = true     # give woken claude/codex/opencode turns the comos tools
-//! registered = ["agy", "pi"]  # kinds whose own MCP config has `comos mcp` (agy/pi mcp add)
+//! attach_mcp = true     # give woken claude/codex/opencode turns the fleetos tools
+//! registered = ["agy", "pi"]  # kinds whose own MCP config has `fleetos mcp` (agy/pi mcp add)
 //! warm_s = 300          # keep a woken claude up this long for the next ask (0: one-shot only)
 //!
 //! [limits]
@@ -34,20 +34,20 @@
 //!
 //! [mesh]                # DESIGN.md section 12.1
 //! listen = "0.0.0.0:7443"   # accept paired hosts here; no listener until a host is paired
-//! workdir = "/home/me/work" # cwd for a bare kind woken by a remote ask (default $COMOS_HOME/work)
+//! workdir = "/home/me/work" # cwd for a bare kind woken by a remote ask (default $FLEETOS_HOME/work)
 //!
 //! [notify]              # DESIGN.md section 9.6: reach the human
 //! # Run for each event of a `human` approvals task or a human-supervised (CLI) worker: a task
 //! # ends, needs approval, or such a worker exits. The event is one JSON object on stdin:
 //! # worker, task, kind (approval_needed, turn_ended, exited), text, and request_id or outcome
 //! # when there is one. Killed after 30 s.
-//! command = ["/home/me/bin/comos-notify"]
+//! command = ["/home/me/bin/fleetos-notify"]
 //!
 //! [metrics]             # DESIGN.md section 16.6
 //! keep_days = 30        # drop measures older than this, at start and once a day (0 keeps all)
 //!
 //! [workers]             # DESIGN.md section 9.9
-//! # Workers start none of the MCP servers in the CLI's own config but these (and comos).
+//! # Workers start none of the MCP servers in the CLI's own config but these (and fleetos).
 //! mcp = ["memoryos"]
 //! mcp_allow = false     # true: claude may call every tool of those servers without asking
 //!
@@ -65,7 +65,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use comos_proto::{AgentKind, Limits, ModelChoice, Permissions, Tier};
+use fleetos_proto::{AgentKind, Limits, ModelChoice, Permissions, Tier};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,7 +73,7 @@ use serde::Deserialize;
 pub struct WakeConfig {
     pub enabled: bool,
     pub attach_mcp: bool,
-    /// Kinds the user registered `comos mcp` for in their own MCP config.
+    /// Kinds the user registered `fleetos mcp` for in their own MCP config.
     pub registered: Vec<AgentKind>,
     /// Seconds a woken agent's process is kept after its last turn, so the next ask to it
     /// skips the cold start (DESIGN.md section 16.9). 0 turns it off.
@@ -92,10 +92,10 @@ impl Default for WakeConfig {
 }
 
 impl WakeConfig {
-    /// Whether a woken turn of `kind` gets the comos tools.
+    /// Whether a woken turn of `kind` gets the fleetos tools.
     pub fn attaches(&self, kind: AgentKind) -> bool {
         self.attach_mcp
-            && (comos_adapters::supports_mcp_attach(kind) || self.registered.contains(&kind))
+            && (fleetos_adapters::supports_mcp_attach(kind) || self.registered.contains(&kind))
     }
 }
 
@@ -166,15 +166,15 @@ pub fn default_hold_rules() -> Vec<String> {
 }
 
 pub(crate) fn default_hold_rules_with_home(home: Option<&str>) -> Vec<String> {
-    let comos_rule = match home.filter(|h| !h.is_empty()) {
+    let fleetos_rule = match home.filter(|h| !h.is_empty()) {
         Some(h) => {
             let escaped = regex::escape(h.trim_end_matches('/'));
             format!(
-                r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{{HOME\}}|{escaped})/\.comos(?:/|$|[\s;|&)'":])"#
+                r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{{HOME\}}|{escaped})/\.fleetos(?:/|$|[\s;|&)'":])"#
             )
         }
         None => {
-            r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{HOME\})/\.comos(?:/|$|[\s;|&)'":])"#.to_owned()
+            r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{HOME\})/\.fleetos(?:/|$|[\s;|&)'":])"#.to_owned()
         }
     };
     vec![
@@ -191,7 +191,7 @@ pub(crate) fn default_hold_rules_with_home(home: Option<&str>) -> Vec<String> {
         r"\bssh\b".into(),
         r"\blaunchctl\b".into(),
         r"\bsystemctl\b".into(),
-        comos_rule,
+        fleetos_rule,
     ]
 }
 
@@ -290,7 +290,7 @@ pub struct Config {
     pub defaults: Defaults,
 }
 
-/// The tier mappings ComOS ships: Claude and agy model ids are known.
+/// The tier mappings FleetOS ships: Claude and agy model ids are known.
 /// Other kinds have none unless config.toml maps the tier.
 fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
     let m = |model: &str, effort: Option<&str>| TierModel {
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn defaults_without_a_file() {
-        let cfg = Config::load(Path::new("/nonexistent/comos/config.toml")).expect("defaults");
+        let cfg = Config::load(Path::new("/nonexistent/fleetos/config.toml")).expect("defaults");
         assert!(cfg.wake.enabled);
         assert_eq!(cfg.limits, Limits::default());
         assert_eq!(cfg.program(AgentKind::Agy), "agy");
@@ -454,9 +454,9 @@ mod tests {
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
-        assert_eq!(def.budget_window, comos_proto::BudgetWindow::Day);
+        assert_eq!(def.budget_window, fleetos_proto::BudgetWindow::Day);
         let total: Config = toml::from_str("[limits]\nbudget_window = \"total\"\n").expect("parse");
-        assert_eq!(total.limits.budget_window, comos_proto::BudgetWindow::Total);
+        assert_eq!(total.limits.budget_window, fleetos_proto::BudgetWindow::Total);
         assert!(toml::from_str::<Config>("[limits]\nbudget_window = \"week\"\n").is_err());
         let one: Config = toml::from_str("[limits]\nmax_depth = 5\n").expect("parse");
         assert_eq!(
@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_kinds_get_the_comos_tools() {
+    fn registered_kinds_get_the_fleetos_tools() {
         let cfg: Config = toml::from_str("[wake]\nregistered = [\"pi\"]\n").expect("parse");
         assert!(cfg.wake.attaches(AgentKind::Claude));
         assert!(cfg.wake.attaches(AgentKind::Pi));

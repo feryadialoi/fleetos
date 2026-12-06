@@ -1,11 +1,11 @@
-//! SQLite store for comosd: registered endpoints and every message. DESIGN.md sections 3 and 6.
+//! SQLite store for fleetosd: registered endpoints and every message. DESIGN.md sections 3 and 6.
 //!
 //! Messages are kept in insertion order (`seq`). Reading a message through `take_unread`
 //! marks it read in the same transaction, so two waiters never both receive it.
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
+use fleetos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -280,7 +280,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
 /// the `metrics_end` index, so that index serves it.
 const METRIC_END: &str = "CASE kind WHEN 'message' THEN json_extract(data, '$.replied') WHEN 'approval' THEN json_extract(data, '$.answered') ELSE json_extract(data, '$.ended') END";
 
-/// One measured thing, for `comos stats` (DESIGN.md section 16.4): a message, a wake, a task,
+/// One measured thing, for `fleetos stats` (DESIGN.md section 16.4): a message, a wake, a task,
 /// an approval or a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metric {
@@ -299,7 +299,7 @@ pub struct NewEndpoint<'a> {
     pub project: &'a str,
     pub session: Option<&'a str>,
     pub cwd: Option<&'a str>,
-    /// Claim this exact name, as a woken turn does with the name comosd gave it.
+    /// Claim this exact name, as a woken turn does with the name fleetosd gave it.
     /// Ignored when that name is live already.
     pub name: Option<&'a str>,
 }
@@ -918,7 +918,7 @@ impl Store {
             params![serde_json::json!({ "ended": unix_ms(now), "outcome": "failed" }).to_string()],
         )?;
         Ok(self.conn.execute(
-            "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
+            "UPDATE tasks SET state = 'failed', result = 'fleetosd restarted', updated_at = ?1
              WHERE state IN ('running', 'awaiting_approval')",
             params![ts(now)?],
         )?)
@@ -1134,7 +1134,7 @@ impl Store {
         };
         let current: AskState = current
             .parse()
-            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?;
+            .map_err(|e: fleetos_proto::ProtoError| StoreError::Invalid(e.to_string()))?;
         if !current.advances_to(next) {
             return Ok(false);
         }
@@ -1204,7 +1204,7 @@ impl Store {
             .filter(|m| {
                 m.envelope.kind == MessageKind::Ask
                     && matches!(&m.envelope.from,
-                        comos_proto::Address::Endpoint { name, host: None } if name == from)
+                        fleetos_proto::Address::Endpoint { name, host: None } if name == from)
             })
             .collect())
     }
@@ -1584,7 +1584,7 @@ fn decode(r: MessageRow) -> Result<StoredMessage> {
             .state
             .map(|s| s.parse())
             .transpose()
-            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
+            .map_err(|e: fleetos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
         progress: r.progress,
     })
 }
@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn migrates_task_table_without_result_columns() {
-        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        let path = std::env::temp_dir().join(format!("fleetos-store-migrate-{}.db", Uuid::now_v7()));
         {
             let conn = Connection::open(&path).expect("open raw sqlite");
             conn.execute_batch(
@@ -1720,7 +1720,7 @@ mod tests {
 
     #[test]
     fn migrates_worker_table_without_worktree_columns() {
-        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        let path = std::env::temp_dir().join(format!("fleetos-store-migrate-{}.db", Uuid::now_v7()));
         {
             let conn = Connection::open(&path).expect("open raw sqlite");
             conn.execute_batch(
@@ -1769,14 +1769,14 @@ mod tests {
             name: "claude.project.w2".into(),
             kind: AgentKind::Claude,
             project: "project".into(),
-            cwd: "/tmp/project/.comos/worktrees/claude.project.w2".into(),
+            cwd: "/tmp/project/.fleetos/worktrees/claude.project.w2".into(),
             model: Some("claude-haiku-5-5".into()),
             effort: None,
             supervisor: "human".into(),
             lineage: vec!["human".into()],
             session: None,
-            worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
-            branch: Some("comos/claude.project.w2".into()),
+            worktree: Some("/tmp/project/.fleetos/worktrees/claude.project.w2".into()),
+            branch: Some("fleetos/claude.project.w2".into()),
             exited: false,
             permissions: Permissions::Auto,
             hold: false,
@@ -1793,9 +1793,9 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(
             all[1].worktree.as_deref(),
-            Some("/tmp/project/.comos/worktrees/claude.project.w2")
+            Some("/tmp/project/.fleetos/worktrees/claude.project.w2")
         );
-        assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
+        assert_eq!(all[1].branch.as_deref(), Some("fleetos/claude.project.w2"));
         assert!(all[1].exited);
         assert_eq!(all[1].permissions, Permissions::Auto);
         assert!(!all[1].hold);
@@ -1804,7 +1804,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
-    use comos_proto::Address;
+    use fleetos_proto::Address;
 
     fn now() -> OffsetDateTime {
         OffsetDateTime::now_utc()
@@ -1835,17 +1835,17 @@ mod tests {
     fn names_take_the_lowest_free_slot() {
         let mut s = Store::open_in_memory().expect("open");
         assert_eq!(
-            reg(&mut s, AgentKind::Claude, "comos").name,
-            "claude.comos.1"
+            reg(&mut s, AgentKind::Claude, "fleetos").name,
+            "claude.fleetos.1"
         );
         assert_eq!(
-            reg(&mut s, AgentKind::Claude, "comos").name,
-            "claude.comos.2"
+            reg(&mut s, AgentKind::Claude, "fleetos").name,
+            "claude.fleetos.2"
         );
-        s.set_live("claude.comos.1", false, now()).expect("idle");
+        s.set_live("claude.fleetos.1", false, now()).expect("idle");
         assert_eq!(
-            reg(&mut s, AgentKind::Claude, "comos").name,
-            "claude.comos.1"
+            reg(&mut s, AgentKind::Claude, "fleetos").name,
+            "claude.fleetos.1"
         );
         assert_eq!(
             reg(&mut s, AgentKind::Pi, "my project@x").name,
@@ -1856,15 +1856,15 @@ mod tests {
     #[test]
     fn resolve_skips_sender_and_idle_endpoints() {
         let mut s = Store::open_in_memory().expect("open");
-        let a = reg(&mut s, AgentKind::Claude, "comos");
+        let a = reg(&mut s, AgentKind::Claude, "fleetos");
         assert!(
-            s.resolve_live(AgentKind::Claude, Some("comos"), &a.name)
+            s.resolve_live(AgentKind::Claude, Some("fleetos"), &a.name)
                 .expect("q")
                 .is_none()
         );
-        let b = reg(&mut s, AgentKind::Claude, "comos");
+        let b = reg(&mut s, AgentKind::Claude, "fleetos");
         let got = s
-            .resolve_live(AgentKind::Claude, Some("comos"), &a.name)
+            .resolve_live(AgentKind::Claude, Some("fleetos"), &a.name)
             .expect("q");
         assert_eq!(got.map(|e| e.name), Some(b.name.clone()));
         s.set_live(&b.name, false, now()).expect("idle");
@@ -1879,18 +1879,18 @@ mod tests {
     fn take_unread_marks_read_once_and_dedupes() {
         let mut s = Store::open_in_memory().expect("open");
         let ask = Envelope::new(
-            ep("claude.comos.1"),
-            ep("pi.comos.1"),
+            ep("claude.fleetos.1"),
+            ep("pi.fleetos.1"),
             MessageKind::Ask,
             "q",
         );
-        assert!(s.insert(&ask, "pi.comos.1").expect("insert"));
-        assert!(!s.insert(&ask, "pi.comos.1").expect("dedupe"));
-        let first = s.take_unread("pi.comos.1", None, now()).expect("take");
+        assert!(s.insert(&ask, "pi.fleetos.1").expect("insert"));
+        assert!(!s.insert(&ask, "pi.fleetos.1").expect("dedupe"));
+        let first = s.take_unread("pi.fleetos.1", None, now()).expect("take");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].envelope, ask);
         assert!(
-            s.take_unread("pi.comos.1", None, now())
+            s.take_unread("pi.fleetos.1", None, now())
                 .expect("take")
                 .is_empty()
         );
@@ -2039,33 +2039,33 @@ mod tests {
     #[test]
     fn woken_endpoints_keep_their_name_and_session() {
         let mut s = Store::open_in_memory().expect("open");
-        let live = reg(&mut s, AgentKind::Codex, "comos");
+        let live = reg(&mut s, AgentKind::Codex, "fleetos");
         let woken = s
-            .create_idle(AgentKind::Codex, "comos", "/w", Some("S1"), now())
+            .create_idle(AgentKind::Codex, "fleetos", "/w", Some("S1"), now())
             .expect("create");
-        assert_eq!(woken.name, "codex.comos.2");
+        assert_eq!(woken.name, "codex.fleetos.2");
         assert!(!woken.live);
         // A plain registration after the live one leaves must not take the woken name.
         s.set_live(&live.name, false, now()).expect("idle");
-        assert_eq!(reg(&mut s, AgentKind::Codex, "comos").name, "codex.comos.1");
-        assert_eq!(reg(&mut s, AgentKind::Codex, "comos").name, "codex.comos.3");
+        assert_eq!(reg(&mut s, AgentKind::Codex, "fleetos").name, "codex.fleetos.1");
+        assert_eq!(reg(&mut s, AgentKind::Codex, "fleetos").name, "codex.fleetos.3");
         // The woken turn's MCP server claims its name and keeps the session.
         let claimed = s
             .register(
                 NewEndpoint {
                     kind: AgentKind::Codex,
-                    project: "comos",
+                    project: "fleetos",
                     session: None,
                     cwd: None,
-                    name: Some("codex.comos.2"),
+                    name: Some("codex.fleetos.2"),
                 },
                 now(),
             )
             .expect("claim");
-        assert_eq!(claimed.name, "codex.comos.2");
+        assert_eq!(claimed.name, "codex.fleetos.2");
         assert_eq!(claimed.session.as_deref(), Some("S1"));
         assert!(claimed.live);
-        assert_eq!(s.project_cwd("comos").expect("cwd").as_deref(), Some("/w"));
+        assert_eq!(s.project_cwd("fleetos").expect("cwd").as_deref(), Some("/w"));
     }
 
     #[test]
@@ -2174,10 +2174,10 @@ mod tests {
     #[test]
     fn an_old_database_gains_the_task_columns_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comos.db");
+        let path = dir.path().join("fleetos.db");
         let id = Uuid::now_v7();
         {
-            // The tasks table as comosd made it before usage and the done check.
+            // The tasks table as fleetosd made it before usage and the done check.
             let old = Connection::open(&path).expect("open");
             old.execute_batch(
                 "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
@@ -2214,10 +2214,10 @@ mod tests {
     #[test]
     fn a_roots_tokens_count_from_a_time_on_and_old_usage_has_no_time() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comos.db");
+        let path = dir.path().join("fleetos.db");
         let old_id = Uuid::now_v7();
         {
-            // A task as comosd stored it before usage kept the time its turn ended.
+            // A task as fleetosd stored it before usage kept the time its turn ended.
             let old = Connection::open(&path).expect("open");
             old.execute_batch(
                 "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
@@ -2260,11 +2260,11 @@ mod tests {
     #[test]
     fn an_old_database_gains_the_metrics_in_place_and_its_rows_stay_unmeasured() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comos.db");
+        let path = dir.path().join("fleetos.db");
         let old_ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "old");
         let old_task = Uuid::now_v7();
         {
-            // The messages and tasks as comosd made them before it measured anything.
+            // The messages and tasks as fleetosd made them before it measured anything.
             let old = Connection::open(&path).expect("open");
             old.execute_batch(
                 "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2547,9 +2547,9 @@ mod tests {
     #[test]
     fn an_old_events_table_gains_the_model_column_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comos.db");
+        let path = dir.path().join("fleetos.db");
         {
-            // The events table as comosd made it before events kept a model.
+            // The events table as fleetosd made it before events kept a model.
             let old = Connection::open(&path).expect("open");
             old.execute_batch(
                 "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,
@@ -2585,7 +2585,7 @@ mod tests {
     #[test]
     fn an_old_endpoints_table_gains_the_model_column_in_place() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comos.db");
+        let path = dir.path().join("fleetos.db");
         {
             let old = Connection::open(&path).expect("open");
             old.execute_batch(
@@ -2668,7 +2668,7 @@ mod tests {
     #[test]
     fn mark_all_idle_on_restart() {
         let mut s = Store::open_in_memory().expect("open");
-        reg(&mut s, AgentKind::Codex, "comos");
+        reg(&mut s, AgentKind::Codex, "fleetos");
         assert_eq!(s.mark_all_idle().expect("idle"), 1);
         assert!(!s.endpoints(None, None).expect("list")[0].live);
     }
@@ -2796,7 +2796,7 @@ mod tests {
         let a = Envelope::new(
             "claude.x.1".parse().expect("a"),
             "pi@@vps".parse().expect("a"),
-            comos_proto::MessageKind::Ask,
+            fleetos_proto::MessageKind::Ask,
             "one",
         );
         let b = a.reply("claude.x.1".parse().expect("a"), "two");

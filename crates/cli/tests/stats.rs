@@ -1,5 +1,5 @@
-//! Telemetry (DESIGN.md section 16.4): what a real daemon measures, as `comos stats`, the
-//! `comos_stats` tool and the `comos top` stats view report it. Real `comos mcp` endpoints and
+//! Telemetry (DESIGN.md section 16.4): what a real daemon measures, as `fleetos stats`, the
+//! `fleetos_stats` tool and the `fleetos top` stats view report it. Real `fleetos mcp` endpoints and
 //! shell scripts in place of the agent CLIs, no mocks. Only counts and the order of the
 //! percentiles are checked, never how long anything took.
 
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths, Presence};
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
 use common::{DaemonGuard, Mcp};
@@ -42,7 +42,7 @@ done
 const ASKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
 say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch note"}}}'
@@ -98,19 +98,19 @@ impl Home {
         }
     }
 
-    /// Run `comos` as the human, whatever shell the tests run in.
-    fn comos(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_comos"))
+    /// Run `fleetos` as the human, whatever shell the tests run in.
+    fn fleetos(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .args(args)
-            .env("COMOS_HOME", &self.home)
+            .env("FLEETOS_HOME", &self.home)
             .env("COLUMNS", "80")
-            .env_remove("COMOS_WORKER")
+            .env_remove("FLEETOS_WORKER")
             .output()
-            .expect("run comos")
+            .expect("run fleetos")
     }
 
     fn stats_json(&self) -> Value {
-        let out = self.comos(&["stats", "--since", "1h", "--json"]);
+        let out = self.fleetos(&["stats", "--since", "1h", "--json"]);
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).expect("stats as JSON")
     }
@@ -150,18 +150,18 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     for n in 0..3 {
         let question = format!("question {n}");
         let sent = a.tool(
-            "comos_ask",
+            "fleetos_ask",
             json!({ "to": "opencode@demo", "text": question }),
         );
-        let inbox = b.tool("comos_wait", json!({ "timeout_s": 30 }));
+        let inbox = b.tool("fleetos_wait", json!({ "timeout_s": 30 }));
         let ask = &inbox["messages"][0];
         assert_eq!(ask["text"], json!(question));
         b.tool(
-            "comos_reply",
+            "fleetos_reply",
             json!({ "message_id": ask["id"], "text": "answer" }),
         );
         let back = a.tool(
-            "comos_wait",
+            "fleetos_wait",
             json!({ "thread": sent["thread"], "timeout_s": 30 }),
         );
         assert_eq!(back["messages"][0]["text"], json!("answer"));
@@ -170,7 +170,7 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
         ("codex@demo", "reply", "woken answer"),
         ("agy@demo", "error", "wake failed"),
     ] {
-        let sent = a.tool("comos_ask", json!({ "to": to, "text": "are you there" }));
+        let sent = a.tool("fleetos_ask", json!({ "to": to, "text": "are you there" }));
         assert_eq!(sent["woken"], json!(true), "{sent}");
         let back = common::wait_reply(&mut a, &sent["thread"], 2).expect("an answer");
         assert_eq!(back["kind"], json!(kind), "{back}");
@@ -179,11 +179,11 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     }
     // A tell is a message, and no ask.
     a.tool(
-        "comos_send",
+        "fleetos_send",
         json!({ "to": "opencode@demo", "text": "fyi" }),
     );
 
-    let stats = b.tool("comos_stats", json!({ "since": "1h" }));
+    let stats = b.tool("fleetos_stats", json!({ "since": "1h" }));
     let asks = &stats["asks"];
     let counts = |part: &Value| {
         ["count", "answered", "errors"].map(|key| part[key].as_u64().expect("a count"))
@@ -227,7 +227,7 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     assert_eq!((&tokens["wakes"], &tokens["input"]), (&json!(1), &json!(70)));
 
     // The tool answers one compact line; the CLI the same numbers, as JSON or to read.
-    let call = json!({ "name": "comos_stats", "arguments": {} });
+    let call = json!({ "name": "fleetos_stats", "arguments": {} });
     let raw = a.request("tools/call", call);
     let line = raw["content"][0]["text"].as_str().expect("text");
     assert!(!line.contains('\n') && line.starts_with('{'), "{line}");
@@ -242,11 +242,11 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
         // The window moved on between the two calls, the asks in it did not.
         assert_eq!(cli, tool, "{part}");
     }
-    let out = h.comos(&["stats", "--since", "1h"]);
+    let out = h.fleetos(&["stats", "--since", "1h"]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     println!("{text}");
-    has_line(&text, "comos stats · last 1h · ");
+    has_line(&text, "fleetos stats · last 1h · ");
     has_line(
         &text,
         "  all        5 asked ·     4 answered ·    1 errors · p50 ",
@@ -264,7 +264,7 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     has_line(&text, "  cold start p50 ");
     has_line(&text, "  codex default                    70 in ·      5 out ·     30 cached ·      -");
     has_line(&text, "  woken turns                      70 in ·      5 out ·     30 cached ·      -");
-    let bad = h.comos(&["stats", "--since", "soon"]);
+    let bad = h.fleetos(&["stats", "--since", "soon"]);
     assert!(!bad.status.success(), "{bad:?}");
     let why = String::from_utf8_lossy(&bad.stderr).into_owned();
     assert!(
@@ -273,10 +273,10 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     );
 
     // Each live ask has all its times, in the order they happened.
-    let store = comos_store::Store::open(&Paths::new(&h.home).db()).expect("open the store");
+    let store = fleetos_store::Store::open(&Paths::new(&h.home).db()).expect("open the store");
     let epoch = time::OffsetDateTime::UNIX_EPOCH;
     let measured = store.metrics_since(epoch).expect("metrics");
-    let is = |m: &comos_store::Metric, kind: &str| m.kind == "message" && m.data["kind"] == kind;
+    let is = |m: &fleetos_store::Metric, kind: &str| m.kind == "message" && m.data["kind"] == kind;
     let live: Vec<_> = measured
         .iter()
         .filter(|m| is(m, "ask") && m.data["woken"].is_null())
@@ -364,9 +364,9 @@ fn text(value: &Value) -> String {
 fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
     let h = Home::new();
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
     let paths = Paths::new(&h.home);
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let c = Control {
         h: &h,
@@ -491,8 +491,8 @@ fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
     );
     assert_eq!(stats["asks"]["count"], json!(0));
 
-    // The stats view of `comos top`, one frame at 80 columns.
-    let out = h.comos(&["top", "--once", "--view", "stats"]);
+    // The stats view of `fleetos top`, one frame at 80 columns.
+    let out = h.fleetos(&["top", "--once", "--view", "stats"]);
     assert!(out.status.success(), "{out:?}");
     let frame = String::from_utf8_lossy(&out.stdout).into_owned();
     println!("{frame}");
@@ -536,7 +536,7 @@ fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
     // The request left open still waits on its card.
     has_line(&frame, "wants to run");
     // The other views are as before, and `--view` picks them too.
-    let tree = h.comos(&["top", "--once", "--view", "tree"]);
+    let tree = h.fleetos(&["top", "--once", "--view", "tree"]);
     let tree = String::from_utf8_lossy(&tree.stdout).into_owned();
     has_line(&tree, "tree · who supervises whom");
     assert!(!tree.contains("refusals by limit"), "{tree}");

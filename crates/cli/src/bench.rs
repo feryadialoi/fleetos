@@ -1,10 +1,10 @@
-//! `comos bench`: a developer measurement of what an agent to agent exchange costs.
+//! `fleetos bench`: a developer measurement of what an agent to agent exchange costs.
 //!
-//! It starts a daemon on a temp home (never the user's), attaches two real `comos mcp`
+//! It starts a daemon on a temp home (never the user's), attaches two real `fleetos mcp`
 //! processes over stdio, and reports:
 //!
 //! - the ask to reply round trip between them (p50, p95), as two tool calls on the asking side
-//!   (`comos_ask`, then `comos_wait`) and as one (`comos_ask` with `wait_s`);
+//!   (`fleetos_ask`, then `fleetos_wait`) and as one (`fleetos_ask` with `wait_s`);
 //! - the bytes of each tool result and of the `tools/list` answer, which is what every session
 //!   pays in context.
 //!
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// One `comos mcp` process, driven as an MCP client would.
+/// One `fleetos mcp` process, driven as an MCP client would.
 struct Endpoint {
     _child: Child,
     stdin: ChildStdin,
@@ -33,16 +33,16 @@ impl Endpoint {
         let mut child = Command::new(exe)
             .args(["mcp", "--kind", kind, "--project", "bench"])
             .current_dir(cwd)
-            .env("COMOS_HOME", home)
-            .env_remove("COMOS_ENDPOINT")
-            .env_remove("COMOS_HOPS")
-            .env_remove("COMOS_WORKER")
+            .env("FLEETOS_HOME", home)
+            .env_remove("FLEETOS_ENDPOINT")
+            .env_remove("FLEETOS_HOPS")
+            .env_remove("FLEETOS_WORKER")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("cannot start comos mcp: {e}"))?;
+            .map_err(|e| format!("cannot start fleetos mcp: {e}"))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let mut ep = Endpoint {
@@ -54,7 +54,7 @@ impl Endpoint {
         ep.request(
             "initialize",
             json!({ "protocolVersion": "2025-06-18", "capabilities": {},
-                    "clientInfo": { "name": "comos-bench", "version": "0" } }),
+                    "clientInfo": { "name": "fleetos-bench", "version": "0" } }),
         )
         .await?;
         ep.write(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
@@ -68,7 +68,7 @@ impl Endpoint {
         self.stdin
             .write_all(&buf)
             .await
-            .map_err(|e| format!("write to comos mcp: {e}"))?;
+            .map_err(|e| format!("write to fleetos mcp: {e}"))?;
         self.stdin.flush().await.map_err(|e| e.to_string())
     }
 
@@ -83,7 +83,7 @@ impl Endpoint {
                 .await
                 .map_err(|_| format!("{method}: no answer in 120 s"))?
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("{method}: comos mcp closed its output"))?;
+                .ok_or_else(|| format!("{method}: fleetos mcp closed its output"))?;
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -126,7 +126,7 @@ struct Home(PathBuf);
 
 impl Drop for Home {
     fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.0.join("c").join("comosd.lock")) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("c").join("fleetosd.lock")) {
             let pid = pid.trim();
             if !pid.is_empty() {
                 let _ = std::process::Command::new("kill").arg(pid).status();
@@ -181,7 +181,7 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
 
     let mut a = Endpoint::start(exe, &home, "claude", &cwd).await?;
     let mut b = Endpoint::start(exe, &home, "codex", &cwd).await?;
-    let b_name = b.tool("comos_whoami", json!({})).await?.1["name"]
+    let b_name = b.tool("fleetos_whoami", json!({})).await?.1["name"]
         .as_str()
         .ok_or("whoami: no name")?
         .to_owned();
@@ -199,19 +199,19 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
 
     size(
         &mut sizes,
-        "comos_whoami",
-        &a.tool("comos_whoami", json!({})).await?.0,
+        "fleetos_whoami",
+        &a.tool("fleetos_whoami", json!({})).await?.0,
     );
     size(
         &mut sizes,
-        "comos_peers",
-        &a.tool("comos_peers", json!({})).await?.0,
+        "fleetos_peers",
+        &a.tool("fleetos_peers", json!({})).await?.0,
     );
     size(
         &mut sizes,
-        "comos_send",
+        "fleetos_send",
         &a.tool(
-            "comos_send",
+            "fleetos_send",
             json!({ "to": b_name, "text": "bench: the build is green" }),
         )
         .await?
@@ -219,65 +219,65 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
     );
     size(
         &mut sizes,
-        "comos_inbox (1 message)",
-        &b.tool("comos_inbox", json!({})).await?.0,
+        "fleetos_inbox (1 message)",
+        &b.tool("fleetos_inbox", json!({})).await?.0,
     );
     size(
         &mut sizes,
-        "comos_inbox (empty)",
-        &b.tool("comos_inbox", json!({})).await?.0,
+        "fleetos_inbox (empty)",
+        &b.tool("fleetos_inbox", json!({})).await?.0,
     );
     let (r, sent) = a
-        .tool("comos_ask", json!({ "to": b_name, "text": ask_text }))
+        .tool("fleetos_ask", json!({ "to": b_name, "text": ask_text }))
         .await?;
-    size(&mut sizes, "comos_ask", &r);
+    size(&mut sizes, "fleetos_ask", &r);
     let thread = sent["thread"].clone();
     size(
         &mut sizes,
-        "comos_wait (pending)",
-        &a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }))
+        "fleetos_wait (pending)",
+        &a.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 0 }))
             .await?
             .0,
     );
-    let (r, got) = b.tool("comos_wait", json!({ "timeout_s": 10 })).await?;
-    size(&mut sizes, "comos_wait (1 message)", &r);
+    let (r, got) = b.tool("fleetos_wait", json!({ "timeout_s": 10 })).await?;
+    size(&mut sizes, "fleetos_wait (1 message)", &r);
     let ask_id = got["messages"][0]["id"].clone();
     size(
         &mut sizes,
-        "comos_reply",
-        &b.tool("comos_reply", json!({ "message_id": ask_id, "text": "97" }))
+        "fleetos_reply",
+        &b.tool("fleetos_reply", json!({ "message_id": ask_id, "text": "97" }))
             .await?
             .0,
     );
-    a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 10 }))
+    a.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 10 }))
         .await?;
 
     size(
         &mut sizes,
-        "comos_status (no workers)",
-        &a.tool("comos_status", json!({})).await?.0,
+        "fleetos_status (no workers)",
+        &a.tool("fleetos_status", json!({})).await?.0,
     );
-    let (r, spawned) = a.tool("comos_spawn", json!({ "kind": "claude" })).await?;
-    size(&mut sizes, "comos_spawn", &r);
+    let (r, spawned) = a.tool("fleetos_spawn", json!({ "kind": "claude" })).await?;
+    size(&mut sizes, "fleetos_spawn", &r);
     let worker = spawned["name"].clone();
     size(
         &mut sizes,
-        "comos_status (1 worker)",
-        &a.tool("comos_status", json!({})).await?.0,
+        "fleetos_status (1 worker)",
+        &a.tool("fleetos_status", json!({})).await?.0,
     );
     let (r, dispatched) = a
         .tool(
-            "comos_dispatch",
+            "fleetos_dispatch",
             json!({ "worker": worker, "prompt": "bench: list the files here" }),
         )
         .await?;
-    size(&mut sizes, "comos_dispatch", &r);
+    size(&mut sizes, "fleetos_dispatch", &r);
     let task = dispatched["task"].clone();
     size(
         &mut sizes,
-        "comos_watch",
+        "fleetos_watch",
         &a.tool(
-            "comos_watch",
+            "fleetos_watch",
             json!({ "task": task, "since": 0, "timeout_s": 0 }),
         )
         .await?
@@ -285,33 +285,33 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
     );
     size(
         &mut sizes,
-        "comos_cancel",
-        &a.tool("comos_cancel", json!({ "task": task })).await?.0,
+        "fleetos_cancel",
+        &a.tool("fleetos_cancel", json!({ "task": task })).await?.0,
     );
     size(
         &mut sizes,
-        "comos_kill",
-        &a.tool("comos_kill", json!({ "worker": worker })).await?.0,
+        "fleetos_kill",
+        &a.tool("fleetos_kill", json!({ "worker": worker })).await?.0,
     );
     // The mail about that worker and task, so it is not in the way of the round trips.
-    a.tool("comos_inbox", json!({})).await?;
+    a.tool("fleetos_inbox", json!({})).await?;
 
-    // Round trip, two calls on the asking side: comos_ask, then comos_wait on its thread.
+    // Round trip, two calls on the asking side: fleetos_ask, then fleetos_wait on its thread.
     let mut two_calls = Vec::with_capacity(rounds as usize);
     for _ in 0..rounds {
         let t = Instant::now();
         let (_, sent) = a
-            .tool("comos_ask", json!({ "to": b_name, "text": ask_text }))
+            .tool("fleetos_ask", json!({ "to": b_name, "text": ask_text }))
             .await?;
-        let (_, got) = b.tool("comos_wait", json!({ "timeout_s": 10 })).await?;
+        let (_, got) = b.tool("fleetos_wait", json!({ "timeout_s": 10 })).await?;
         b.tool(
-            "comos_reply",
+            "fleetos_reply",
             json!({ "message_id": got["messages"][0]["id"], "text": "97" }),
         )
         .await?;
         let (_, back) = a
             .tool(
-                "comos_wait",
+                "fleetos_wait",
                 json!({ "thread": sent["thread"], "timeout_s": 10 }),
             )
             .await?;
@@ -321,18 +321,18 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
         two_calls.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // The same exchange with one call on the asking side: comos_ask with wait_s.
+    // The same exchange with one call on the asking side: fleetos_ask with wait_s.
     let mut one_call = Vec::with_capacity(rounds as usize);
     for _ in 0..rounds {
         let t = Instant::now();
         let asking = a.tool(
-            "comos_ask",
+            "fleetos_ask",
             json!({ "to": b_name, "text": ask_text, "wait_s": 10 }),
         );
         let answering = async {
-            let (_, got) = b.tool("comos_wait", json!({ "timeout_s": 10 })).await?;
+            let (_, got) = b.tool("fleetos_wait", json!({ "timeout_s": 10 })).await?;
             b.tool(
-                "comos_reply",
+                "fleetos_reply",
                 json!({ "message_id": got["messages"][0]["id"], "text": "97" }),
             )
             .await
@@ -341,10 +341,10 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
         answered?;
         let (r, back) = asked?;
         if back["messages"][0]["text"] != json!("97") {
-            return Err(format!("comos_ask with wait_s lost its reply: {back}"));
+            return Err(format!("fleetos_ask with wait_s lost its reply: {back}"));
         }
         one_call.push(t.elapsed().as_secs_f64() * 1000.0);
-        size(&mut sizes, "comos_ask (wait_s, reply)", &r);
+        size(&mut sizes, "fleetos_ask (wait_s, reply)", &r);
     }
 
     let total: usize = sizes
@@ -371,7 +371,7 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
 /// `--wake <kind>`: asks that wake the real CLI of `kind` (from PATH, fast tier), each answered
 /// by the woken agent. Three asks in a row, once with `[wake] warm_s = 0` (every ask a cold
 /// one-shot turn) and once with the default warm_s (the second and third go to the warm
-/// process). Each ask is timed from `comos_ask` to its reply, in one call (`wait_s`).
+/// process). Each ask is timed from `fleetos_ask` to its reply, in one call (`wait_s`).
 async fn measure_wake(exe: &Path, root: &Path, kind: &str) -> Res<Value> {
     let mut report = serde_json::Map::new();
     for (label, warm_s) in [("one_shot", 0), ("warm", 300)] {
@@ -388,7 +388,7 @@ async fn measure_wake(exe: &Path, root: &Path, kind: &str) -> Res<Value> {
         struct Stop(PathBuf);
         impl Drop for Stop {
             fn drop(&mut self) {
-                if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
+                if let Ok(pid) = std::fs::read_to_string(self.0.join("fleetosd.lock")) {
                     let _ = std::process::Command::new("kill").arg(pid.trim()).status();
                 }
             }
@@ -400,7 +400,7 @@ async fn measure_wake(exe: &Path, root: &Path, kind: &str) -> Res<Value> {
             let t = Instant::now();
             let (_, back) = a
                 .tool(
-                    "comos_ask",
+                    "fleetos_ask",
                     json!({ "to": kind, "tier": "fast", "wait_s": 50,
                             "text": format!("Bench ask {n}: reply with the word ok only.") }),
                 )
@@ -460,7 +460,7 @@ pub async fn run(rounds: u32, wake: Option<String>, as_json: bool) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("comos: {e}");
+            eprintln!("fleetos: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -468,7 +468,7 @@ pub async fn run(rounds: u32, wake: Option<String>, as_json: bool) -> ExitCode {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     // Short and under /tmp: a unix socket path has a length limit.
-    let root = PathBuf::from(format!("/tmp/comos-bench-{}-{stamp}", std::process::id()));
+    let root = PathBuf::from(format!("/tmp/fleetos-bench-{}-{stamp}", std::process::id()));
     let guard = Home(root.clone());
     let report = match &wake {
         Some(kind) => measure_wake(&exe, &root, kind).await,
@@ -489,7 +489,7 @@ pub async fn run(rounds: u32, wake: Option<String>, as_json: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("comos bench: {e}");
+            eprintln!("fleetos bench: {e}");
             ExitCode::FAILURE
         }
     }

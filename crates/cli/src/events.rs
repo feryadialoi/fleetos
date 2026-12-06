@@ -1,16 +1,16 @@
-//! `comos events`: one live feed of what the workers do, one line per event (DESIGN.md 9.8).
+//! `fleetos events`: one live feed of what the workers do, one line per event (DESIGN.md 9.8).
 
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use comos_daemon::{Client, Subject, subject};
+use fleetos_daemon::{Client, Subject, subject};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 use unicode_width::UnicodeWidthChar;
 
-/// The event kinds the feed shows; the rest (tool calls, notes) belong to `comos watch`.
+/// The event kinds the feed shows; the rest (tool calls, notes) belong to `fleetos watch`.
 pub(crate) const KINDS: [&str; 8] = [
     "approval_needed",
     "approval_auto",
@@ -135,7 +135,7 @@ pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool
 
 /// The card a terminal sees above a followed feed: what is shown, and each kind's mark.
 fn header(style: &Style) -> String {
-    let title = " ComOS events · following ";
+    let title = " FleetOS events · following ";
     let marks: Vec<String> = ["claude", "codex", "agy", "opencode", "pi"]
         .iter()
         .map(|kind| {
@@ -207,7 +207,7 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
 }
 
 /// One event's line, piece by piece with each color: time, badge, the agent kind's mark,
-/// worker, model and detail. The feed and `comos top`'s activity card both draw it.
+/// worker, model and detail. The feed and `fleetos top`'s activity card both draw it.
 pub(crate) fn line_pieces(
     time: &str,
     kind: &str,
@@ -290,7 +290,7 @@ pub(crate) fn one_line(text: &str) -> String {
 pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     match kind {
-        // Not in the feed's KINDS; `comos top` shows tool calls.
+        // Not in the feed's KINDS; `fleetos top` shows tool calls.
         "tool" => {
             let tool = field("name");
             let call = json!({ "tool": tool, "detail": field("detail"), "cwd": data["cwd"] });
@@ -303,7 +303,7 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             };
             ("tool", Color::Plain, detail)
         }
-        // A worker's narration between its tool calls; `comos top` shows it whole.
+        // A worker's narration between its tool calls; `fleetos top` shows it whole.
         "said" => {
             let first = field("text").trim().lines().next().unwrap_or("");
             ("said", Color::Plain, first.to_owned())
@@ -433,7 +433,7 @@ mod tests {
             let widths: Vec<usize> = card.lines().map(|l| l.chars().count()).collect();
             if width.is_some_and(|w| w < 50) {
                 // Too narrow for the card: a title line that fits.
-                assert_eq!(card, "ComOS events · following");
+                assert_eq!(card, "FleetOS events · following");
                 continue;
             }
             assert_eq!(widths.len(), 3, "{card}");

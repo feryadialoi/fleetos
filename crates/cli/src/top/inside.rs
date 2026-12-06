@@ -1,4 +1,4 @@
-//! Drawing `comos top` inside one agent: its live view on the whole screen. A worker's task and
+//! Drawing `fleetos top` inside one agent: its live view on the whole screen. A worker's task and
 //! every event of it as it happens, with a held command whole where it fits; an agent that is
 //! no worker, the asks to it and from it.
 
@@ -49,7 +49,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) 
 
 /// How an agent's own interface shows its work: the bullet before what it says and does, and
 /// how it words a tool call. Inside a worker, Claude reads like Claude Code, Codex like
-/// Codex, agy like agy; the others keep their ComOS mark.
+/// Codex, agy like agy; the others keep their FleetOS mark.
 struct Voice {
     bullet: &'static str,
     /// `Bash(cargo test)` as Claude Code words it, `Ran cargo test` as Codex and agy do.
@@ -104,7 +104,7 @@ fn paragraph(app: &App, at: &str, bullet: (String, Style), text: &str, style: St
 }
 
 /// One event as rows. What the worker said and the tools it called read as its own interface
-/// shows them (see [`Voice`]), whole and wrapped; the rest, ComOS's own events, as a badge and
+/// shows them (see [`Voice`]), whole and wrapped; the rest, FleetOS's own events, as a badge and
 /// a line, a failed check with the end of its output under it.
 fn event_rows(app: &App, event: &FeedEvent, worker: &WorkerRow, width: usize) -> Vec<Pieces> {
     let voice = voice(&worker.name);
@@ -273,7 +273,7 @@ fn agent_view(buf: &mut Buffer, area: Rect, app: &App, name: &str, now: i64) {
     }
     rows.push(vec![(String::new(), dim())]);
     rows.push(vec![(
-        "an agent that is no worker: ComOS sees its messages, not its session".to_owned(),
+        "an agent that is no worker: FleetOS sees its messages, not its session".to_owned(),
         dim(),
     )]);
     let skip = app.inside_scroll.min(rows.len().saturating_sub(1));
@@ -297,9 +297,9 @@ mod tests {
     fn enter_goes_inside_the_selected_worker_and_esc_comes_back() {
         let mut app = two_supervisors();
         press(&mut app, KeyCode::Enter, 0);
-        assert_eq!(app.inside, Some(NodeId::Worker("claude.comos.w1".into())));
+        assert_eq!(app.inside, Some(NodeId::Worker("claude.fleetos.w1".into())));
         let frame = render(&app, 110, 24);
-        has(&frame, "╭─ ✻ claude.comos.w1 · claude-sonnet-5-5 · ● busy 19m00s ·");
+        has(&frame, "╭─ ✻ claude.fleetos.w1 · claude-sonnet-5-5 · ● busy 19m00s ·");
         has(&frame, "worker of human");
         has(&frame, "│ task task-lead-0001 ─ \"Prompt of task-lead-0001\"");
         has(&frame, "● Bash(cargo clippy)");
@@ -313,11 +313,11 @@ mod tests {
         for key in [KeyCode::Char('g'), KeyCode::Char('f'), KeyCode::Char(']')] {
             press(&mut app, key, 0);
         }
-        assert_eq!(app.inside, Some(NodeId::Worker("claude.comos.w1".into())));
+        assert_eq!(app.inside, Some(NodeId::Worker("claude.fleetos.w1".into())));
         press(&mut app, KeyCode::Esc, 0);
         assert_eq!(app.inside, None);
         assert_eq!(app.focus.as_deref(), Some("human"));
-        assert_eq!(app.selected, Some(NodeId::Worker("claude.comos.w1".into())));
+        assert_eq!(app.selected, Some(NodeId::Worker("claude.fleetos.w1".into())));
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
                     and adding a test that polls twice.";
         let app = two_supervisors();
         let rows = |worker: &str| {
-            let w = app.worker("claude.comos.w1").cloned().expect("worker");
+            let w = app.worker("claude.fleetos.w1").cloned().expect("worker");
             let w = crate::top::state::WorkerRow { name: worker.into(), ..w };
             let events = [
                 said(worker, 1, "said", json!({ "text": long })),
@@ -369,7 +369,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, 0);
         press(&mut app, KeyCode::Char('s'), 0);
         assert!(matches!(app.mode, Mode::Steer { .. }), "{:?}", app.mode);
-        has(&render(&app, 110, 24), "tell claude.comos.w1 (enter sends, esc):");
+        has(&render(&app, 110, 24), "tell claude.fleetos.w1 (enter sends, esc):");
         for c in "run clippy".chars() {
             press(&mut app, KeyCode::Char(c), 0);
         }
@@ -401,7 +401,7 @@ mod tests {
         press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Right, 0);
         press(&mut app, KeyCode::Enter, 0);
-        assert_eq!(app.inside, Some(NodeId::Worker("codex.comos.w1".into())));
+        assert_eq!(app.inside, Some(NodeId::Worker("codex.fleetos.w1".into())));
         let frame = look(&mut app, 110, 20);
         let rows: Vec<&str> = frame.lines().collect();
         let held = rows.iter().position(|l| l.contains("⏸ wants to run · held:")).expect("held");

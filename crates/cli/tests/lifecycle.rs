@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::json;
 
 use common::DaemonGuard;
@@ -65,8 +65,8 @@ fn kill_reaches_worker_process_group() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
 
@@ -97,7 +97,7 @@ fn kill_reaches_worker_process_group() {
     while pid_alive(sleep_pid) {
         assert!(
             Instant::now() < gone_deadline,
-            "sleep child {sleep_pid} survived comos_kill"
+            "sleep child {sleep_pid} survived fleetos_kill"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -129,8 +129,8 @@ fn crashed_worker_is_not_restored_after_restart() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
 
@@ -152,7 +152,7 @@ fn crashed_worker_is_not_restored_after_restart() {
     }
 
     stop_and_wait(&home, &rt, &client);
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("restart daemon");
 
     let status = rt
@@ -181,7 +181,7 @@ fn crashed_worker_is_not_restored_after_restart() {
     assert_eq!(respawned["name"], json!(name));
 
     stop_and_wait(&home, &rt, &client);
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("restart daemon after respawn");
     let restored = rt
         .block_on(client.call("status", json!({ "worker": name })))

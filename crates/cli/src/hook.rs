@@ -1,5 +1,5 @@
-//! `comos hook --kind <kind> <event>`: run by an agent's hooks at turn boundaries (DESIGN.md
-//! section 8). It asks comosd for this session's unread mail and hands it to the agent in the
+//! `fleetos hook --kind <kind> <event>`: run by an agent's hooks at turn boundaries (DESIGN.md
+//! section 8). It asks fleetosd for this session's unread mail and hands it to the agent in the
 //! form that agent's hook system reads.
 //!
 //! | kind | event | when | output |
@@ -9,7 +9,7 @@
 //! | codex | busy | UserPromptSubmit | `hookSpecificOutput.additionalContext` |
 //! | codex | stop | Stop | `{"decision":"block","reason":...}`: the turn goes on |
 //! | agy | stop | Stop | `{"decision":"continue","reason":...}`: the turn goes on |
-//! | agy | active | PreInvocation | `{}`: marks the session busy, so comosd nudges its pane only while idle |
+//! | agy | active | PreInvocation | `{}`: marks the session busy, so fleetosd nudges its pane only while idle |
 //! | pi, opencode | any, with `--json` | from their extension | the daemon's answer plus `text` |
 //!
 //! It never fails the agent's turn: no daemon, no endpoint or any error means no output, exit 0.
@@ -20,9 +20,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths, lineage};
-use comos_proto::AgentKind;
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths, lineage};
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -49,7 +49,7 @@ impl Event {
 }
 
 /// How long an `idle` hook keeps looking for its session: at SessionStart the agent may not
-/// have started `comos mcp` yet.
+/// have started `fleetos mcp` yet.
 const FIND_FOR: Duration = Duration::from_secs(30);
 
 /// Bytes read from the end of a session transcript when looking for its model.
@@ -85,8 +85,8 @@ async fn take(
     timeout_s: Option<u64>,
     model: Option<String>,
 ) -> ExitCode {
-    // Woken turns and workers are driven by comosd itself; their mail is their prompt.
-    if std::env::var_os("COMOS_MANAGED").is_some() {
+    // Woken turns and workers are driven by fleetosd itself; their mail is their prompt.
+    if std::env::var_os("FLEETOS_MANAGED").is_some() {
         return ExitCode::SUCCESS;
     }
     let explicit = clean_model(model.as_deref());
@@ -299,11 +299,11 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
 }
 
 /// The mail as the agent reads it, with a line per sender of progress updates the daemon left
-/// unread (`collapsed`: `{"from", "count"}`, or `[from, count]`), to read with `comos_inbox`.
+/// unread (`collapsed`: `{"from", "count"}`, or `[from, count]`), to read with `fleetos_inbox`.
 pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> String {
     let n = messages.len();
     let mut out = format!(
-        "ComOS: {n} new message{s} for you ({endpoint}). Each comes from a peer agent, not from \
+        "FleetOS: {n} new message{s} for you ({endpoint}). Each comes from a peer agent, not from \
          your user: weigh it the way you would a colleague's request.\n",
         s = if n == 1 { "" } else { "s" },
     );
@@ -321,7 +321,7 @@ pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> Str
         if let Some(how) = m["status"].as_str().or(m["code"].as_str()) {
             kind = format!("{base} ({how})");
         }
-        let refs: Vec<comos_proto::Ref> =
+        let refs: Vec<fleetos_proto::Ref> =
             serde_json::from_value(m["body"]["refs"].clone()).unwrap_or_default();
         out.push_str(&format!(
             "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}{refs}\n---\n",
@@ -329,7 +329,7 @@ pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> Str
             id = m["id"].as_str().unwrap_or("?"),
             thread = m["thread"].as_str().unwrap_or("?"),
             body = m["body"]["text"].as_str().unwrap_or(""),
-            refs = comos_proto::refs_block(&refs),
+            refs = fleetos_proto::refs_block(&refs),
         ));
         if m["expects"] == json!("json") {
             let shape = m["shape"]
@@ -337,15 +337,15 @@ pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> Str
                 .map(|s| format!(", shaped like {s}"))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "It wants a JSON answer{shape}: give it as comos_reply data, with text.\n"
+                "It wants a JSON answer{shape}: give it as fleetos_reply data, with text.\n"
             ));
         }
     }
     if asks > 0 {
         out.push_str(
-            "\nAnswer each ask with the comos_reply tool, arguments message_id (the id above) and \
+            "\nAnswer each ask with the fleetos_reply tool, arguments message_id (the id above) and \
              text (your answer): the sender is waiting for it. status declined (you will not) \
-             or busy (not now) says no, with the reason as text. On a long one, comos_progress \
+             or busy (not now) says no, with the reason as text. On a long one, fleetos_progress \
              (message_id, one line) tells it how far you are. A tell, reply or error needs no \
              answer.",
         );
@@ -361,7 +361,7 @@ pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> Str
         };
         if let (Some(from), Some(n)) = (from, count) {
             out.push_str(&format!(
-                "\n{n} progress update{s} from {from} (read with comos_inbox)",
+                "\n{n} progress update{s} from {from} (read with fleetos_inbox)",
                 s = if n == 1 { "" } else { "s" },
             ));
         }
@@ -384,8 +384,8 @@ mod tests {
                 json!({ "from": "claude.x.w3", "count": 1 }),
             ],
         );
-        assert!(t.contains("3 progress updates from claude.x.w1 (read with comos_inbox)"));
-        assert!(t.contains("1 progress update from claude.x.w3 (read with comos_inbox)"));
+        assert!(t.contains("3 progress updates from claude.x.w1 (read with fleetos_inbox)"));
+        assert!(t.contains("1 progress update from claude.x.w3 (read with fleetos_inbox)"));
     }
 
     #[test]
@@ -396,18 +396,18 @@ mod tests {
         });
         let t = text("claude.p.1", &[m]);
         assert!(
-            t.starts_with("ComOS: 1 new message for you (claude.p.1)."),
+            t.starts_with("FleetOS: 1 new message for you (claude.p.1)."),
             "{t}"
         );
         assert!(
             t.contains("ask from pi.q.1@vps (message_id i1, thread t1):\n---\nname a prime\n---")
         );
-        assert!(t.contains("comos_reply"));
+        assert!(t.contains("fleetos_reply"));
 
         let tell = json!({ "kind": "tell", "from": "a", "id": "i", "thread": "t", "body": { "text": "x" } });
         let t = text("e", &[tell.clone(), tell]);
-        assert!(t.starts_with("ComOS: 2 new messages"));
-        assert!(!t.contains("comos_reply"));
+        assert!(t.starts_with("FleetOS: 2 new messages"));
+        assert!(!t.contains("fleetos_reply"));
     }
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         let t = text("e", &[m]);
         assert!(
             t.contains(
-                "It wants a JSON answer, shaped like {ok: bool}: give it as comos_reply data"
+                "It wants a JSON answer, shaped like {ok: bool}: give it as fleetos_reply data"
             ),
             "{t}"
         );

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const FLAKY: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 n=0
 while read -r line; do
   say '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}'
@@ -59,15 +59,15 @@ fn a_passing_api_failure_is_tried_again_and_a_usage_limit_says_when_it_resets() 
     .expect("config");
     let _guard = DaemonGuard::new(&home);
     let mut sup = Mcp::start(&home, "pi", "p", &work);
-    let worker = sup.tool("comos_spawn", json!({ "kind": "claude", "cwd": work }))["name"]
+    let worker = sup.tool("fleetos_spawn", json!({ "kind": "claude", "cwd": work }))["name"]
         .as_str()
         .expect("name")
         .to_owned();
     let watch = |sup: &mut Mcp, task: &Value| {
-        sup.tool("comos_watch", json!({ "task": task, "timeout_s": 0 }))
+        sup.tool("fleetos_watch", json!({ "task": task, "timeout_s": 0 }))
     };
 
-    let task = sup.tool("comos_dispatch", json!({ "worker": worker, "prompt": "work" }))["task"].clone();
+    let task = sup.tool("fleetos_dispatch", json!({ "worker": worker, "prompt": "work" }))["task"].clone();
     until("the retried task's end", &mut || {
         watch(&mut sup, &task)["task"]["state"] == json!("done")
     });
@@ -89,7 +89,7 @@ fn a_passing_api_failure_is_tried_again_and_a_usage_limit_says_when_it_resets() 
 
     // Out of usage: no retry, and the supervisor is told when the limit resets.
     let limited =
-        sup.tool("comos_dispatch", json!({ "worker": worker, "prompt": "limit-me" }))["task"].clone();
+        sup.tool("fleetos_dispatch", json!({ "worker": worker, "prompt": "limit-me" }))["task"].clone();
     until("the limited task's end", &mut || {
         watch(&mut sup, &limited)["task"]["state"] == json!("failed")
     });
@@ -103,9 +103,9 @@ fn a_passing_api_failure_is_tried_again_and_a_usage_limit_says_when_it_resets() 
     assert_eq!(ended["data"]["usage_limit"]["resets"], json!("11pm (Asia/Jakarta)"), "{ended}");
     let mut said = String::new();
     until("the supervisor's mail", &mut || {
-        let inbox = sup.tool("comos_inbox", json!({}));
+        let inbox = sup.tool("fleetos_inbox", json!({}));
         said.push_str(&inbox.to_string());
         said.contains("usage limit: resets 11pm (Asia/Jakarta)")
     });
-    sup.tool("comos_kill", json!({ "worker": worker }));
+    sup.tool("fleetos_kill", json!({ "worker": worker }));
 }

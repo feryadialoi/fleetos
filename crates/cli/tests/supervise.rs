@@ -1,6 +1,6 @@
 //! Supervising without watching (DESIGN.md 16.14): a worker that researches too long is
 //! steered once and its supervisor told, a task can ask for a JSON result read whole with
-//! `comos_result`, and a final report that waits on a background job ends after
+//! `fleetos_result`, and a final report that waits on a background job ends after
 //! `[workers] background_wait_s` with the job stopped. The worker is a script that speaks
 //! Claude's stream-json and logs every line it reads to `lines.log` in its directory.
 
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const WORKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 while read -r line; do
   printf '%s\n' "$line" >> lines.log
   case "$line" in
@@ -79,7 +79,7 @@ fn setup() -> Setup {
     .expect("config");
     let guard = DaemonGuard::new(&home);
     let mut sup = Mcp::start(&home, "pi", "p", &work);
-    let worker = sup.tool("comos_spawn", json!({ "kind": "claude", "cwd": work }))["name"]
+    let worker = sup.tool("fleetos_spawn", json!({ "kind": "claude", "cwd": work }))["name"]
         .as_str()
         .expect("name")
         .to_owned();
@@ -93,7 +93,7 @@ fn setup() -> Setup {
 }
 
 fn result_of(sup: &mut Mcp, task: &Value) -> Value {
-    sup.tool("comos_result", json!({ "task": task }))
+    sup.tool("fleetos_result", json!({ "task": task }))
 }
 
 fn ended(sup: &mut Mcp, task: &Value) -> Value {
@@ -107,7 +107,7 @@ fn ended(sup: &mut Mcp, task: &Value) -> Value {
 fn mail_until(sup: &mut Mcp, what: &str, needle: &str) -> String {
     let mut said = String::new();
     until(what, &mut || {
-        said.push_str(&sup.tool("comos_inbox", json!({})).to_string());
+        said.push_str(&sup.tool("fleetos_inbox", json!({})).to_string());
         said.contains(needle)
     });
     said
@@ -117,7 +117,7 @@ fn mail_until(sup: &mut Mcp, what: &str, needle: &str) -> String {
 fn a_worker_that_researches_too_long_is_steered_once_and_its_supervisor_told() {
     let mut s = setup();
     let task = s.sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": s.worker, "prompt": "research the history",
             "done_when": "the PR URL is in the report", "max_steps_without_change": 2 }),
     )["task"]
@@ -133,7 +133,7 @@ fn a_worker_that_researches_too_long_is_steered_once_and_its_supervisor_told() {
 
     let events = s
         .sup
-        .tool("comos_watch", json!({ "task": task, "timeout_s": 0 }));
+        .tool("fleetos_watch", json!({ "task": task, "timeout_s": 0 }));
     let stalled: Vec<&Value> = events["events"]
         .as_array()
         .expect("events")
@@ -159,15 +159,15 @@ fn a_worker_that_researches_too_long_is_steered_once_and_its_supervisor_told() {
     );
     // Steered once, never twice.
     assert_eq!(lines.matches("Stop researching").count(), 1, "{lines}");
-    s.sup.tool("comos_kill", json!({ "worker": s.worker }));
+    s.sup.tool("fleetos_kill", json!({ "worker": s.worker }));
 }
 
 #[test]
-fn a_json_result_is_stored_and_mailed_whole_and_a_long_text_is_read_with_comos_result() {
+fn a_json_result_is_stored_and_mailed_whole_and_a_long_text_is_read_with_fleetos_result() {
     let mut s = setup();
     let shape = "{prs:[url], commits:[sha], left_out:[str]}";
     let task = s.sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": s.worker, "prompt": "give json", "expects": "json", "shape": shape }),
     )["task"]
         .clone();
@@ -183,7 +183,7 @@ fn a_json_result_is_stored_and_mailed_whole_and_a_long_text_is_read_with_comos_r
 
     // Missing JSON: still done, and the mail says so.
     let task = s.sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": s.worker, "prompt": "bad-json please", "expects": "json" }),
     )["task"]
         .clone();
@@ -194,7 +194,7 @@ fn a_json_result_is_stored_and_mailed_whole_and_a_long_text_is_read_with_comos_r
 
     // A text past the mail's cut comes back whole.
     let task = s.sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": s.worker, "prompt": "long" }),
     )["task"]
         .clone();
@@ -203,16 +203,16 @@ fn a_json_result_is_stored_and_mailed_whole_and_a_long_text_is_read_with_comos_r
     mail_until(
         &mut s.sup,
         "the cut mail",
-        &format!("comos_result {}", task.as_str().expect("task id")),
+        &format!("fleetos_result {}", task.as_str().expect("task id")),
     );
-    s.sup.tool("comos_kill", json!({ "worker": s.worker }));
+    s.sup.tool("fleetos_kill", json!({ "worker": s.worker }));
 }
 
 #[test]
 fn a_report_waiting_on_a_background_job_ends_after_the_bound_and_stops_the_job() {
     let mut s = setup();
     let task = s.sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": s.worker, "prompt": "run background validation" }),
     )["task"]
         .clone();
@@ -230,10 +230,10 @@ fn a_report_waiting_on_a_background_job_ends_after_the_bound_and_stops_the_job()
     );
     let events = s
         .sup
-        .tool("comos_watch", json!({ "task": task, "timeout_s": 0 }));
+        .tool("fleetos_watch", json!({ "task": task, "timeout_s": 0 }));
     assert!(
         events.to_string().contains("waited 1s for background jobs"),
         "{events}"
     );
-    s.sup.tool("comos_kill", json!({ "worker": s.worker }));
+    s.sup.tool("fleetos_kill", json!({ "worker": s.worker }));
 }

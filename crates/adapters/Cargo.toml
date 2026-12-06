@@ -1,5 +1,5 @@
 [package]
-name = "comos-adapters"
+name = "fleetos-adapters"
 description = "Per-agent wake adapters: build each CLI's headless command and parse its output"
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-comos-proto.workspace = true
+fleetos-proto.workspace = true
 serde_json.workspace = true
 
 [lints]

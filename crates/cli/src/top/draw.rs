@@ -1,4 +1,4 @@
-//! Drawing `comos top`: a header card, the tree, graph or timeline card, the approval card, the
+//! Drawing `fleetos top`: a header card, the tree, graph or timeline card, the approval card, the
 //! detail card and a line of keys.
 
 use ratatui::Frame;
@@ -312,7 +312,7 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
         let pos = format!(" · {at} of {all}");
         let model = app.supervisor_model(supervisor).map(|m| cut(&m, MODEL_MAX));
         let full = if app.full(supervisor) { " · full" } else { "" };
-        let fixed = columns("ComOS ─ ")
+        let fixed = columns("FleetOS ─ ")
             + columns(" ─ focus: ")
             + columns(glyph)
             + 1
@@ -331,7 +331,7 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
             cut(&m, budget.saturating_sub(taken).max(8))
         });
         let mut pieces = vec![
-            (format!("ComOS ─ {host}"), bold()),
+            (format!("FleetOS ─ {host}"), bold()),
             (" ─ focus: ".to_owned(), bold()),
             (format!("{glyph} "), glyph_style),
             (name, bold()),
@@ -345,14 +345,14 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
         pieces.push((pos, bold()));
         pieces
     } else {
-        vec![(format!("ComOS ─ {host}"), bold())]
+        vec![(format!("FleetOS ─ {host}"), bold())]
     };
     let inside = card(buf, area, title, keys, dim());
     let width = usize::from(inside.width);
     let (live, waiting, tokens) = app.totals();
     let status = match &app.link {
         Link::Online => None,
-        Link::Connecting => Some(("connecting to comosd…".to_owned(), dim())),
+        Link::Connecting => Some(("connecting to fleetosd…".to_owned(), dim())),
         Link::Offline(why) => Some((
             format!("no daemon, retrying: {}", one_line(why)),
             Style::new().fg(Color::Red),
@@ -435,7 +435,7 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     }
     if app.tree.nodes.is_empty() && app.exited_count() > 0 {
         let text = format!(
-            "all exited: e shows {} · comos prune forgets them",
+            "all exited: e shows {} · fleetos prune forgets them",
             app.exited_count()
         );
         let text = line(vec![(text, dim())], inside.width.into());
@@ -444,13 +444,13 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     }
     if app.tree.nodes.is_empty() {
         let asks = format!(
-            "no workers yet: comos spawn --kind <kind> · k shows {} open asks",
+            "no workers yet: fleetos spawn --kind <kind> · k shows {} open asks",
             app.asks.len()
         );
         let text = match app.link {
             Link::Online if !app.asks.is_empty() => asks.as_str(),
-            Link::Online => "no workers yet: comos spawn --kind <kind>",
-            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+            Link::Online => "no workers yet: fleetos spawn --kind <kind>",
+            _ => "waiting for fleetosd (an agent session or `fleetos daemon` starts it)",
         };
         let text = line(vec![(text.into(), dim())], inside.width.into());
         put(buf, inside, 0, &text);
@@ -498,7 +498,7 @@ fn asks_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     if app.asks.is_empty() {
         let text = match app.link {
             Link::Online => "no open asks",
-            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+            _ => "waiting for fleetosd (an agent session or `fleetos daemon` starts it)",
         };
         put(buf, area, 0, &line(vec![(text.into(), dim())], width));
         return;
@@ -570,7 +570,7 @@ fn board_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     if app.tasks.is_empty() {
         let text = match app.link {
             Link::Online => "no tasks yet",
-            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+            _ => "waiting for fleetosd (an agent session or `fleetos daemon` starts it)",
         };
         put(buf, area, 0, &line(vec![(text.into(), dim())], width));
         return;
@@ -665,8 +665,8 @@ fn board_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
 fn stats_cards(app: &App) -> Vec<(String, Vec<String>)> {
     let Some(report) = &app.stats else {
         let why = match app.link {
-            Link::Online => "no stats from comosd (one from before `comos stats` has none)",
-            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+            Link::Online => "no stats from fleetosd (one from before `fleetos stats` has none)",
+            _ => "waiting for fleetosd (an agent session or `fleetos daemon` starts it)",
         };
         return vec![("stats".into(), vec![why.into()])];
     };
@@ -1523,15 +1523,15 @@ pub(super) mod tests {
         let mut workers = vec![
             spent(
                 running(
-                    worker("claude.comos.w1", "human", 0),
+                    worker("claude.fleetos.w1", "human", 0),
                     "task-lead-0001",
                     "busy",
                 ),
                 40_000,
             ),
-            spent(worker("pi.comos.w1", "claude.comos.w1", 1), 5_000),
+            spent(worker("pi.fleetos.w1", "claude.fleetos.w1", 1), 5_000),
             running(
-                worker("codex.comos.w1", "claude.comos.w1", 2),
+                worker("codex.fleetos.w1", "claude.fleetos.w1", 2),
                 "task-next-0002",
                 "awaiting_approval",
             ),
@@ -1559,13 +1559,13 @@ pub(super) mod tests {
             )
         };
         let events = vec![
-            spawned(1, "claude.comos.w1", 0),
-            spawned(2, "pi.comos.w1", 1),
-            spawned(3, "codex.comos.w1", 2),
+            spawned(1, "claude.fleetos.w1", 0),
+            spawned(2, "pi.fleetos.w1", 1),
+            spawned(3, "codex.fleetos.w1", 2),
             event(
                 4,
                 60,
-                "claude.comos.w1",
+                "claude.fleetos.w1",
                 "task-lead-0001",
                 "started",
                 Value::Null,
@@ -1573,7 +1573,7 @@ pub(super) mod tests {
             event(
                 5,
                 61,
-                "pi.comos.w1",
+                "pi.fleetos.w1",
                 "task-old-0000",
                 "started",
                 Value::Null,
@@ -1581,7 +1581,7 @@ pub(super) mod tests {
             event(
                 6,
                 90,
-                "pi.comos.w1",
+                "pi.fleetos.w1",
                 "task-old-0000",
                 "turn_ended",
                 json!({ "outcome": "cancelled", "usage": { "input_tokens": 5000, "output_tokens": 0, "cached_tokens": 0 } }),
@@ -1589,7 +1589,7 @@ pub(super) mod tests {
             event(
                 7,
                 600,
-                "codex.comos.w1",
+                "codex.fleetos.w1",
                 "task-next-0002",
                 "started",
                 Value::Null,
@@ -1597,7 +1597,7 @@ pub(super) mod tests {
             event(
                 8,
                 900,
-                "codex.comos.w1",
+                "codex.fleetos.w1",
                 "task-next-0002",
                 "approval_needed",
                 json!({ "request_id": "r1", "held_by_policy": "matched hold rule: git push", "tool": "Bash", "detail": "{\"command\":\"git push\"}" }),
@@ -1607,7 +1607,7 @@ pub(super) mod tests {
             event(
                 9,
                 62,
-                "claude.comos.w1",
+                "claude.fleetos.w1",
                 "task-lead-0001",
                 "tool",
                 json!({ "name": "Bash", "detail": "{\"command\":\"cargo test\"}" }),
@@ -1615,7 +1615,7 @@ pub(super) mod tests {
             event(
                 10,
                 63,
-                "claude.comos.w1",
+                "claude.fleetos.w1",
                 "task-lead-0001",
                 "tool",
                 json!({ "name": "Read", "detail": "{\"file_path\":\"/w/src/lib.rs\"}" }),
@@ -1628,13 +1628,13 @@ pub(super) mod tests {
                 limits: None,
                 stats: None,
                 peers: Vec::new(),
-                approvals: vec![approval("r1", "codex.comos.w1", "git push origin main")],
+                approvals: vec![approval("r1", "codex.fleetos.w1", "git push origin main")],
                 tasks: Some(vec![
-                    task("task-lead-0001", "claude.comos.w1", None, 59),
-                    task("task-old-0000", "pi.comos.w1", None, 60),
+                    task("task-lead-0001", "claude.fleetos.w1", None, 59),
+                    task("task-old-0000", "pi.fleetos.w1", None, 60),
                     task(
                         "task-next-0002",
-                        "codex.comos.w1",
+                        "codex.fleetos.w1",
                         Some("task-old-0000"),
                         91,
                     ),
@@ -1646,7 +1646,7 @@ pub(super) mod tests {
             },
             0,
         );
-        app.selected = Some(NodeId::Worker("claude.comos.w1".into()));
+        app.selected = Some(NodeId::Worker("claude.fleetos.w1".into()));
         app
     }
 
@@ -1657,12 +1657,12 @@ pub(super) mod tests {
         let check = event(
             11,
             1122,
-            "claude.comos.w1",
+            "claude.fleetos.w1",
             "task-lead-0001",
             "checking",
             json!({ "command": "cargo test" }),
         );
-        let history = app.history.get_mut("claude.comos.w1");
+        let history = app.history.get_mut("claude.fleetos.w1");
         history.expect("the lead's history").apply(&check);
         app
     }
@@ -1751,17 +1751,17 @@ pub(super) mod tests {
     fn the_tree_frame_has_every_card() {
         let app = scene();
         let frame = render(&app, 100, natural_height(&app, 100, now()));
-        has(&frame, "╭─ ComOS ─ mac ─");
+        has(&frame, "╭─ FleetOS ─ mac ─");
         has(&frame, "3 workers live · 1 waiting on you · 45.0k tokens");
         has(&frame, "╭─ tree · who supervises whom ─");
         has(&frame, "  ▾ • human");
-        has(&frame, "› └─ ▾ ✻ claude.comos.w1");
+        has(&frame, "› └─ ▾ ✻ claude.fleetos.w1");
         has(&frame, "● busy 19m00s");
-        has(&frame, "├─   π pi.comos.w1");
+        has(&frame, "├─   π pi.fleetos.w1");
         has(&frame, "○ idle");
         has(&frame, "⏸ waiting on you 5m00s");
-        has(&frame, "⇠ handed over from pi.comos.w1");
-        has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run ─");
+        has(&frame, "⇠ handed over from pi.fleetos.w1");
+        has(&frame, "╭─ ⏸ ◆ codex.fleetos.w1 wants to run ─");
         has(&frame, "held: matched hold rule: git push ─╮");
         has(&frame, "│ git push origin main");
         has(&frame, "a allow · d deny · n note │");
@@ -1777,9 +1777,9 @@ pub(super) mod tests {
                 .unwrap_or_else(|| panic!("no {model} beside {name} in\n{frame}"));
             columns(&row[..row.find(model).expect("model")])
         };
-        let at = column("✻ claude.comos.w1", "claude-sonnet-5-5  ● busy");
-        assert_eq!(column("π pi.comos.w1", "claude-haiku-5-5   ○ idle"), at);
-        assert_eq!(column("◆ codex.comos.w1", "default            ⏸ waiting"), at);
+        let at = column("✻ claude.fleetos.w1", "claude-sonnet-5-5  ● busy");
+        assert_eq!(column("π pi.fleetos.w1", "claude-haiku-5-5   ○ idle"), at);
+        assert_eq!(column("◆ codex.fleetos.w1", "default            ⏸ waiting"), at);
         assert!(!frame.contains("opencode-go"), "{frame}");
         // A frame of its natural height shows every event and no empty row.
         has(&frame, "10:00:00  spawned");
@@ -1829,10 +1829,10 @@ pub(super) mod tests {
         has(&frame, "1 waiting on you");
         has(&frame, "⏸ waiting on you 5m00s");
         has(&frame, "40.0k");
-        has(&frame, "⇠ handed over from pi.comos.w1");
+        has(&frame, "⇠ handed over from pi.fleetos.w1");
         has(&frame, "a allow · d deny · n note");
         has(&frame, "c cancel · h handover · q");
-        has(&frame, "claude-sonnet-…  ● busy 19m00s");
+        has(&frame, "claude-sonne…  ● busy 19m00s");
         for view in [View::Tree, View::Graph, View::Timeline] {
             let mut app = scene();
             app.view = view;
@@ -1914,7 +1914,7 @@ pub(super) mod tests {
         // Until the report is read, one card says so.
         let waiting = render(&app, 80, natural_height(&app, 80, now()));
         has(&waiting, "╭─ stats ─");
-        has(&waiting, "│ no stats from comosd");
+        has(&waiting, "│ no stats from fleetosd");
         app.stats = Some(crate::stats::tests::report());
         for width in [80, 100] {
             let frame = render(&app, width, natural_height(&app, width, now()));
@@ -1985,7 +1985,7 @@ pub(super) mod tests {
         app.held.insert("r1".into(), why);
         for width in [80, 100] {
             let frame = render(&app, width, 30);
-            has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run ─");
+            has(&frame, "╭─ ⏸ ◆ codex.fleetos.w1 wants to run ─");
             has(&frame, "held: matched hold rule:");
             has(&frame, "… ─╮");
         }
@@ -1996,15 +1996,15 @@ pub(super) mod tests {
         let mut app = scene();
         press(&mut app, KeyCode::Left, 0);
         let frame = render(&app, 100, 30);
-        has(&frame, "› └─ ▸ ✻ claude.comos.w1");
+        has(&frame, "› └─ ▸ ✻ claude.fleetos.w1");
         has(&frame, "⏸ 2 workers, 1 waiting · 45.0k");
-        assert!(!frame.contains("π pi.comos.w1  "), "{frame}");
+        assert!(!frame.contains("π pi.fleetos.w1  "), "{frame}");
         // The waiting child's request still shows.
-        has(&frame, "codex.comos.w1 wants to run");
+        has(&frame, "codex.fleetos.w1 wants to run");
 
         press(&mut app, KeyCode::Char('g'), 0);
         let frame = render(&app, 100, 30);
-        has(&frame, "╭› ✻ ▸ claude.comos.w1 ─");
+        has(&frame, "╭› ✻ ▸ claude.fleetos.w1 ─");
         has(&frame, "│ 2 workers, 1 waiting · 45.0k");
     }
 
@@ -2014,9 +2014,9 @@ pub(super) mod tests {
         app.view = View::Graph;
         let frame = render(&app, 100, natural_height(&app, 100, now()));
         has(&frame, "╭─ • human ─");
-        has(&frame, "╭› ✻ claude.comos.w1 ─");
-        has(&frame, "╭─ π pi.comos.w1 ─");
-        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "╭› ✻ claude.fleetos.w1 ─");
+        has(&frame, "╭─ π pi.fleetos.w1 ─");
+        has(&frame, "╭─ ◆ codex.fleetos.w1 ─");
         has(&frame, "│ ● busy 19m00s");
         has(&frame, "│ ⏸ waiting on you 5m00s");
         has(&frame, "│ █  5.0k");
@@ -2051,12 +2051,12 @@ pub(super) mod tests {
         has(&frame, "┈┈┈");
 
         // Too wide for the screen: the view follows the selection.
-        app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+        app.selected = Some(NodeId::Worker("codex.fleetos.w1".into()));
         let right = render(&app, 40, 30);
-        has(&right, "› ◆ codex.comos.w1");
-        assert!(!right.contains("π pi.comos.w1 ─"), "{right}");
-        app.selected = Some(NodeId::Worker("pi.comos.w1".into()));
-        has(&render(&app, 40, 30), "› π pi.comos.w1");
+        has(&right, "› ◆ codex.fleetos.w1");
+        assert!(!right.contains("π pi.fleetos.w1 ─"), "{right}");
+        app.selected = Some(NodeId::Worker("pi.fleetos.w1".into()));
+        has(&render(&app, 40, 30), "› π pi.fleetos.w1");
     }
 
     #[test]
@@ -2092,13 +2092,13 @@ pub(super) mod tests {
                 .to_owned()
         };
         // The window starts 10 minutes before any spawn, so every row starts blank.
-        let lead = row("claude.comos.w1");
-        assert!(lead.contains("claude.comos.w1       "), "{lead}");
+        let lead = row("claude.fleetos.w1");
+        assert!(lead.contains("claude.fleetos.w1       "), "{lead}");
         assert!(
             lead.contains('░') && lead.contains('█') && !lead.contains('▒'),
             "{lead}"
         );
-        let waiting = row("codex.comos.w1");
+        let waiting = row("codex.fleetos.w1");
         assert!(waiting.ends_with("▒▒ │"), "{waiting}");
         has(&frame, "-30m");
         has(&frame, "-15m");
@@ -2128,35 +2128,35 @@ pub(super) mod tests {
         press(&mut app, KeyCode::Char('o'), 10_000);
         has(
             &render(&app, 100, 30),
-            "deny codex.comos.w1, note (enter sends, esc): no▏",
+            "deny codex.fleetos.w1, note (enter sends, esc): no▏",
         );
         press(&mut app, KeyCode::Esc, 10_000);
         press(&mut app, KeyCode::Char('c'), 10_000);
         has(
             &render(&app, 100, 30),
-            "cancel task task-lead-0001 on claude.comos.w1? y/n",
+            "cancel task task-lead-0001 on claude.fleetos.w1? y/n",
         );
         has(
             &render(&app, 49, 30),
-            "cancel the task on claude.comos.w1? y/n",
+            "cancel the task on claude.fleetos.w1? y/n",
         );
 
         let mut app = App::new("mac".into(), time::UtcOffset::UTC);
-        app.link = Link::Offline("cannot reach comosd".into());
+        app.link = Link::Offline("cannot reach fleetosd".into());
         let frame = render(&app, 80, 20);
-        has(&frame, "no daemon, retrying: cannot reach comosd");
-        has(&frame, "waiting for comosd");
+        has(&frame, "no daemon, retrying: cannot reach fleetosd");
+        has(&frame, "waiting for fleetosd");
     }
 
     /// Codex asks for `command`; the selection is on the lead.
     fn asking(command: &str) -> App {
         let mut app = scene();
-        app.approvals = vec![approval("r1", "codex.comos.w1", command)];
+        app.approvals = vec![approval("r1", "codex.fleetos.w1", command)];
         app
     }
 
     /// Fits the approval card at 120 columns, not at 60.
-    const PUSH: &str = "git push --force-with-lease origin comos/claude.comos.w1:release";
+    const PUSH: &str = "git push --force-with-lease origin fleetos/claude.fleetos.w1:release";
 
     #[test]
     fn what_a_may_answer_follows_what_each_size_shows() {
@@ -2197,7 +2197,7 @@ pub(super) mod tests {
             for (view, wanted) in ["tree", "focus", "detail"].into_iter().zip(shown) {
                 for ((width, height), wanted) in SIZES.into_iter().zip(wanted) {
                     let mut app = asking(&command);
-                    app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+                    app.selected = Some(NodeId::Worker("codex.fleetos.w1".into()));
                     match view {
                         "focus" => {
                             press(&mut app, KeyCode::Char('f'), 0);
@@ -2228,12 +2228,12 @@ pub(super) mod tests {
                 "timeline" => View::Timeline,
                 _ => View::Tree,
             };
-            app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+            app.selected = Some(NodeId::Worker("codex.fleetos.w1".into()));
             if view == "focus" {
                 app.focus = Some("human".into());
             }
             if view == "inside" {
-                app.inside = Some(NodeId::Worker("codex.comos.w1".into()));
+                app.inside = Some(NodeId::Worker("codex.fleetos.w1".into()));
             }
             if view == "detail" {
                 app.reading = Some("r1".into());
@@ -2286,8 +2286,8 @@ pub(super) mod tests {
         has(&look(&mut app, 60, 30), "allow needs the whole command: press enter");
 
         press(&mut app, KeyCode::Enter, now());
-        let frame = look(&mut app, 60, 12);
-        has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run");
+        let frame = look(&mut app, 62, 12);
+        has(&frame, "╭─ ⏸ ◆ codex.fleetos.w1 wants to run");
         has(&frame, "│ echo start");
         has(&frame, "&& rm -r build");
         has(
@@ -2302,7 +2302,7 @@ pub(super) mod tests {
         let frame = look(&mut app, 60, 5);
         has(&frame, "more lines");
         assert_eq!(press(&mut app, KeyCode::Char('a'), now()), None);
-        has(&look(&mut app, 60, 5), "too big to allow here: run comos approve");
+        has(&look(&mut app, 60, 5), "too big to allow here: run fleetos approve");
         look(&mut app, 100, 12);
         assert!(press(&mut app, KeyCode::Char('a'), now()).is_some());
     }
@@ -2310,7 +2310,7 @@ pub(super) mod tests {
     #[test]
     fn worker_text_cannot_drive_the_terminal() {
         let mut app = scene();
-        app.approvals = vec![approval("r1", "codex.comos.w1", "echo \u{1b}[2J\u{7}done")];
+        app.approvals = vec![approval("r1", "codex.fleetos.w1", "echo \u{1b}[2J\u{7}done")];
         let frame = render(&app, 100, 30);
         assert!(!frame.contains(['\u{1b}', '\u{7}']), "{frame}");
     }

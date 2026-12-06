@@ -1,5 +1,5 @@
-//! `comos update`: runs `install.sh` and restarts `comosd` safely.
-//! Real daemon, real shell scripts, temp COMOS_HOME, no mocks.
+//! `fleetos update`: runs `install.sh` and restarts `fleetosd` safely.
+//! Real daemon, real shell scripts, temp FLEETOS_HOME, no mocks.
 
 mod common;
 
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::json;
 
 use common::DaemonGuard;
@@ -19,26 +19,26 @@ fn write_script(path: &Path, body: &str) {
 }
 
 fn read_pid(home: &Path) -> u32 {
-    std::fs::read_to_string(home.join("comosd.lock"))
-        .expect("read comosd.lock")
+    std::fs::read_to_string(home.join("fleetosd.lock"))
+        .expect("read fleetosd.lock")
         .trim()
         .parse()
         .expect("parse daemon pid")
 }
 
 fn run_update(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_comos"))
+    Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .arg("update")
         .args(args)
-        .env("COMOS_HOME", home)
+        .env("FLEETOS_HOME", home)
         .output()
-        .expect("run comos update")
+        .expect("run fleetos update")
 }
 
 /// A claude-protocol worker script that finishes initialization and never ends a turn.
 const STUCK_WORKER: &str = r#"#!/bin/sh
 read -r init || exit 0
-printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 while read -r _line; do
     :
 done
@@ -89,8 +89,8 @@ fn update_runs_install_script_and_restarts_daemon() {
     // Start a real daemon and run update again.
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let pid_before = read_pid(&home);
 
@@ -149,8 +149,8 @@ fn update_blocks_restart_while_worker_busy_unless_forced() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths);
     let pid_before = read_pid(&home);
@@ -254,8 +254,8 @@ fn update_exits_nonzero_and_keeps_daemon_when_install_fails() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let pid_before = read_pid(&home);
 

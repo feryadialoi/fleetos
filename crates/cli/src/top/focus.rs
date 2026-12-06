@@ -1,4 +1,4 @@
-//! Drawing `comos top` focused on one supervisor: the header, its subtree as one graph (the
+//! Drawing `fleetos top` focused on one supervisor: the header, its subtree as one graph (the
 //! supervisor, its workers, and the agents they asked), a panel on the selected node, and the
 //! line of keys.
 
@@ -490,7 +490,7 @@ pub(super) mod tests {
     /// and a second supervisor with one worker.
     pub(in crate::top) fn two_supervisors() -> App {
         let mut app = scene();
-        app.workers[0].branch = Some("comos/claude.comos.w1".into());
+        app.workers[0].branch = Some("fleetos/claude.fleetos.w1".into());
         let mut workers = app.workers.clone();
         workers.push(running(
             worker("agy.site.w1", "claude.site.1", 3),
@@ -503,7 +503,7 @@ pub(super) mod tests {
             let mut check = event(
                 seq,
                 1000,
-                "claude.comos.w1",
+                "claude.fleetos.w1",
                 "task-lead-0001",
                 "check",
                 json!({ "passed": passed, "output": output }),
@@ -529,11 +529,11 @@ pub(super) mod tests {
                 tasks: Some(tasks),
                 events: vec![check(20, false, "running 3 tests\n1 test failed")],
                 tools: vec![
-                    tool(11, 950, "claude.comos.w1", "task-lead-0001", "cargo build"),
+                    tool(11, 950, "claude.fleetos.w1", "task-lead-0001", "cargo build"),
                     tool(
                         21,
                         1100,
-                        "claude.comos.w1",
+                        "claude.fleetos.w1",
                         "task-lead-0001",
                         "cargo clippy",
                     ),
@@ -544,7 +544,7 @@ pub(super) mod tests {
             },
             0,
         );
-        app.selected = Some(NodeId::Worker("claude.comos.w1".into()));
+        app.selected = Some(NodeId::Worker("claude.fleetos.w1".into()));
         press(&mut app, KeyCode::Char('f'), 0);
         app
     }
@@ -560,7 +560,7 @@ pub(super) mod tests {
         app.asks = vec![
             AskRow {
                 id: "a2".into(),
-                from: "claude.comos.w1".into(),
+                from: "claude.fleetos.w1".into(),
                 to: "codex@@vps".into(),
                 state: "delivered".into(),
                 text: "Check the build".into(),
@@ -590,28 +590,28 @@ pub(super) mod tests {
     fn the_focused_frame_is_one_graph_with_a_panel_on_the_selection() {
         let mut app = with_asks();
         let frame = whole(&app, 200);
-        has(&frame, "╭─ ComOS ─ mac ─ focus: • human · 1 of 2 ─");
+        has(&frame, "╭─ FleetOS ─ mac ─ focus: • human · 1 of 2 ─");
         has(&frame, "3 workers live · 1 waiting on you · 45.0k tokens");
         has(&frame, "╭─ focus · ▼ supervises  ▽ asked ─");
         // The supervisor at the top, the selected worker under it, its workers and the agent
         // it asked under that.
         has(&frame, "╭─ • human ─");
-        has(&frame, "╭› ✻ claude.comos.w1 ─");
+        has(&frame, "╭› ✻ claude.fleetos.w1 ─");
         has(&frame, "│ Bash cargo clippy ");
-        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "╭─ ◆ codex.fleetos.w1 ─");
         has(&frame, "│ git push origin main ");
         has(&frame, "╭─ • codex@@vps ─");
         has(&frame, "│ asked · delivered 20s");
-        has(&frame, "│ by claude.comos.w1");
+        has(&frame, "│ by claude.fleetos.w1");
         let rows: Vec<&str> = frame.lines().collect();
-        let lead = rows.iter().position(|l| l.contains("╭› ✻ claude.comos.w1")).expect("lead");
+        let lead = rows.iter().position(|l| l.contains("╭› ✻ claude.fleetos.w1")).expect("lead");
         let asked = rows.iter().position(|l| l.contains("• codex@@vps")).expect("asked");
         assert!(lead < asked, "{frame}");
         assert!(rows[asked - 1].contains('▽'), "{frame}");
         // The panel: the selected worker in full, and its recent events.
-        has(&frame, "╭─ ✻ claude.comos.w1 ─");
+        has(&frame, "╭─ ✻ claude.fleetos.w1 ─");
         has(&frame, "│ now Bash cargo clippy");
-        has(&frame, "│ 40.0k · comos/claude.comos.w1");
+        has(&frame, "│ 40.0k · fleetos/claude.fleetos.w1");
         has(&frame, "│ recent");
         has(&frame, "│ 10:18:20 tool Bash cargo clippy");
         // An event from before the model changed names the model it ran.
@@ -658,7 +658,7 @@ pub(super) mod tests {
         let graph_end = rows.iter().rposition(|l| l.starts_with("╰─")).expect("cards");
         let panel = rows
             .iter()
-            .position(|l| l.starts_with("╭─ ✻ claude.comos.w1 ─"))
+            .position(|l| l.starts_with("╭─ ✻ claude.fleetos.w1 ─"))
             .expect("panel");
         assert!(panel > 4 && panel <= graph_end, "{frame}");
         has(&frame, "│ check cargo test --workspace · failed: 1 test failed");
@@ -669,9 +669,9 @@ pub(super) mod tests {
         let mut app = with_asks();
         press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Right, 0);
-        assert_eq!(app.selected, Some(NodeId::Worker("codex.comos.w1".into())));
+        assert_eq!(app.selected, Some(NodeId::Worker("codex.fleetos.w1".into())));
         let frame = draw::tests::look(&mut app, 120, 40);
-        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "╭─ ◆ codex.fleetos.w1 ─");
         has(&frame, "│ held: matched hold rule: git push");
         let answer = press(&mut app, KeyCode::Char('a'), 10_000);
         assert!(
@@ -688,7 +688,7 @@ pub(super) mod tests {
         has(&frame, "focus: ✻ claude.site.1 · unknown · 2 of 2");
         has(&frame, "╭› ▲ agy.site.w1 ─");
         has(&frame, "│ now Bash npm run deploy");
-        assert!(!frame.contains("comos.w1"), "{frame}");
+        assert!(!frame.contains("fleetos.w1"), "{frame}");
         press(&mut app, KeyCode::Esc, 0);
         let frame = whole(&app, 120);
         has(&frame, "╭─ tree · who supervises whom ─");

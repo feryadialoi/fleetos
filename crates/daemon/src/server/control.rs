@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
-use comos_proto::{BudgetWindow, Limits, Permissions};
-use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
+use fleetos_proto::{BudgetWindow, Limits, Permissions};
+use fleetos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -36,7 +36,7 @@ pub(super) struct WorkerSlot {
     check: Option<oneshot::Sender<()>>,
     /// Public approval id -> the open request.
     approvals: HashMap<String, Approval>,
-    /// Who is above it, as [`comos_store::Worker::lineage`].
+    /// Who is above it, as [`fleetos_store::Worker::lineage`].
     lineage: Vec<String>,
     /// The tier and model asked for at spawn, for a successor of the same kind.
     choice: ModelChoice,
@@ -247,7 +247,7 @@ pub(super) struct WorkerInfo {
     mcp_notes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
-    /// Stopped by `kill`, itself or as one under what was killed: `comos top` does not show it.
+    /// Stopped by `kill`, itself or as one under what was killed: `fleetos top` does not show it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     killed: bool,
 }
@@ -285,7 +285,7 @@ impl Default for Mode {
 
 /// The mode a task runs under, resolved in one place: the task's policy and hold when it has
 /// them, else the worker's.
-fn effective_mode(worker: Mode, task: Option<&comos_store::Task>) -> Mode {
+fn effective_mode(worker: Mode, task: Option<&fleetos_store::Task>) -> Mode {
     let permissions = task
         .and_then(|t| t.policy.as_deref())
         .and_then(|p| p.parse().ok())
@@ -326,7 +326,7 @@ fn approval_verdict(
         Permissions::Auto => {
             if mode.hold
                 && let Some(why) = policy::held(tool, full, hold)
-                    .or_else(|| policy::touches_real_comos(tool, full))
+                    .or_else(|| policy::touches_real_fleetos(tool, full))
             {
                 return Verdict::Ask(Some(why));
             }
@@ -353,7 +353,7 @@ fn refused(reason: &str, why: String) -> RpcError {
 }
 
 /// The lineage of a row older than the column, from the stored rows above it.
-fn stored_lineage(row: &comos_store::Worker, rows: &[comos_store::Worker]) -> Vec<String> {
+fn stored_lineage(row: &fleetos_store::Worker, rows: &[fleetos_store::Worker]) -> Vec<String> {
     let mut lineage = vec![row.supervisor.clone()];
     while let Some(above) = rows.iter().find(|r| r.name == lineage[0]) {
         if !above.lineage.is_empty() {
@@ -466,7 +466,7 @@ fn paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error
 
 /// The allowed paths of a dispatch, each absolute (or under `~`), and none of them the whole
 /// disk or the home directory, which would leave the policy nothing to hold.
-fn allow_paths(read: &[String], write: &[String]) -> Result<comos_store::AllowPaths, RpcError> {
+fn allow_paths(read: &[String], write: &[String]) -> Result<fleetos_store::AllowPaths, RpcError> {
     let clean = |paths: &[String]| -> Result<Vec<String>, RpcError> {
         paths
             .iter()
@@ -487,7 +487,7 @@ fn allow_paths(read: &[String], write: &[String]) -> Result<comos_store::AllowPa
             })
             .collect()
     };
-    Ok(comos_store::AllowPaths {
+    Ok(fleetos_store::AllowPaths {
         read: clean(read)?,
         write: clean(write)?,
     })
@@ -566,7 +566,7 @@ pub(super) struct HandoverParams {
 
 /// What a handover does once the old task has ended.
 struct Handover {
-    old: comos_store::Task,
+    old: fleetos_store::Task,
     old_cwd: String,
     /// Tell the old worker's slot apart from a later one under the same name.
     old_commands: mpsc::UnboundedSender<Command>,
@@ -639,10 +639,10 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
     };
     // Where the whole text is: the task's events and result, or the worker's events.
     let whole = match task {
-        // A final text is read whole with comos_result (DESIGN.md 16.14).
-        Some(id) if kind == "turn_ended" => format!("comos_result {id}"),
-        Some(id) => format!("comos_watch {id}"),
-        None => format!("comos events --worker {worker}"),
+        // A final text is read whole with fleetos_result (DESIGN.md 16.14).
+        Some(id) if kind == "turn_ended" => format!("fleetos_result {id}"),
+        Some(id) => format!("fleetos_watch {id}"),
+        None => format!("fleetos events --worker {worker}"),
     };
     // `long` between `before` and `after`, cut to what the other two leave of the cap.
     let fit = |before: String, long: &str, after: String| {
@@ -678,9 +678,9 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
             let sup = field("supervisor");
             let human_sup = sup == HUMAN || sup.starts_with("human@");
             let answer = if field("approvals") == HUMAN || human_sup {
-                "Only the human can answer it, with `comos approve` on the CLI.".to_owned()
+                "Only the human can answer it, with `fleetos approve` on the CLI.".to_owned()
             } else {
-                format!("Answer with comos_approve: request_id {id}, allow true or false.")
+                format!("Answer with fleetos_approve: request_id {id}, allow true or false.")
             };
             let held = match data["held_by_policy"].as_str() {
                 Some(why) => format!(
@@ -705,7 +705,7 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
 }
 
 /// Replace the prompt in a `dispatched` event's data with its length, `prompt_chars`.
-fn shorten_prompt(event: &mut comos_store::TaskEvent) {
+fn shorten_prompt(event: &mut fleetos_store::TaskEvent) {
     if event.kind != "dispatched" {
         return;
     }
@@ -766,15 +766,15 @@ fn outcome_state(o: Outcome) -> &'static str {
     }
 }
 
-/// The project a worker in `cwd` belongs to: the folder's name, or for a ComOS worktree
-/// (`<repo>/.comos/worktrees/<worker>`) the repo's, so a worker started there (a handover) is
+/// The project a worker in `cwd` belongs to: the folder's name, or for a FleetOS worktree
+/// (`<repo>/.fleetos/worktrees/<worker>`) the repo's, so a worker started there (a handover) is
 /// named after the project, not after the worker whose worktree it is.
 fn project_of(cwd: &str) -> String {
     let path = std::path::Path::new(cwd);
     let base = cwd
-        .find("/.comos/worktrees/")
+        .find("/.fleetos/worktrees/")
         .map_or(path, |i| std::path::Path::new(&cwd[..i]));
-    comos_store::clean_project(
+    fleetos_store::clean_project(
         base.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .as_deref()
@@ -809,10 +809,10 @@ fn repo_root(cwd: &str) -> Result<String, RpcError> {
 /// Where a worker's worktree goes, and its branch.
 fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
     let path = std::path::Path::new(root)
-        .join(".comos")
+        .join(".fleetos")
         .join("worktrees")
         .join(worker);
-    (path, format!("comos/{worker}"))
+    (path, format!("fleetos/{worker}"))
 }
 
 /// Take away the worktree and branch a spawn made for a worker that never started. Neither is
@@ -838,7 +838,7 @@ fn remove_worktree(root: &str, worker: &str) {
             Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
             Err(e) => e.to_string(),
         };
-        eprintln!("comosd: could not clean up after the failed spawn of {worker}: {failed}");
+        eprintln!("fleetosd: could not clean up after the failed spawn of {worker}: {failed}");
     }
 }
 
@@ -939,7 +939,7 @@ fn owner_conflict(
     worker: &str,
     repo: Option<&str>,
     pr: &str,
-    open: &[comos_store::Task],
+    open: &[fleetos_store::Task],
 ) -> Option<String> {
     open.iter()
         .filter(|t| t.worker != worker)
@@ -1038,7 +1038,7 @@ fn create_worktree(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
     if let Some(spawner) = spawner {
-        git.env("COMOS_WORKER", spawner).env("COMOS_MANAGED", "1");
+        git.env("FLEETOS_WORKER", spawner).env("FLEETOS_MANAGED", "1");
     }
     let output = git
         .output()
@@ -1107,7 +1107,7 @@ impl Daemon {
             .store()
             .add_event(task, worker, kind, &data, model, now);
         if let Err(e) = added {
-            eprintln!("comosd: could not record {kind} for {worker}: {e}");
+            eprintln!("fleetosd: could not record {kind} for {worker}: {e}");
         }
         self.measure_event(task, worker, kind, &data, now);
         self.report(task, worker, kind, &data);
@@ -1203,10 +1203,10 @@ impl Daemon {
             // Timing out drops `run`, which kills the child (kill_on_drop).
             match tokio::time::timeout(NOTIFY_WALL, run).await {
                 Ok(Ok(status)) if status.success() => {}
-                Ok(Ok(status)) => eprintln!("comosd: notify command {program}: {status}"),
-                Ok(Err(e)) => eprintln!("comosd: notify command {program}: {e}"),
+                Ok(Ok(status)) => eprintln!("fleetosd: notify command {program}: {status}"),
+                Ok(Err(e)) => eprintln!("fleetosd: notify command {program}: {e}"),
                 Err(_) => eprintln!(
-                    "comosd: notify command {program}: killed after {}s",
+                    "fleetosd: notify command {program}: killed after {}s",
                     NOTIFY_WALL.as_secs()
                 ),
             }
@@ -1239,8 +1239,8 @@ impl Daemon {
 
     /// The endpoint making the call, or `None` when there is none here: for the human at the
     /// CLI, for a caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), and
-    /// for a worker without `comos mcp`.
-    fn actor(&self, caller: &str) -> Result<Option<comos_store::Endpoint>, RpcError> {
+    /// for a worker without `fleetos mcp`.
+    fn actor(&self, caller: &str) -> Result<Option<fleetos_store::Endpoint>, RpcError> {
         if caller == HUMAN || caller.contains('@') {
             return Ok(None);
         }
@@ -1305,7 +1305,7 @@ impl Daemon {
         targets.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.name.cmp(&b.name)));
         for t in targets.iter().filter(|t| t.name != name) {
             if let Err(e) = self.store().delete_worker(&t.name) {
-                eprintln!("comosd: could not forget worker {}: {e}", t.name);
+                eprintln!("fleetosd: could not forget worker {}: {e}", t.name);
             }
             if t.kill.is_some() {
                 let data = json!({ "by": by, "under": name });
@@ -1350,7 +1350,7 @@ impl Daemon {
         }
     }
 
-    fn task_row(&self, id: Uuid) -> Result<comos_store::Task, RpcError> {
+    fn task_row(&self, id: Uuid) -> Result<fleetos_store::Task, RpcError> {
         self.store()
             .task(id)
             .map_err(store_err)?
@@ -1417,7 +1417,7 @@ impl Daemon {
         }
         if kind == AgentKind::Pi && mode.permissions != Permissions::Bypass {
             notes.push(format!(
-                "{}: pi never asks for permission, so no request reaches ComOS: the policy and \
+                "{}: pi never asks for permission, so no request reaches FleetOS: the policy and \
                  its hold rules cannot stop a pi worker's tool calls",
                 mode.permissions.as_str()
             ));
@@ -1426,7 +1426,7 @@ impl Daemon {
             let never_asks = kind == AgentKind::Pi;
             notes.push(format!(
                 "bypass: the worker runs with {kind}'s own permission bypass: its tool calls run \
-                 unattended and ComOS keeps no audit of them{}.",
+                 unattended and FleetOS keeps no audit of them{}.",
                 if never_asks {
                     format!(" ({kind} never asks for permission anyway)")
                 } else {
@@ -1487,7 +1487,7 @@ impl Daemon {
                 break name;
             }
         };
-        let row = comos_store::Worker {
+        let row = fleetos_store::Worker {
             name: name.clone(),
             kind,
             project,
@@ -1607,7 +1607,7 @@ impl Daemon {
     /// worktree in `root` if there is one, persist it, launch it.
     fn start_reserved(
         self: &Arc<Self>,
-        mut row: comos_store::Worker,
+        mut row: fleetos_store::Worker,
         root: Option<&str>,
         base: Option<&str>,
         choice: ModelChoice,
@@ -1639,7 +1639,7 @@ impl Daemon {
         started
     }
 
-    pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
+    pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<fleetos_store::Worker>) {
         // Restored workers had their place already, so no limit is checked.
         let mut lost = Vec::new();
         for mut row in rows.clone() {
@@ -1649,7 +1649,7 @@ impl Daemon {
             if row.lineage.is_empty() {
                 row.lineage = stored_lineage(&row, &rows);
                 if let Err(e) = self.store().set_worker_lineage(&row.name, &row.lineage) {
-                    eprintln!("comosd: could not store the lineage of {}: {e}", row.name);
+                    eprintln!("fleetosd: could not store the lineage of {}: {e}", row.name);
                 }
             }
             // The tier is not stored; the model the worker ran, or was asked to, is.
@@ -1667,24 +1667,24 @@ impl Daemon {
                     self.resumed_notice(&row)
                 }
                 Err(e) => {
-                    eprintln!("comosd: could not restore worker {}: {e:?}", row.name);
+                    eprintln!("fleetosd: could not restore worker {}: {e:?}", row.name);
                     lost.push(row.name);
                 }
             }
         }
         // Once all are up: the workers under one that did not come back have no supervisor.
         for name in lost {
-            self.stop_tree(&name, "comosd");
+            self.stop_tree(&name, "fleetosd");
         }
     }
 
     /// What the stored tasks of a worker say it has used. Only its own: an earlier worker of
     /// the same name had its tasks before this one started.
-    fn stored_usage(&self, row: &comos_store::Worker) -> Option<Usage> {
+    fn stored_usage(&self, row: &fleetos_store::Worker) -> Option<Usage> {
         let tasks = self
             .store()
             .tasks_with_usage(&row.name)
-            .inspect_err(|e| eprintln!("comosd: could not read the usage of {}: {e}", row.name))
+            .inspect_err(|e| eprintln!("fleetosd: could not read the usage of {}: {e}", row.name))
             .unwrap_or_default();
         let mut sum = None;
         for task in tasks.iter().filter(|t| t.created_at >= row.started_at) {
@@ -1702,7 +1702,7 @@ impl Daemon {
     }
 
     /// Tell the supervisor its worker came back after a daemon restart, here or over the mesh.
-    fn resumed_notice(self: &Arc<Self>, row: &comos_store::Worker) {
+    fn resumed_notice(self: &Arc<Self>, row: &fleetos_store::Worker) {
         let endpoint = |name: &str| Address::Endpoint {
             name: name.to_owned(),
             host: None,
@@ -1717,7 +1717,7 @@ impl Daemon {
         self.mail_supervisor(&row.supervisor, env);
     }
 
-    pub(super) fn restore_queued(self: &Arc<Self>, tasks: Vec<comos_store::Task>) {
+    pub(super) fn restore_queued(self: &Arc<Self>, tasks: Vec<fleetos_store::Task>) {
         let mut names = std::collections::HashSet::new();
         let mut workers = self.workers();
         for task in tasks {
@@ -1736,11 +1736,11 @@ impl Daemon {
     /// Run the worker process for a persisted row: a new worker, or one resumed after a restart.
     fn launch_worker(
         self: &Arc<Self>,
-        row: &comos_store::Worker,
+        row: &fleetos_store::Worker,
         resume: Option<String>,
         choice: ModelChoice,
     ) -> Result<WorkerInfo, RpcError> {
-        // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
+        // agy and opencode take MCP servers per ACP session; pi needs fleetos in its own config.
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
         let var = |name: &str| std::env::var_os(name);
@@ -1766,13 +1766,13 @@ impl Daemon {
             mcp: attach.then(|| Mcp {
                 exe: self.exe.clone(),
                 env: vec![
-                    ("COMOS_HOME".into(), self.home.display().to_string()),
-                    ("COMOS_ENDPOINT".into(), row.name.clone()),
-                    ("COMOS_HOPS".into(), "1".into()),
+                    ("FLEETOS_HOME".into(), self.home.display().to_string()),
+                    ("FLEETOS_ENDPOINT".into(), row.name.clone()),
+                    ("FLEETOS_HOPS".into(), "1".into()),
                 ],
             }),
         };
-        let handle = comos_workers::spawn(&spec).map_err(|e| {
+        let handle = fleetos_workers::spawn(&spec).map_err(|e| {
             RpcError::app(
                 "spawn_failed",
                 format!("cannot start {}: {e}", spec.program),
@@ -1832,10 +1832,10 @@ impl Daemon {
         let orphaned = workers.orphaned(&row.lineage);
         drop(workers);
         self.note_activity();
-        eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
+        eprintln!("fleetosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
         if orphaned {
-            self.stop_tree(&row.name, "comosd");
+            self.stop_tree(&row.name, "fleetosd");
             self.store().delete_worker(&row.name).map_err(store_err)?;
         }
         if !missing.is_empty() {
@@ -1874,7 +1874,7 @@ impl Daemon {
                 if let Some(model) = &model
                     && let Err(e) = self.store().worker_model(name, model)
                 {
-                    eprintln!("comosd: could not store the model of {name}: {e}");
+                    eprintln!("fleetosd: could not store the model of {name}: {e}");
                 }
                 self.event(
                     None,
@@ -2042,13 +2042,13 @@ impl Daemon {
                 if let Some(u) = &usage
                     && let Err(e) = self.store().set_task_usage(task, &json!(u), (self.clock)())
                 {
-                    eprintln!("comosd: could not store the usage of {task}: {e}");
+                    eprintln!("fleetosd: could not store the usage of {task}: {e}");
                 }
                 // The turn a wrap-up ended: its final text is the handoff note (DESIGN.md 9.7).
                 if wrapped {
                     outcome = Outcome::Cancelled;
                     if let Err(e) = self.store().set_task_handoff(task, &text) {
-                        eprintln!("comosd: could not store the handoff of {task}: {e}");
+                        eprintln!("fleetosd: could not store the handoff of {task}: {e}");
                     }
                 }
                 // A failure of the API or the network for a moment: the same session tries
@@ -2073,7 +2073,7 @@ impl Daemon {
             Event::Exited { code, stderr } => {
                 let exiting = self.mark_exited(name);
                 // However it ended, the workers under it have lost their supervisor.
-                self.stop_tree(name, "comosd");
+                self.stop_tree(name, "fleetosd");
                 self.record_exit(name, exiting, code, &stderr);
             }
         }
@@ -2145,7 +2145,7 @@ impl Daemon {
                 json!({ "outcome": "failed", "text": why }),
             );
         }
-        eprintln!("comosd: {why}");
+        eprintln!("fleetosd: {why}");
         // It may hold tokens, and the next start writes it again.
         let file = Paths::new(&self.home).worker_mcp(name);
         let _ = std::fs::remove_file(&file);
@@ -2186,7 +2186,7 @@ impl Daemon {
             None => self.store().insert(&env, name).map(drop).map_err(store_err),
         };
         if let Err(e) = sent {
-            eprintln!("comosd: could not mail {supervisor}: {}", e.message);
+            eprintln!("fleetosd: could not mail {supervisor}: {}", e.message);
         }
         self.notify.notify_waiters();
     }
@@ -2280,7 +2280,7 @@ impl Daemon {
             data["expects"] = json!("json");
             if let Some(value) = result::last_json_object(&text) {
                 if let Err(e) = self.store().set_task_result_json(task, &value) {
-                    eprintln!("comosd: could not store the result_json of {task}: {e}");
+                    eprintln!("fleetosd: could not store the result_json of {task}: {e}");
                 }
                 data["result_json"] = value;
             }
@@ -2612,7 +2612,7 @@ impl Daemon {
         };
         let (root, cwd, branch) = root;
         self.check_budget(&root)?;
-        let owner = comos_store::Owner {
+        let owner = fleetos_store::Owner {
             repo: git_remote_url(&cwd),
             branch: branch.or_else(|| git_branch(&cwd)),
             pr: p
@@ -2628,7 +2628,7 @@ impl Daemon {
             .as_deref()
             .and_then(|pr| self.ownership_warning(&p.worker, owner.repo.as_deref(), pr));
         let now = OffsetDateTime::now_utc();
-        let task = comos_store::Task {
+        let task = fleetos_store::Task {
             id: Uuid::now_v7(),
             worker: p.worker.clone(),
             supervisor: p.caller.clone(),
@@ -2711,7 +2711,7 @@ impl Daemon {
     }
 
     /// Store a new task of a worker under the root supervisor `root`.
-    fn insert_task(&self, task: &comos_store::Task, root: &str) -> Result<(), RpcError> {
+    fn insert_task(&self, task: &fleetos_store::Task, root: &str) -> Result<(), RpcError> {
         let store = self.store();
         store.insert_task(task).map_err(store_err)?;
         store.set_task_root(task.id, root).map_err(store_err)
@@ -2826,7 +2826,7 @@ impl Daemon {
     /// Make each event's `model` what a reader shows: the one stored with it, null for none.
     /// A row older than the column gets the model of the live worker of its name, else of the
     /// stored row.
-    fn resolve_models(&self, events: &mut [comos_store::TaskEvent]) -> Result<(), RpcError> {
+    fn resolve_models(&self, events: &mut [fleetos_store::TaskEvent]) -> Result<(), RpcError> {
         if events.iter().any(|e| e.model.is_none()) {
             let mut models: HashMap<String, Option<String>> = self
                 .workers()
@@ -2872,7 +2872,7 @@ impl Daemon {
         let commands = self.controlled(&task.worker, &p.caller)?;
         let kind = self.workers().get(&task.worker).map(|w| w.info.kind);
         let _ = commands.send(Command::Steer(p.text.clone()));
-        let how = if kind.is_some_and(comos_workers::native_steer) {
+        let how = if kind.is_some_and(fleetos_workers::native_steer) {
             "in place"
         } else {
             "by interrupt"
@@ -2911,7 +2911,7 @@ impl Daemon {
         if row.approvals == HUMAN && p.caller != HUMAN {
             return Err(RpcError::app(
                 "human_only",
-                "this task's approvals go to the human: `comos approve` on the CLI",
+                "this task's approvals go to the human: `fleetos approve` on the CLI",
             ));
         }
         if let Some(w) = self.workers().get_mut(&worker) {
@@ -3028,13 +3028,13 @@ impl Daemon {
                 "turn_ended",
                 json!({ "outcome": "failed", "text": why }),
             );
-            d.stop_tree(&worker, "comosd");
+            d.stop_tree(&worker, "fleetosd");
         });
     }
 
     fn wrap_up(
         self: &Arc<Self>,
-        task: &comos_store::Task,
+        task: &fleetos_store::Task,
         by: &str,
         commands: mpsc::UnboundedSender<Command>,
     ) {
@@ -3153,7 +3153,7 @@ impl Daemon {
         };
         let now = OffsetDateTime::now_utc();
         // The row exists from now on; its prompt is completed when the old task has ended.
-        let next = comos_store::Task {
+        let next = fleetos_store::Task {
             id: Uuid::now_v7(),
             worker: worker.clone(),
             supervisor,
@@ -3201,7 +3201,7 @@ impl Daemon {
     }
 
     /// The task once it has finished.
-    async fn finished_task(&self, id: Uuid) -> Result<comos_store::Task, RpcError> {
+    async fn finished_task(&self, id: Uuid) -> Result<fleetos_store::Task, RpcError> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -3219,7 +3219,7 @@ impl Daemon {
         let old = match self.finished_task(h.old.id).await {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("comosd: handover of {}: {}", h.old.id, e.message);
+                eprintln!("fleetosd: handover of {}: {}", h.old.id, e.message);
                 return;
             }
         };
@@ -3334,7 +3334,7 @@ impl Daemon {
     fn exited_below(
         &self,
         caller: &str,
-        rows: &[comos_store::Worker],
+        rows: &[fleetos_store::Worker],
     ) -> Vec<(String, OffsetDateTime)> {
         let workers = self.workers();
         let below = |name: &str, lineage: &[String]| {
@@ -3440,9 +3440,9 @@ mod tests {
     }
     use super::*;
 
-    fn owned(worker: &str, repo: &str, pr: &str, role: Option<&str>) -> comos_store::Task {
+    fn owned(worker: &str, repo: &str, pr: &str, role: Option<&str>) -> fleetos_store::Task {
         let now = OffsetDateTime::now_utc();
-        comos_store::Task {
+        fleetos_store::Task {
             id: Uuid::now_v7(),
             worker: worker.into(),
             supervisor: HUMAN.into(),
@@ -3462,7 +3462,7 @@ mod tests {
             max_steps: None,
             result_json: None,
             hold: None,
-            owner: comos_store::Owner {
+            owner: fleetos_store::Owner {
                 repo: Some(repo.into()),
                 branch: None,
                 pr: Some(pr.into()),
@@ -3535,7 +3535,7 @@ mod tests {
             wake_slots: Semaphore::new(1),
             cfg,
             home: paths.home.clone(),
-            exe: "comos".into(),
+            exe: "fleetos".into(),
             wakes_per_thread: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
             workers: Mutex::default(),
@@ -3691,7 +3691,7 @@ mod tests {
         let mut worker = slot("claude.p.w1", "m", current, queued);
         worker.info.root = "claude.home.1".into();
         d.workers().insert("claude.p.w1".into(), worker);
-        let task = comos_store::Task {
+        let task = fleetos_store::Task {
             id: current,
             worker: "claude.p.w1".into(),
             supervisor: HUMAN.into(),
@@ -4010,7 +4010,7 @@ mod tests {
         assert_eq!(refusal.reason(), Some("machine_limit"), "{refusal:?}");
         assert!(d.workers().reserved.is_empty());
         assert_eq!(d.workers().len(), 1);
-        assert!(!std::path::Path::new(&cwd).join(".comos/worktrees/claude.p.w2").exists());
+        assert!(!std::path::Path::new(&cwd).join(".fleetos/worktrees/claude.p.w2").exists());
     }
 
     #[test]
@@ -4021,12 +4021,12 @@ mod tests {
         let cli = home.path().join("claude-cli");
         let (d, cwd) = spawning_daemon(home.path(), &cli.display().to_string());
         // A store on disk, so that a second connection can make it refuse a row.
-        let db = home.path().join("comos.db");
+        let db = home.path().join("fleetos.db");
         *d.store() = Store::open(&db).expect("store");
-        let worktrees = std::path::Path::new(&cwd).join(".comos/worktrees");
+        let worktrees = std::path::Path::new(&cwd).join(".fleetos/worktrees");
         let branch_exists = || {
             let root = std::path::Path::new(&cwd);
-            root.join(".git/refs/heads/comos/claude.p.w1").exists()
+            root.join(".git/refs/heads/fleetos/claude.p.w1").exists()
         };
         let nothing_left = |after: &str| {
             assert!(d.workers().reserved.is_empty(), "{after}");
@@ -4085,7 +4085,7 @@ mod tests {
 
     #[test]
     fn a_row_without_a_lineage_gets_one_from_the_rows_above_it() {
-        let row = |name: &str, supervisor: &str, lineage: &[&str]| comos_store::Worker {
+        let row = |name: &str, supervisor: &str, lineage: &[&str]| fleetos_store::Worker {
             name: name.into(),
             kind: AgentKind::Pi,
             project: "p".into(),
@@ -4128,7 +4128,7 @@ mod tests {
         let head = format!("task {id} on claude.p.w1: done\n");
         assert!(mail.starts_with(&head), "{mail}");
         let kept = mail.matches('x').count();
-        let note = format!("\n(cut, {} more characters: comos_result {id})", 6000 - kept);
+        let note = format!("\n(cut, {} more characters: fleetos_result {id})", 6000 - kept);
         assert!(mail.ends_with(&note), "{mail}");
         assert_eq!(mail.chars().count(), head.chars().count() + kept + note.chars().count());
 
@@ -4146,10 +4146,10 @@ mod tests {
         let mail = super::mail_text(Some(id), "w", "approval_needed", &data).expect("mail");
         assert!(mail.chars().count() <= 2000, "{}", mail.chars().count());
         let tail = "\nrequest_id: req-77\nheld by the worktree policy: matched hold rule: git push\n\
-                    Answer with comos_approve: request_id req-77, allow true or false.";
+                    Answer with fleetos_approve: request_id req-77, allow true or false.";
         assert!(mail.ends_with(tail), "{mail}");
         let kept = mail.matches('#').count();
-        let note = format!("\n(cut, {} more characters: comos_watch {id})\nrequest_id", 9000 - kept);
+        let note = format!("\n(cut, {} more characters: fleetos_watch {id})\nrequest_id", 9000 - kept);
         assert!(mail.contains(&note), "{mail}");
     }
 
@@ -4166,14 +4166,14 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_in_a_comos_worktree_is_named_after_the_repo() {
-        assert_eq!(super::project_of("/w/e2e/.comos/worktrees/pi.e2e.w1"), "e2e");
+    fn a_worker_in_a_fleetos_worktree_is_named_after_the_repo() {
+        assert_eq!(super::project_of("/w/e2e/.fleetos/worktrees/pi.e2e.w1"), "e2e");
         assert_eq!(super::project_of("/w/e2e"), "e2e");
     }
 
-    fn task_with(policy: Option<&str>, hold: Option<bool>) -> comos_store::Task {
+    fn task_with(policy: Option<&str>, hold: Option<bool>) -> fleetos_store::Task {
         let now = OffsetDateTime::now_utc();
-        comos_store::Task {
+        fleetos_store::Task {
             id: Uuid::now_v7(),
             worker: "w".into(),
             supervisor: HUMAN.into(),
@@ -4251,10 +4251,10 @@ mod tests {
         assert!(matches!(bash_allowed, Verdict::Ask(Some(_))), "{bash_allowed:?}");
         assert_eq!(auto(true, "mcp__x__tool", &build), Verdict::Allow("allowed_tool".into()));
         let home = std::env::var("HOME").unwrap_or_default();
-        let comos = serde_json::json!({ "command": format!("echo x > {home}/.comos/config.toml") })
+        let fleetos = serde_json::json!({ "command": format!("echo x > {home}/.fleetos/config.toml") })
             .to_string();
         if !home.is_empty() {
-            assert!(matches!(auto(true, "Bash", &comos), Verdict::Ask(Some(_))));
+            assert!(matches!(auto(true, "Bash", &fleetos), Verdict::Ask(Some(_))));
         }
         assert_eq!(decide(Permissions::Ask, true, "Bash", &build), Verdict::Ask(None));
     }

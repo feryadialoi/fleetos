@@ -1,20 +1,20 @@
-// ComOS live nudges for opencode 2.x (DESIGN.md section 8). Copy to
-// ~/.config/opencode/plugins/comos.ts.
+// FleetOS live nudges for opencode 2.x (DESIGN.md section 8). Copy to
+// ~/.config/opencode/plugins/fleetos.ts.
 //
-// When a session goes idle, `comos hook --kind opencode idle --json` waits for mail; when it
+// When a session goes idle, `fleetos hook --kind opencode idle --json` waits for mail; when it
 // arrives, the plugin admits it to that session as synthetic input, which starts a turn, so the
 // agent answers an ask without the user typing. When the user sends a prompt, `busy` ends the
 // watch and the mail waiting by then is added to that turn's context. The watch is armed again
 // when the session is idle.
 //
-// The comos MCP server must be attached (`mcp.comos` in opencode.json), since a hook finds its
-// session through that server. One opencode server holds one comos endpoint, so mail goes to
-// the session that went idle last. Set COMOS_BIN if comos is not on PATH.
+// The fleetos MCP server must be attached (`mcp.fleetos` in opencode.json), since a hook finds its
+// session through that server. One opencode server holds one fleetos endpoint, so mail goes to
+// the session that went idle last. Set FLEETOS_BIN if fleetos is not on PATH.
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 
-const COMOS = process.env.COMOS_BIN || "comos";
+const FLEETOS = process.env.FLEETOS_BIN || "fleetos";
 
 type Answer = { endpoint?: string; messages?: unknown[]; superseded?: boolean; text?: string };
 
@@ -36,7 +36,7 @@ function hook(
     if (model) args.push("--model", model);
     let child: ChildProcess;
     try {
-      child = spawn(COMOS, args, {
+      child = spawn(FLEETOS, args, {
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
@@ -57,7 +57,7 @@ function hook(
 }
 
 export default {
-  id: "comos-nudge",
+  id: "fleetos-nudge",
   async setup(ctx: any) {
     let watch: ChildProcess | undefined;
     let watching: string | undefined;
@@ -84,7 +84,7 @@ export default {
       if (answer.text) {
         watching = undefined;
         try {
-          await ctx.session.synthetic({ sessionID: target, text: answer.text, metadata: { source: "comos" } });
+          await ctx.session.synthetic({ sessionID: target, text: answer.text, metadata: { source: "fleetos" } });
         } catch {
           // the session is gone; the next idle session arms again
         }

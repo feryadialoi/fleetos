@@ -1,6 +1,6 @@
 [package]
-name = "comos-proto"
-description = "ComOS wire types: envelope, addresses, agent kinds, tiers, limits. No IO."
+name = "fleetos-proto"
+description = "FleetOS wire types: envelope, addresses, agent kinds, tiers, limits. No IO."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

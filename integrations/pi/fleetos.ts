@@ -1,17 +1,17 @@
-// ComOS live nudges for pi (DESIGN.md section 8). Copy to ~/.pi/agent/extensions/comos.ts.
+// FleetOS live nudges for pi (DESIGN.md section 8). Copy to ~/.pi/agent/extensions/fleetos.ts.
 //
-// While the session is idle, `comos hook --kind pi idle --json` waits for mail; when it
+// While the session is idle, `fleetos hook --kind pi idle --json` waits for mail; when it
 // arrives, the extension sends it as a message that starts a turn, so the agent answers an ask
 // without the user typing. When the user starts a turn, `busy` ends the watch and the mail
 // waiting by then is added to that turn. The watch is armed again once pi settles.
 //
-// Needs the comos MCP server attached to the session (`pi mcp add comos -- comos mcp --kind pi`),
-// since a hook finds its session through that server. Set COMOS_BIN if comos is not on PATH.
+// Needs the fleetos MCP server attached to the session (`pi mcp add fleetos -- fleetos mcp --kind pi`),
+// since a hook finds its session through that server. Set FLEETOS_BIN if fleetos is not on PATH.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const COMOS = process.env.COMOS_BIN || "comos";
+const FLEETOS = process.env.FLEETOS_BIN || "fleetos";
 
 type Answer = { endpoint?: string; messages?: unknown[]; superseded?: boolean; text?: string };
 type ModelRef = { id?: string; provider?: string } | undefined;
@@ -29,7 +29,7 @@ function hook(
   return new Promise((resolve) => {
     const args = ["hook", "--kind", "pi", event, "--json"];
     if (model) args.push("--model", model);
-    const child = spawn(COMOS, args, {
+    const child = spawn(FLEETOS, args, {
       stdio: ["ignore", "pipe", "ignore"],
     });
     onChild?.(child);
@@ -57,7 +57,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function deliver(text: string) {
-    pi.sendMessage({ customType: "comos", content: text, display: true }, { triggerTurn: true });
+    pi.sendMessage({ customType: "fleetos", content: text, display: true }, { triggerTurn: true });
   }
 
   async function arm() {
@@ -87,7 +87,7 @@ export default function (pi: ExtensionAPI) {
     if (event.messageType !== "user") return;
     const answer = await hook("busy", currentModel);
     if (answer.text) {
-      return { message: { customType: "comos", content: answer.text, display: true } };
+      return { message: { customType: "fleetos", content: answer.text, display: true } };
     }
   });
 

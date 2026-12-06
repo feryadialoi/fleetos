@@ -1,7 +1,7 @@
-//! comosd to comosd over QUIC, DESIGN.md section 12.1.
+//! fleetosd to fleetosd over QUIC, DESIGN.md section 12.1.
 //!
-//! Each daemon has one self-signed certificate (`$COMOS_HOME/mesh/`), made on first start.
-//! Peers are paired by exchanging certificate fingerprints out of band (`comos pair`), and both
+//! Each daemon has one self-signed certificate (`$FLEETOS_HOME/mesh/`), made on first start.
+//! Peers are paired by exchanging certificate fingerprints out of band (`fleetos pair`), and both
 //! sides check them: TLS 1.3 with mutual authentication, where the only thing trusted is the
 //! SHA-256 of the other side's certificate. No CA, no hostnames.
 //!
@@ -27,9 +27,9 @@ pub use quinn::Connection;
 
 /// Largest request or response accepted on a stream.
 pub const MAX_FRAME: usize = 4 << 20;
-const ALPN: &[u8] = b"comos/1";
+const ALPN: &[u8] = b"fleetos/1";
 /// The TLS server name both sides use; it is never checked, the fingerprint is.
-const SERVER_NAME: &str = "comos";
+const SERVER_NAME: &str = "fleetos";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -320,7 +320,7 @@ impl Mesh {
                     Some(label) => return Some((label, conn)),
                     None => conn.close(1u32.into(), b"not paired"),
                 },
-                Err(e) => eprintln!("comos mesh: refused a connection: {e}"),
+                Err(e) => eprintln!("fleetos mesh: refused a connection: {e}"),
             }
         }
     }
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn identity_is_made_once_and_kept() {
-        let dir = std::env::temp_dir().join(format!("comos-mesh-id-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetos-mesh-id-{}", std::process::id()));
         let a = Identity::load_or_create(&dir).expect("create");
         let b = Identity::load_or_create(&dir).expect("load");
         assert_eq!(a.fingerprint, b.fingerprint);
@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn temp_identity(tag: &str) -> Identity {
-        let dir = std::env::temp_dir().join(format!("comos-mesh-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleetos-mesh-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Identity::load_or_create(&dir).expect("identity")
     }
@@ -445,7 +445,7 @@ mod tests {
                 .await
                 .expect("b asks a");
             tokio::spawn(serve(conn, |v: Value| async move { json!({ "echo": v }) }));
-            // Keep accepting, as comosd does, so later handshakes are answered (or refused).
+            // Keep accepting, as fleetosd does, so later handshakes are answered (or refused).
             tokio::spawn(async move { while server.accept().await.is_some() {} });
             (label, back)
         });

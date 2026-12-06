@@ -1,4 +1,4 @@
-//! Where things go in `comos top`: tree rows, the layered graph and how it pans, timeline cells
+//! Where things go in `fleetos top`: tree rows, the layered graph and how it pans, timeline cells
 //! and the height of each card. Pure geometry and formatting, nothing is drawn here.
 
 use std::collections::{HashMap, HashSet};

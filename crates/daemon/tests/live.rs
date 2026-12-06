@@ -1,9 +1,9 @@
-//! comosd over its real unix socket and real SQLite file. No mocks.
+//! fleetosd over its real unix socket and real SQLite file. No mocks.
 
 use std::time::Duration;
 
-use comos_daemon::client::ClientError;
-use comos_daemon::{Client, Paths, Presence};
+use fleetos_daemon::client::ClientError;
+use fleetos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
 struct Env {
@@ -31,7 +31,7 @@ async fn start_with(config: &str) -> Env {
     std::fs::write(paths.config(), config).expect("config");
     let p = paths.clone();
     let daemon = tokio::spawn(async move {
-        comos_daemon::serve(p, None).await.expect("serve");
+        fleetos_daemon::serve(p, None).await.expect("serve");
     });
     let client = Client::new(paths.clone());
     for _ in 0..100 {
@@ -64,15 +64,15 @@ fn reason(e: ClientError) -> String {
 #[tokio::test]
 async fn ask_and_reply_between_two_sessions() {
     let env = start().await;
-    let a = register(&env, "claude", "comos").await;
-    let b = register(&env, "claude", "comos").await;
-    assert_eq!(a.name, "claude.comos.1");
-    assert_eq!(b.name, "claude.comos.2");
+    let a = register(&env, "claude", "fleetos").await;
+    let b = register(&env, "claude", "fleetos").await;
+    assert_eq!(a.name, "claude.fleetos.1");
+    assert_eq!(b.name, "claude.fleetos.2");
 
-    // `claude@comos` from A must reach B, never A itself.
+    // `claude@fleetos` from A must reach B, never A itself.
     let sent = env
         .client
-        .call("send", json!({ "as": a.name, "to": "claude@comos", "kind": "ask", "text": "2+2?", "tier": "fast" }))
+        .call("send", json!({ "as": a.name, "to": "claude@fleetos", "kind": "ask", "text": "2+2?", "tier": "fast" }))
         .await
         .expect("send");
     assert_eq!(sent["to_endpoint"], json!(b.name));
@@ -244,7 +244,7 @@ async fn reply_only_by_the_addressee_and_within_hop_limit() {
 #[tokio::test]
 async fn second_daemon_refuses_the_same_home() {
     let env = start().await;
-    let err = comos_daemon::serve(env.paths.clone(), None)
+    let err = fleetos_daemon::serve(env.paths.clone(), None)
         .await
         .expect_err("must refuse");
     assert!(err.to_string().contains("already holds"), "{err}");

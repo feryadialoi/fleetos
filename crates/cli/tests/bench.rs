@@ -1,4 +1,4 @@
-//! `comos bench` on its own temp home: two real `comos mcp` processes and a real daemon.
+//! `fleetos bench` on its own temp home: two real `fleetos mcp` processes and a real daemon.
 //! The checks are on what was measured and on the byte counts, never on a timing.
 
 use std::process::Command;
@@ -6,14 +6,14 @@ use std::process::Command;
 use serde_json::Value;
 
 fn bench(rounds: &str) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+    let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
         .args(["bench", "--json", "--rounds", rounds])
-        .env_remove("COMOS_WORKER")
+        .env_remove("FLEETOS_WORKER")
         .output()
-        .expect("run comos bench");
+        .expect("run fleetos bench");
     assert!(
         out.status.success(),
-        "comos bench: {}",
+        "fleetos bench: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("json report")
@@ -30,20 +30,20 @@ fn check(r: &Value, rounds: u64) {
     }
     let results = r["tool_results"].as_object().expect("tool results");
     for tool in [
-        "comos_whoami",
-        "comos_peers",
-        "comos_send",
-        "comos_ask",
-        "comos_wait (pending)",
-        "comos_wait (1 message)",
-        "comos_inbox (1 message)",
-        "comos_reply",
-        "comos_spawn",
-        "comos_dispatch",
-        "comos_watch",
-        "comos_status (1 worker)",
-        "comos_cancel",
-        "comos_kill",
+        "fleetos_whoami",
+        "fleetos_peers",
+        "fleetos_send",
+        "fleetos_ask",
+        "fleetos_wait (pending)",
+        "fleetos_wait (1 message)",
+        "fleetos_inbox (1 message)",
+        "fleetos_reply",
+        "fleetos_spawn",
+        "fleetos_dispatch",
+        "fleetos_watch",
+        "fleetos_status (1 worker)",
+        "fleetos_cancel",
+        "fleetos_kill",
     ] {
         assert!(results[tool]["bytes"].as_u64() > Some(0), "{tool}: {r}");
     }
@@ -51,19 +51,19 @@ fn check(r: &Value, rounds: u64) {
     // characters before it was tightened.
     let list = &r["tools_list"];
     assert_eq!(list["tools"].as_u64(), Some(20), "{r}");
-    // comos_result and the dispatch's done_when, max_steps_without_change, expects and
+    // fleetos_result and the dispatch's done_when, max_steps_without_change, expects and
     // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes; spawn's
     // permissions, hold and allow_default_model and dispatch's hold (DESIGN.md 16.16) took
     // them to 2931 and 8206.
     assert!(list["description_chars"].as_u64() < Some(3000), "{r}");
-    // The bytes grew with the ComOS protocol's parameters (DESIGN.md section 5); the
+    // The bytes grew with the FleetOS protocol's parameters (DESIGN.md section 5); the
     // description characters above did not.
     assert!(list["bytes"].as_u64() < Some(8300), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");
-    assert!(bytes("comos_wait (1 message)") < 400, "{r}");
-    assert!(bytes("comos_ask (wait_s, reply)") < 480, "{r}");
+    assert!(bytes("fleetos_wait (1 message)") < 400, "{r}");
+    assert!(bytes("fleetos_ask (wait_s, reply)") < 480, "{r}");
     assert!(r["tool_results_total_bytes"].as_u64() < Some(3600), "{r}");
 }
 
@@ -73,7 +73,7 @@ fn bench_measures_round_trips_and_sizes() {
 }
 
 #[test]
-#[ignore = "200 round trips, for the numbers: cargo test -p comos --test bench -- --ignored --nocapture"]
+#[ignore = "200 round trips, for the numbers: cargo test -p fleetos --test bench -- --ignored --nocapture"]
 fn bench_200_round_trips() {
     let r = bench("200");
     check(&r, 200);

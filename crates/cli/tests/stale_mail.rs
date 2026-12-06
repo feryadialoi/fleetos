@@ -1,5 +1,5 @@
 //! Delivery of supervisor mail (DESIGN.md sections 8 and 9.6): the Stop hook and the other
-//! nudges return only mail that still needs a decision. A real daemon, a real `comos mcp` as
+//! nudges return only mail that still needs a decision. A real daemon, a real `fleetos mcp` as
 //! the supervisor, and a shell script that speaks claude's protocol as the worker.
 
 mod common;
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 const WORKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
 say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push origin main"}}}'
@@ -65,30 +65,30 @@ impl Setup {
     }
 
     fn hook(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_comos"))
+        Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .arg("hook")
             .args(args)
-            .env("COMOS_HOME", &self.home)
-            .env_remove("COMOS_MANAGED")
+            .env("FLEETOS_HOME", &self.home)
+            .env_remove("FLEETOS_MANAGED")
             .stdin(Stdio::null())
             .output()
-            .expect("run comos hook")
+            .expect("run fleetos hook")
     }
 
-    /// `comos hook --json` as the daemon answered it.
+    /// `fleetos hook --json` as the daemon answered it.
     fn nudge(&self, kind: &str, event: &str) -> Value {
         let o = self.hook(&["--kind", kind, event, "--json"]);
         serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"))
     }
 
-    /// The open approval requests, as `comos approvals --json` lists them.
+    /// The open approval requests, as `fleetos approvals --json` lists them.
     fn open_approvals(&self) -> Vec<Value> {
-        let o = Command::new(env!("CARGO_BIN_EXE_comos"))
+        let o = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .args(["approvals", "--json"])
-            .env("COMOS_HOME", &self.home)
-            .env_remove("COMOS_WORKER")
+            .env("FLEETOS_HOME", &self.home)
+            .env_remove("FLEETOS_WORKER")
             .output()
-            .expect("run comos approvals");
+            .expect("run fleetos approvals");
         serde_json::from_slice(&o.stdout).unwrap_or_default()
     }
 }
@@ -104,12 +104,12 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// A supervisor with one worker that has an approval open and its mail unread.
 fn with_open_approval(s: &Setup) -> (Mcp, String, String) {
     let mut sup = Mcp::start(&s.home, "claude", "demo", &s.cwd);
-    let worker = sup.tool("comos_spawn", json!({ "kind": "claude" }))["name"]
+    let worker = sup.tool("fleetos_spawn", json!({ "kind": "claude" }))["name"]
         .as_str()
         .expect("worker name")
         .to_owned();
     sup.tool(
-        "comos_dispatch",
+        "fleetos_dispatch",
         json!({ "worker": worker, "prompt": "push" }),
     );
     wait_for("the approval", || !s.open_approvals().is_empty());
@@ -126,14 +126,14 @@ fn a_stop_hook_does_not_return_an_approval_already_answered() {
     let (mut sup, _worker, id) = with_open_approval(&s);
     // Let the approval mail reach the inbox before it is answered.
     std::thread::sleep(Duration::from_millis(500));
-    sup.tool("comos_approve", json!({ "request_id": id, "allow": true }));
+    sup.tool("fleetos_approve", json!({ "request_id": id, "allow": true }));
 
     let got = s.nudge("codex", "stop");
     assert_eq!(got["messages"], json!([]), "{got}");
     assert_eq!(got["text"], json!(""), "{got}");
     // The stale mail was dropped, not left for the inbox.
     assert_eq!(
-        sup.tool("comos_inbox", json!({})),
+        sup.tool("fleetos_inbox", json!({})),
         json!({ "pending": true })
     );
 }
@@ -152,28 +152,28 @@ fn a_stop_hook_returns_an_approval_still_open() {
         "{text}"
     );
     assert_eq!(got["messages"][0]["data"]["mail"], json!("approval_needed"));
-    sup.tool("comos_approve", json!({ "request_id": id, "allow": false }));
+    sup.tool("fleetos_approve", json!({ "request_id": id, "allow": false }));
 }
 
 #[test]
 fn progress_from_a_worker_is_collapsed_and_never_ends_a_stop_alone() {
     let s = Setup::new();
     let mut sup = Mcp::start(&s.home, "claude", "demo", &s.cwd);
-    let me = sup.tool("comos_whoami", json!({}))["name"]
+    let me = sup.tool("fleetos_whoami", json!({}))["name"]
         .as_str()
         .expect("name")
         .to_owned();
-    let worker = sup.tool("comos_spawn", json!({ "kind": "claude" }))["name"]
+    let worker = sup.tool("fleetos_spawn", json!({ "kind": "claude" }))["name"]
         .as_str()
         .expect("worker name")
         .to_owned();
-    // The worker tells its supervisor five times from its own `comos mcp`, which then ends,
+    // The worker tells its supervisor five times from its own `fleetos mcp`, which then ends,
     // so the hooks below find only the supervisor.
     let tell5 = |prefix: &str| {
         let mut own = Mcp::start_in_worker(&s.home, "claude", &s.cwd, &worker, None);
         for n in 0..5 {
             own.tool(
-                "comos_send",
+                "fleetos_send",
                 json!({ "to": me, "text": format!("{prefix} {n}") }),
             );
         }
@@ -193,8 +193,8 @@ fn progress_from_a_worker_is_collapsed_and_never_ends_a_stop_alone() {
     let o = s.hook(&["--kind", "codex", "stop"]);
     assert_eq!(String::from_utf8_lossy(&o.stdout), "");
 
-    // Left unread: comos_inbox still has all five.
-    let inbox = sup.tool("comos_inbox", json!({}));
+    // Left unread: fleetos_inbox still has all five.
+    let inbox = sup.tool("fleetos_inbox", json!({}));
     assert_eq!(
         inbox["messages"].as_array().map(Vec::len),
         Some(5),
@@ -204,13 +204,13 @@ fn progress_from_a_worker_is_collapsed_and_never_ends_a_stop_alone() {
     // With actionable mail, one line says how much progress there was.
     tell5("again");
     let mut peer = Mcp::start_under_shell(&s.home, "pi", "other", &s.cwd);
-    peer.tool("comos_ask", json!({ "to": me, "text": "a decision" }));
+    peer.tool("fleetos_ask", json!({ "to": me, "text": "a decision" }));
     let got = s.nudge("codex", "busy");
     let text = got["text"].as_str().expect("text");
     assert_eq!(got["messages"].as_array().map(Vec::len), Some(1), "{got}");
     assert!(
         text.contains(&format!(
-            "5 progress updates from {worker} (read with comos_inbox)"
+            "5 progress updates from {worker} (read with fleetos_inbox)"
         )),
         "{text}"
     );

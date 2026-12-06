@@ -1,12 +1,12 @@
 //! Live nudges, DESIGN.md section 8: an agent's hooks call `nudge` at turn boundaries so a live
 //! session sees its mail without polling.
 //!
-//! A hook names no endpoint. It sends its process ancestry, and the endpoint whose `comos mcp`
+//! A hook names no endpoint. It sends its process ancestry, and the endpoint whose `fleetos mcp`
 //! shares the nearest ancestor (the agent process) is the one it belongs to.
 //!
 //! Events:
 //! - `busy`: a turn is starting (the user submitted a prompt). Disarms any `idle` watch, so a
-//!   reply the turn waits for with `comos_wait` is not taken from under it, and returns the
+//!   reply the turn waits for with `fleetos_wait` is not taken from under it, and returns the
 //!   unread mail for the hook to add to the turn.
 //! - `stop`: the turn is ending. Returns the unread mail now, for a hook that can keep the turn
 //!   going (codex, agy).
@@ -20,10 +20,10 @@
 //! Every event that returns mail marks it read: the hook puts it in front of the agent. Only
 //! mail that still needs a decision is returned (DESIGN.md 8): an approval request already
 //! answered is dropped, and progress from a supervised worker stays unread and comes back as
-//! a count in `collapsed`, for `comos_inbox`.
+//! a count in `collapsed`, for `fleetos_inbox`.
 //!
 //! Pane nudges: an agent whose hooks cannot start a turn by themselves (agy runs its hooks
-//! synchronously) would leave an ask unread while idle. When its `comos mcp` registered from a
+//! synchronously) would leave an ask unread while idle. When its `fleetos mcp` registered from a
 //! Rex pane or a tmux pane, an ask to it while it is idle types one line into that pane, once
 //! per idle period.
 
@@ -34,7 +34,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::lineage;
-use comos_store::{StoredMessage, Verdict};
+use fleetos_store::{StoredMessage, Verdict};
 
 /// Longest body of a nudged message or a supervisor mail, in characters (DESIGN.md 16.8).
 pub(super) const BODY_MAX: usize = 2000;
@@ -58,14 +58,14 @@ pub const MAX_IDLE_S: u64 = 24 * 60 * 60;
 
 #[derive(Default)]
 pub(super) struct NudgeState {
-    /// Live endpoint -> (registration order, its `comos mcp` ancestry).
+    /// Live endpoint -> (registration order, its `fleetos mcp` ancestry).
     lineage: Mutex<HashMap<String, (u64, Vec<u32>)>>,
     order: AtomicU64,
     /// Endpoint -> the armed `idle` watch (its token, and dropping the sender ends it).
     armed: Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
-    /// Endpoint -> messages a nudge handed over cut. `comos_inbox` and `comos_wait` return
+    /// Endpoint -> messages a nudge handed over cut. `fleetos_inbox` and `fleetos_wait` return
     /// them whole, once.
-    kept: Mutex<HashMap<String, Vec<comos_store::StoredMessage>>>,
+    kept: Mutex<HashMap<String, Vec<fleetos_store::StoredMessage>>>,
     /// Endpoint -> the terminal pane its agent runs in, for agents with no wake of their own.
     panes: Mutex<HashMap<String, Pane>>,
     /// Endpoints in a turn now (between a busy or active event and the stop that ends it).
@@ -74,7 +74,7 @@ pub(super) struct NudgeState {
     poked: Mutex<HashSet<String>>,
 }
 
-/// The terminal pane an agent runs in, read from its `comos mcp`'s environment.
+/// The terminal pane an agent runs in, read from its `fleetos mcp`'s environment.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Pane {
     /// `REX_BLOCK`, with `REX_SERVER` when set.
@@ -87,7 +87,7 @@ pub(super) struct Pane {
 
 /// The line typed into an idle agent's pane when an ask arrives.
 pub(super) const POKE_TEXT: &str =
-    "You have a ComOS message. Call comos_inbox and answer it with comos_reply.";
+    "You have a FleetOS message. Call fleetos_inbox and answer it with fleetos_reply.";
 
 /// One program run to type into a pane.
 #[derive(Debug, PartialEq, Eq)]
@@ -210,7 +210,7 @@ impl NudgeState {
         &self,
         name: &str,
         thread: Option<Uuid>,
-    ) -> Vec<comos_store::StoredMessage> {
+    ) -> Vec<fleetos_store::StoredMessage> {
         let mut kept = lock(&self.kept);
         let Some(list) = kept.get_mut(name) else {
             return Vec::new();
@@ -230,7 +230,7 @@ impl NudgeState {
     pub(super) fn take_first_kept(
         &self,
         name: &str,
-    ) -> Option<(comos_store::StoredMessage, usize)> {
+    ) -> Option<(fleetos_store::StoredMessage, usize)> {
         let mut kept = lock(&self.kept);
         let list = kept.get_mut(name)?;
         let first = list.remove(0);
@@ -259,7 +259,7 @@ impl Daemon {
         let Some(name) = self.nudges.endpoint_for(&p.pids) else {
             return Err(RpcError::app(
                 "no_endpoint",
-                "no live comos mcp shares this hook's agent process",
+                "no live fleetos mcp shares this hook's agent process",
             ));
         };
         if let Some(model) = p.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
@@ -332,7 +332,7 @@ impl Daemon {
 
     /// The unread mail that needs a decision, for a hook to put in front of the agent, and the
     /// info mail left unread as `(sender, count)`. A body over [`BODY_MAX`] characters is cut
-    /// there, and the whole message kept for `comos_inbox`.
+    /// there, and the whole message kept for `fleetos_inbox`.
     fn take_mail(
         self: &Arc<Self>,
         name: &str,
@@ -340,7 +340,7 @@ impl Daemon {
         let (mut msgs, collapsed) = self.take_filtered(name, None, true)?;
         self.took(&msgs);
         for m in &mut msgs {
-            let cut = capped(&m.envelope.body.text, BODY_MAX, "comos_inbox");
+            let cut = capped(&m.envelope.body.text, BODY_MAX, "fleetos_inbox");
             if cut != m.envelope.body.text {
                 lock(&self.nudges.kept)
                     .entry(name.to_owned())
@@ -490,23 +490,23 @@ impl Daemon {
                     Ok(Ok(o)) if o.status.success() => {}
                     Ok(Ok(o)) => {
                         eprintln!(
-                            "comosd: nudging {name}'s pane: {prog} exited {}: {}",
+                            "fleetosd: nudging {name}'s pane: {prog} exited {}: {}",
                             o.status,
                             String::from_utf8_lossy(&o.stderr).trim()
                         );
                         return;
                     }
                     Ok(Err(e)) => {
-                        eprintln!("comosd: nudging {name}'s pane: cannot run {prog}: {e}");
+                        eprintln!("fleetosd: nudging {name}'s pane: cannot run {prog}: {e}");
                         return;
                     }
                     Err(_) => {
-                        eprintln!("comosd: nudging {name}'s pane: {prog} timed out");
+                        eprintln!("fleetosd: nudging {name}'s pane: {prog} timed out");
                         return;
                     }
                 }
             }
-            eprintln!("comosd: nudged {name}'s pane");
+            eprintln!("fleetosd: nudged {name}'s pane");
         });
     }
 }
@@ -621,16 +621,16 @@ mod tests {
 
     #[test]
     fn a_short_text_is_left_alone_and_a_long_one_fits_the_cap_with_its_note() {
-        assert_eq!(capped("short", 2000, "comos_inbox"), "short");
+        assert_eq!(capped("short", 2000, "fleetos_inbox"), "short");
         let exact = "é".repeat(2000);
-        assert_eq!(capped(&exact, 2000, "comos_inbox"), exact);
+        assert_eq!(capped(&exact, 2000, "fleetos_inbox"), exact);
 
         let long = "é".repeat(5000);
-        let cut = capped(&long, 2000, "comos_inbox");
+        let cut = capped(&long, 2000, "fleetos_inbox");
         assert!(cut.chars().count() <= 2000, "{}", cut.chars().count());
         let (kept, note) = cut.split_once('\n').expect("note on its own line");
         let more = 5000 - kept.chars().count();
-        assert_eq!(note, format!("(cut, {more} more characters: comos_inbox)"));
+        assert_eq!(note, format!("(cut, {more} more characters: fleetos_inbox)"));
         assert!(long.starts_with(kept));
         // Nearly all of the cap is the text itself.
         assert!(kept.chars().count() > 1900, "{}", kept.chars().count());

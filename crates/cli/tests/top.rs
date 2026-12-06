@@ -1,4 +1,4 @@
-//! `comos top` (DESIGN.md section 9.8): one frame of the dashboard with `--once`. A real daemon
+//! `fleetos top` (DESIGN.md section 9.8): one frame of the dashboard with `--once`. A real daemon
 //! and two shell scripts that speak claude's and pi's protocols, no mocks.
 
 mod common;
@@ -10,14 +10,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::Mcp;
-use comos_daemon::{Client, Paths, Presence};
+use fleetos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
 /// Runs a tool, asks to push, which the worktree policy holds, and waits.
 const LEAD: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-opus-9-test"}'
 say '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}'
@@ -42,8 +42,8 @@ while read -r line; do :; done
 const KEYS: &str = "g/w/t/s/k/b view · f focus · ←↑↓→ · enter · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
-    cmd.env("COMOS_HOME", home)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
+    cmd.env("FLEETOS_HOME", home)
         .env("TZ", "Asia/Kolkata")
         .env_remove("COLUMNS")
         .arg("top");
@@ -83,7 +83,7 @@ fn without_a_terminal_top_points_to_the_event_feed() {
     let (stdout, stderr) = text(&out);
     assert_eq!(stdout, "");
     assert!(stderr.contains("needs a terminal"), "{stderr}");
-    assert!(stderr.contains("comos events"), "{stderr}");
+    assert!(stderr.contains("fleetos events"), "{stderr}");
 }
 
 #[test]
@@ -93,9 +93,9 @@ fn once_without_a_daemon_says_so_in_the_header_and_fails() {
     let out = top(&home, None).arg("--once").output().expect("run");
     assert!(!out.status.success(), "{out:?}");
     let (stdout, _) = text(&out);
-    line_with(&stdout, "no daemon, retrying: cannot reach comosd");
+    line_with(&stdout, "no daemon, retrying: cannot reach fleetosd");
     line_with(&stdout, KEYS);
-    assert!(!home.join("comosd.lock").exists(), "top starts no daemon");
+    assert!(!home.join("fleetosd.lock").exists(), "top starts no daemon");
 }
 
 #[test]
@@ -125,8 +125,8 @@ fn once_draws_the_workers_and_what_waits() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
     let call = |method: &str, params: Value| {
@@ -141,7 +141,7 @@ fn once_draws_the_workers_and_what_waits() {
             .to_owned()
     };
     let lead = spawn("human", "claude");
-    // A worker supervises another once its name is a live endpoint, which its own `comos mcp`
+    // A worker supervises another once its name is a live endpoint, which its own `fleetos mcp`
     // makes it. The script has none, so the test registers the name the same way.
     let presence = rt
         .block_on(Presence::register(
@@ -189,7 +189,7 @@ fn once_draws_the_workers_and_what_waits() {
     println!("{frame}");
     assert!(!frame.contains('\x1b'), "no color: {frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
-    line_with(&frame, "╭─ ComOS ─ ");
+    line_with(&frame, "╭─ FleetOS ─ ");
     line_with(&frame, "2 of 10 workers · 1 waiting on you · 1.2k tokens │");
     line_with(&frame, "• human");
     let above = line_with(&frame, &format!("› └─ ▾ ✻ {lead}"));
@@ -339,7 +339,7 @@ fn once_draws_the_workers_and_what_waits() {
     wait_for("the daemon stopping", || {
         rt.block_on(client.call("ping", json!(null))).is_err()
     });
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("restart daemon");
     assert_eq!(reported(&lead), json!("claude-opus-9-test"));
     assert_eq!(reported(&helper), json!("opencode-go/claude-haiku-5-5"));
@@ -372,15 +372,15 @@ fn hook_model_shows_in_peers_and_top_once() {
     )
     .expect("write config");
 
-    // Start a real `comos mcp --kind claude` child so hooks launched by this test process share
+    // Start a real `fleetos mcp --kind claude` child so hooks launched by this test process share
     // its parent PID, just like a real Claude Code session.
     let mut supervisor = Mcp::start(&home, "claude", "home", &cwd);
     assert_eq!(
-        supervisor.tool("comos_whoami", json!({}))["name"],
+        supervisor.tool("fleetos_whoami", json!({}))["name"],
         json!("claude.home.1")
     );
     let spawned = supervisor.tool(
-        "comos_spawn",
+        "fleetos_spawn",
         json!({ "kind": "pi", "cwd": cwd.display().to_string() }),
     );
     let worker = spawned["worker"]
@@ -390,11 +390,11 @@ fn hook_model_shows_in_peers_and_top_once() {
         .to_owned();
 
     let peers_model = || -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .arg("peers")
-            .env("COMOS_HOME", &home)
+            .env("FLEETOS_HOME", &home)
             .output()
-            .expect("comos peers");
+            .expect("fleetos peers");
         assert!(out.status.success(), "{out:?}");
         let list: Value = serde_json::from_slice(&out.stdout).expect("peers json");
         list.as_array()
@@ -405,7 +405,7 @@ fn hook_model_shows_in_peers_and_top_once() {
             .clone()
     };
 
-    // Before any hook reports a model, peers has none and `comos top --once` shows `unknown`.
+    // Before any hook reports a model, peers has none and `fleetos top --once` shows `unknown`.
     assert_eq!(peers_model(), Value::Null);
     let before = top(&home, None).arg("--once").output().expect("top before");
     assert!(before.status.success(), "{before:?}");
@@ -414,11 +414,11 @@ fn hook_model_shows_in_peers_and_top_once() {
     assert!(sup_row.contains("unknown"), "{before_frame}");
 
     let run_hook = |args: &[&str], stdin_bytes: &[u8]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_comos"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fleetos"))
             .arg("hook")
             .args(args)
-            .env("COMOS_HOME", &home)
-            .env_remove("COMOS_MANAGED")
+            .env("FLEETOS_HOME", &home)
+            .env_remove("FLEETOS_MANAGED")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -515,7 +515,7 @@ fn hook_model_shows_in_peers_and_top_once() {
     );
     assert_eq!(peers_model(), json!("opencode-go/claude-haiku-5-5"));
 
-    supervisor.tool("comos_kill", json!({ "worker": worker }));
+    supervisor.tool("fleetos_kill", json!({ "worker": worker }));
     drop(supervisor);
 }
 
@@ -530,10 +530,10 @@ fn asks_between_live_agents_show_without_any_worker() {
     let _guard = common::DaemonGuard::new(&home);
     let mut asker = Mcp::start(&home, "pi", "p", dir.path());
     let mut answerer = Mcp::start(&home, "claude", "p", dir.path());
-    asker.tool("comos_whoami", json!({}));
-    answerer.tool("comos_whoami", json!({}));
+    asker.tool("fleetos_whoami", json!({}));
+    answerer.tool("fleetos_whoami", json!({}));
     asker.tool(
-        "comos_ask",
+        "fleetos_ask",
         json!({ "to": "claude.p.1", "text": "Review the parser\nsecond line" }),
     );
 
@@ -557,7 +557,7 @@ fn asks_between_live_agents_show_without_any_worker() {
     assert!(!asks.contains("second line"), "{asks}");
 
     // Read by its answerer: the state moves on.
-    answerer.tool("comos_inbox", json!({}));
+    answerer.tool("fleetos_inbox", json!({}));
     let asks = once("asks");
     assert!(line_with(&asks, "pi.p.1 → claude.p.1").contains("read"), "{asks}");
 }

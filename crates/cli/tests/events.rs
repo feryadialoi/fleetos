@@ -1,4 +1,4 @@
-//! `comos events` (DESIGN.md section 9.8): one feed of every worker's events. A real daemon and
+//! `fleetos events` (DESIGN.md section 9.8): one feed of every worker's events. A real daemon and
 //! a shell script that speaks claude's stream-json protocol, no mocks.
 
 mod common;
@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -34,7 +34,7 @@ ask() {
     read -r answer
 }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5-20991231"}'
@@ -55,11 +55,11 @@ echo "boom went the worker" >&2
 exit 3
 "#;
 
-fn comos(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
-    cmd.env("COMOS_HOME", home)
+fn fleetos(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
+    cmd.env("FLEETOS_HOME", home)
         // These act as the human, even when the tests run in a worker's shell.
-        .env_remove("COMOS_WORKER")
+        .env_remove("FLEETOS_WORKER")
         // A zone with no daylight saving and an odd offset, to see that times are local.
         .env("TZ", "Asia/Kolkata")
         .env_remove("COLUMNS");
@@ -67,7 +67,7 @@ fn comos(home: &Path) -> Command {
 }
 
 fn stdout_of(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("run comos");
+    let out = cmd.output().expect("run fleetos");
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).expect("utf8")
 }
@@ -117,8 +117,8 @@ fn daemon_with(
     .expect("write config");
     let paths = Paths::new(home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
     (rt, paths, client)
@@ -138,7 +138,7 @@ fn stop_and_wait(home: &Path, rt: &tokio::runtime::Runtime, client: &Client) {
 const NAMING: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r prompt || exit 0
 say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-first-model"}'
 say '{"type":"result","is_error":false,"result":"done"}'
@@ -237,7 +237,7 @@ fn each_event_keeps_its_model_through_a_reused_name_and_a_restart() {
     kill(&name, 2);
     let before = events();
     stop_and_wait(&home, &rt, &client);
-    let store = comos_store::Store::open(&paths.db()).expect("open the stopped daemon's store");
+    let store = fleetos_store::Store::open(&paths.db()).expect("open the stopped daemon's store");
     for worker in [stays.as_str(), "claude.gone.w1"] {
         let data = json!({});
         let at = OffsetDateTime::now_utc();
@@ -246,9 +246,9 @@ fn each_event_keeps_its_model_through_a_reused_name_and_a_restart() {
             .expect("add an old row");
     }
     drop(store);
-    rt.block_on(comos_daemon::ensure_running(
+    rt.block_on(fleetos_daemon::ensure_running(
         &paths,
-        Path::new(env!("CARGO_BIN_EXE_comos")),
+        Path::new(env!("CARGO_BIN_EXE_fleetos")),
     ))
     .expect("restart daemon");
     let after = events();
@@ -289,8 +289,8 @@ fn events_shows_and_follows_what_workers_do() {
 
     let paths = Paths::new(&home);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
         .expect("start daemon");
     let client = Client::new(paths.clone());
     let call = |method: &str, params: Value| {
@@ -298,11 +298,11 @@ fn events_shows_and_follows_what_workers_do() {
             .unwrap_or_else(|e| panic!("{method}: {e}"))
     };
 
-    assert_eq!(stdout_of(comos(&home).arg("events")), "");
+    assert_eq!(stdout_of(fleetos(&home).arg("events")), "");
 
     // Started before anything happens, so everything it prints was followed.
     let mut follower = ChildGuard(
-        comos(&home)
+        fleetos(&home)
             .args(["events", "--follow", "--json"])
             .stdout(Stdio::piped())
             .spawn()
@@ -339,7 +339,7 @@ fn events_shows_and_follows_what_workers_do() {
     let first = dispatch("one", Some("echo all 3 tests passed"));
     let ask = follow_until(&lines, &mut seen, |e| e["kind"] == "approval_needed");
     let request = ask["data"]["request_id"].as_str().expect("request id");
-    stdout_of(comos(&home).args(["approve", request, "--allow", "--note", "go on"]));
+    stdout_of(fleetos(&home).args(["approve", request, "--allow", "--note", "go on"]));
     follow_until(&lines, &mut seen, ended(&first));
 
     let second = dispatch("two", None);
@@ -356,14 +356,14 @@ fn events_shows_and_follows_what_workers_do() {
     // init line has the one it named.
     let reported = json!("claude-haiku-5-5-20991231");
     assert_eq!(ask["model"], reported, "{ask}");
-    for event in json_lines(&stdout_of(comos(&home).args(["events", "--json"]))) {
+    for event in json_lines(&stdout_of(fleetos(&home).args(["events", "--json"]))) {
         let model = match event["kind"].as_str() {
             Some("spawned") => json!("claude-sonnet-5-5"),
             _ => reported.clone(),
         };
         assert_eq!(event["model"], model, "{event}");
     }
-    let feed = stdout_of(comos(&home).arg("events"));
+    let feed = stdout_of(fleetos(&home).arg("events"));
     println!("{feed}");
     // In its own column after the worker name, and a long id is cut.
     for line in feed.lines() {
@@ -387,14 +387,14 @@ fn events_shows_and_follows_what_workers_do() {
     follow_until(&lines, &mut seen, |e| e["worker"] == json!(other));
     drop(follower);
 
-    let all = json_lines(&stdout_of(comos(&home).args(["events", "--json"])));
+    let all = json_lines(&stdout_of(fleetos(&home).args(["events", "--json"])));
     // Each event kept the model it was recorded with, though the name is another worker's now.
     assert_eq!(all, seen, "the follower saw each event once, in order");
     let seqs: Vec<i64> = all.iter().filter_map(|e| e["seq"].as_i64()).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
 
     let only = json_lines(&stdout_of(
-        comos(&home).args(["events", "--json", "--worker", &worker]),
+        fleetos(&home).args(["events", "--json", "--worker", &worker]),
     ));
     let expected: Vec<&Value> = all
         .iter()
@@ -403,7 +403,7 @@ fn events_shows_and_follows_what_workers_do() {
     assert_eq!(only.iter().collect::<Vec<_>>(), expected);
     assert!(only.len() < all.len());
 
-    let readable = stdout_of(comos(&home).args(["events", "--worker", &worker]));
+    let readable = stdout_of(fleetos(&home).args(["events", "--worker", &worker]));
     assert!(!readable.contains('\x1b'), "no color in a pipe: {readable}");
 
     // Each line is time, badge, the agent kind's mark, worker, detail.
@@ -457,7 +457,7 @@ fn events_shows_and_follows_what_workers_do() {
     );
 
     let narrow = stdout_of(
-        comos(&home)
+        fleetos(&home)
             .args(["events", "--worker", &worker])
             .env("COLUMNS", "40"),
     );

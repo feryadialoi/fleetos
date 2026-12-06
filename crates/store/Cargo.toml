@@ -1,13 +1,13 @@
 [package]
-name = "comos-store"
-description = "ComOS SQLite store: endpoints and mailboxes"
+name = "fleetos-store"
+description = "FleetOS SQLite store: endpoints and mailboxes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-comos-proto.workspace = true
+fleetos-proto.workspace = true
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use comos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
 use common::DaemonGuard;
@@ -22,7 +22,7 @@ here=$(dirname "$0")
 say() { printf '%s\n' "$1"; }
 done_turn() { say '{"type":"result","subtype":"success","is_error":false,"result":"'"$1"'"}'; }
 read -r init
-say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
 read -r first || exit 0
 done_turn first
 while [ ! -e "$here/go" ]; do sleep 0.05; done
@@ -83,8 +83,8 @@ impl Worker {
         let guard = Some(DaemonGuard::new(&home));
         let paths = Paths::new(&home);
         let rt = tokio::runtime::Runtime::new().expect("runtime");
-        let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
-        rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+        rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
             .expect("start daemon");
         let mut worker = Worker {
             client: Client::new(paths),

@@ -201,15 +201,15 @@ impl Protocol for Codex {
             a.extend([
                 "-c".to_owned(),
                 format!(
-                    "mcp_servers.comos.command={}",
+                    "mcp_servers.fleetos.command={}",
                     toml_str(&m.exe.display().to_string())
                 ),
                 "-c".to_owned(),
-                r#"mcp_servers.comos.args=["mcp","--kind","codex"]"#.to_owned(),
+                r#"mcp_servers.fleetos.args=["mcp","--kind","codex"]"#.to_owned(),
                 "-c".to_owned(),
-                format!("mcp_servers.comos.env={{{}}}", envs.join(",")),
+                format!("mcp_servers.fleetos.env={{{}}}", envs.join(",")),
                 "-c".to_owned(),
-                r#"mcp_servers.comos.default_tools_approval_mode="approve""#.to_owned(),
+                r#"mcp_servers.fleetos.default_tools_approval_mode="approve""#.to_owned(),
             ]);
         }
         for name in &self.mcp_off {
@@ -222,7 +222,7 @@ impl Protocol for Codex {
     fn on_start(&mut self, out: &mut Out) {
         self.request(
             "initialize",
-            json!({ "clientInfo": { "name": "comos", "version": env!("CARGO_PKG_VERSION") } }),
+            json!({ "clientInfo": { "name": "fleetos", "version": env!("CARGO_PKG_VERSION") } }),
             Pending::Init,
             out,
         );
@@ -348,7 +348,7 @@ impl Protocol for Codex {
                 });
             }
             (Some(_), Some(id)) => {
-                out.write(json!({ "id": id, "error": { "code": -32601, "message": "not supported by comos" } }));
+                out.write(json!({ "id": id, "error": { "code": -32601, "message": "not supported by fleetos" } }));
             }
             (Some("thread/tokenUsage/updated"), None) => self.count_tokens(&msg),
             (Some("item/started"), None) => {
@@ -495,7 +495,7 @@ impl Protocol for Codex {
 mod tests {
     use super::*;
     use crate::tests::{Step, captured, run, spec, usage, usages};
-    use comos_proto::AgentKind;
+    use fleetos_proto::AgentKind;
 
     fn ready() -> Vec<Step> {
         vec![
@@ -635,13 +635,13 @@ mod tests {
         assert_eq!(tool, "fileChange");
         assert_eq!(
             detail,
-            r#"{"changes":[{"kind":"update","path":"/tmp/comos-w1/cx/cxproj/a.txt"},{"kind":"update","path":"/tmp/comos-w1/cx/outside/b.txt"}]}"#
+            r#"{"changes":[{"kind":"update","path":"/tmp/fleetos-w1/cx/cxproj/a.txt"},{"kind":"update","path":"/tmp/fleetos-w1/cx/outside/b.txt"}]}"#
         );
         // The whole request has the diffs as well.
         let full: Value = serde_json::from_str(&full).expect("json");
         assert_eq!(
             full["changes"][0]["path"],
-            json!("/tmp/comos-w1/cx/cxproj/a.txt")
+            json!("/tmp/fleetos-w1/cx/cxproj/a.txt")
         );
         assert_eq!(
             full["changes"][0]["diff"],
@@ -649,7 +649,7 @@ mod tests {
         );
         assert_eq!(
             full["changes"][1]["path"],
-            json!("/tmp/comos-w1/cx/outside/b.txt")
+            json!("/tmp/fleetos-w1/cx/outside/b.txt")
         );
 
         // A move names where the file goes, and a reason or grant root that is given stays.

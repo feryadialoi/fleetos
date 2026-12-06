@@ -79,7 +79,7 @@ fn last_fenced_object(text: &str) -> Option<Value> {
 pub(super) fn json_mail_line(value: Option<&Value>) -> String {
     match value {
         Some(v) => format!("result_json: {v}"),
-        None => "result_json: missing or invalid (the final text has no JSON object; read it with comos_result)".into(),
+        None => "result_json: missing or invalid (the final text has no JSON object; read it with fleetos_result)".into(),
     }
 }
 

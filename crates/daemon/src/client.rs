@@ -14,7 +14,7 @@ use crate::rpc::RpcError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("cannot reach comosd at {path}: {source}")]
+    #[error("cannot reach fleetosd at {path}: {source}")]
     Connect {
         path: String,
         source: std::io::Error,
@@ -23,7 +23,7 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Rpc(#[from] RpcError),
-    #[error("bad response from comosd: {0}")]
+    #[error("bad response from fleetosd: {0}")]
     Protocol(String),
 }
 
@@ -60,7 +60,7 @@ impl Conn {
             .lines
             .next_line()
             .await?
-            .ok_or_else(|| ClientError::Protocol("comosd closed the connection".into()))?;
+            .ok_or_else(|| ClientError::Protocol("fleetosd closed the connection".into()))?;
         let mut resp: Value =
             serde_json::from_str(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
         if let Some(err) = resp.get_mut("error").filter(|e| !e.is_null()) {
@@ -93,7 +93,7 @@ impl Client {
 
 /// A registered endpoint. The endpoint stays live while this value (its connection) exists.
 pub struct Presence {
-    /// Holds the connection open and reads it until comosd closes it.
+    /// Holds the connection open and reads it until fleetosd closes it.
     watch: tokio::task::JoinHandle<()>,
     closed: Option<tokio::sync::oneshot::Receiver<()>>,
     pub endpoint: Value,
@@ -101,7 +101,7 @@ pub struct Presence {
 }
 
 impl Presence {
-    /// Resolves when comosd closes the connection (it stopped or restarted). Only the first
+    /// Resolves when fleetosd closes the connection (it stopped or restarted). Only the first
     /// caller gets it.
     pub fn take_closed(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         self.closed.take()
@@ -115,7 +115,7 @@ impl Presence {
 
 impl Drop for Presence {
     fn drop(&mut self) {
-        // Ends the connection, which tells comosd this endpoint went away.
+        // Ends the connection, which tells fleetosd this endpoint went away.
         self.watch.abort();
     }
 }
@@ -131,9 +131,9 @@ impl Presence {
             .to_owned();
         let (tx, closed) = tokio::sync::oneshot::channel();
         let watch = tokio::spawn(async move {
-            // Own the whole connection: dropping its write half would close it for comosd.
+            // Own the whole connection: dropping its write half would close it for fleetosd.
             let mut conn = conn;
-            // comosd sends nothing more on this connection; the read ends when it goes away.
+            // fleetosd sends nothing more on this connection; the read ends when it goes away.
             while let Ok(Some(_)) = conn.lines.next_line().await {}
             let _ = tx.send(());
         });
@@ -167,9 +167,9 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
         if idle_exit_s > 0 {
             cmd.arg("--idle-exit").arg(idle_exit_s.to_string());
         }
-        cmd.env("COMOS_HOME", &paths.home)
+        cmd.env("FLEETOS_HOME", &paths.home)
             // Whoever starts it, the daemon and what it runs are no worker.
-            .env_remove("COMOS_WORKER")
+            .env_remove("FLEETOS_WORKER")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -190,5 +190,5 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| ClientError::Protocol("comosd did not start".into())))
+    Err(last.unwrap_or_else(|| ClientError::Protocol("fleetosd did not start".into())))
 }
