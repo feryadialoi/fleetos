@@ -279,7 +279,7 @@ impl Daemon {
         Ok(out)
     }
 
-    /// Every open ask on this machine, newest first, for `fleetos top`: who asked whom, where
+    /// Every open ask on this machine, newest first, for `fleetos console`: who asked whom, where
     /// it is, and what the turn answering it is doing. Asks past their time to live are left
     /// out; nothing will answer them.
     pub(super) fn asks(&self) -> RpcResult {

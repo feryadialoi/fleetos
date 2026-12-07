@@ -1,4 +1,4 @@
-//! `fleetos top`: the workers as a tree of who supervises whom, each row saying whether it is
+//! `fleetos console`: the workers as a tree of who supervises whom, each row saying whether it is
 //! working, stuck, or needs you, and the keys to act on it. Enter joins a terminal worker's
 //! real screen (`fleetos attach`); Ctrl-] there comes back here.
 //!
@@ -146,7 +146,7 @@ pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
             "top needs a terminal; for a feed use `fleetos events` (--follow), \
-             for one frame `fleetos top --once`",
+             for one frame `fleetos console --once`",
         );
     }
     let paths = match Paths::from_env() {

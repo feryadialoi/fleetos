@@ -168,7 +168,7 @@ to it skips the cold start: in a test with the fast tier, about 2 s instead of 6
 
 A hook finds its session through the fleetos MCP server its agent started, so register
 `fleetos mcp` as a direct command, not through a wrapper shell. Each hook nudge also reports the
-session's current model, so `fleetos peers` and `fleetos top` show which model each supervisor runs.
+session's current model, so `fleetos peers` and `fleetos console` show which model each supervisor runs.
 
 ### Pick the thinking
 
@@ -281,7 +281,7 @@ fleetos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in it
 fleetos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
 fleetos run -- cargo test                                  # pass or fail and the failing lines
 fleetos events --follow                                    # every worker's tasks, tool calls and replies, live
-fleetos top                                                # who works, who is stuck, who needs you
+fleetos console                                            # who works, who is stuck, who needs you; act on it
 fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
 fleetos approve <request_id> --allow                       # or --deny --note "why"
@@ -344,9 +344,9 @@ What a terminal worker does not report: the cost in dollars (claude's tokens are
 are not), and a command it leaves running in the background. The other kinds still run
 headless.
 
-### fleetos top
+### fleetos console
 
-`fleetos top` is the console for all of FleetOS: a tab for each part, and a form for each thing
+`fleetos console` (also `fleetos top`) controls all of FleetOS: a tab for each part, and a form for each thing
 you would otherwise type a command for. Its first tab shows every worker as a tree of who
 supervises whom, one row each, saying whether it is working, stuck, or needs you, and what it is
 doing or wants:
@@ -385,8 +385,8 @@ worker that made many tool calls without changing a file (`[workers] max_steps_w
 `done` says whether its check passed. A root that is an agent session shows the model it runs.
 
 It redraws when fleetosd records an event, not on a timer: it waits on the `events` feed. Workers
-on paired hosts are read again on each local change and on `r`. `fleetos top --focus <name>` keeps
-one supervisor's workers, by supervisor, worker or project; `fleetos top --once` prints one frame
+on paired hosts are read again on each local change and on `r`. `fleetos console --focus <name>` keeps
+one supervisor's workers, by supervisor, worker or project; `fleetos console --once` prints one frame
 without color (at `COLUMNS`, else 100) and fails when no daemon answers or `--focus` names
 nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and the numbers are
 `fleetos stats`.
@@ -486,7 +486,7 @@ nightly-deps-check   ● on
 ```
 
 - Each run spawns a new worker named after the schedule and ends it with the task. Its
-  approvals come to you, and `fleetos top` lists schedules under their own heading.
+  approvals come to you, and `fleetos console` lists schedules under their own heading.
 - `--why` is required and is shown with every run (`fleetos events` shows `scheduled`).
 - An agent's schedule (`fleetos_schedule`) is only proposed: it runs once you approve it with
   `a` in top or `fleetos schedule approve <name>`; `d` rejects it.

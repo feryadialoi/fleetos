@@ -249,7 +249,7 @@ pub(super) struct WorkerInfo {
     mcp_notes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
-    /// Stopped by `kill`, itself or as one under what was killed: `fleetos top` does not show it.
+    /// Stopped by `kill`, itself or as one under what was killed: `fleetos console` does not show it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     killed: bool,
     /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.

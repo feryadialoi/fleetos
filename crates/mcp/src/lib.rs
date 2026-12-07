@@ -485,7 +485,7 @@ fn lean_watch(v: &mut Value) {
 }
 
 /// Cut a daemon answer down to what the model needs to act (DESIGN.md section 16.8). The
-/// daemon's own answers stay whole for the CLI, `fleetos top` and paired hosts.
+/// daemon's own answers stay whole for the CLI, `fleetos console` and paired hosts.
 fn lean(tool: &str, mut v: Value) -> Value {
     match tool {
         "fleetos_send" | "fleetos_ask" => {

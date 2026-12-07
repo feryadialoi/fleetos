@@ -220,7 +220,7 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
 }
 
 /// One event's line, piece by piece with each color: time, badge, the agent kind's mark,
-/// worker, model and detail. The feed and `fleetos top`'s activity card both draw it.
+/// worker, model and detail. The feed and `fleetos console`'s activity card both draw it.
 pub(crate) fn line_pieces(
     time: &str,
     kind: &str,

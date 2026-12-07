@@ -245,8 +245,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// A live dashboard of the workers: who supervises whom, and what waits on you.
-    Top {
+    /// The console for all of FleetOS: workers, schedules, approvals, events, hosts and stats,
+    /// with forms to act on them. `fleetos top` still opens it.
+    #[command(alias = "top")]
+    Console {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
         once: bool,
@@ -397,7 +399,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once, focus } => top::run(once, focus),
+        Cmd::Console { once, focus } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
             command,
@@ -743,7 +745,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
         Cmd::Kinds
         | Cmd::Remark
         | Cmd::Parse { .. }
-        | Cmd::Top { .. }
+        | Cmd::Console { .. }
         | Cmd::Bench { .. }
         | Cmd::Run { .. } => {
             ExitCode::SUCCESS

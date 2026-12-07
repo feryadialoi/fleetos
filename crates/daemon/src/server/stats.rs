@@ -318,7 +318,7 @@ impl Daemon {
         Self::measured("wake", added);
     }
 
-    /// The report of what is in the window `since`, which the CLI, `fleetos top` and the
+    /// The report of what is in the window `since`, which the CLI, `fleetos console` and the
     /// `fleetos_stats` tool all show.
     pub(super) fn stats(&self, p: StatsParams) -> RpcResult {
         let since = p.since.as_deref().unwrap_or(DEFAULT_SINCE);

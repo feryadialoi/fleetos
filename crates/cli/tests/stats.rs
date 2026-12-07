@@ -1,5 +1,5 @@
 //! Telemetry (DESIGN.md section 16.4): what a real daemon measures, as `fleetos stats`, the
-//! `fleetos_stats` tool and the `fleetos top` stats view report it. Real `fleetos mcp` endpoints and
+//! `fleetos_stats` tool and the `fleetos console` stats view report it. Real `fleetos mcp` endpoints and
 //! shell scripts in place of the agent CLIs, no mocks. Only counts and the order of the
 //! percentiles are checked, never how long anything took.
 

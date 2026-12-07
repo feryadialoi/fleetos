@@ -301,7 +301,7 @@ impl Daemon {
                     str::to_owned,
                 ),
                 "check": spec["check"],
-                "approvals": "you (fleetos top, fleetos approve)",
+                "approvals": "you (fleetos console, fleetos approve)",
             },
             "when": {
                 "cron": s.cron,

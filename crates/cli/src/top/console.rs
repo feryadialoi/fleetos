@@ -1,4 +1,4 @@
-//! The control side of `fleetos top`: tabs for every part of FleetOS, forms that type a
+//! The control side of `fleetos console`: tabs for every part of FleetOS, forms that type a
 //! worker, a task, a steer, a note or a schedule, and the calls they make. The drawing is
 //! pure, as in `view`, so a test reads a frame without a terminal.
 

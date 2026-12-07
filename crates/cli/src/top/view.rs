@@ -1,4 +1,4 @@
-//! What `fleetos top` shows, from what fleetosd answers: one row per worker in a tree of who
+//! What `fleetos console` shows, from what fleetosd answers: one row per worker in a tree of who
 //! supervises whom, each saying whether it works, is stuck, or needs the person. Pure, so a
 //! test can draw it without a terminal.
 

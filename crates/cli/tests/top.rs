@@ -1,4 +1,4 @@
-//! `fleetos top` (DESIGN.md section 9.8): one frame of the dashboard with `--once`. A real daemon
+//! `fleetos console` (DESIGN.md section 9.8): one frame of the dashboard with `--once`. A real daemon
 //! and two shell scripts that speak claude's and pi's protocols, no mocks.
 
 mod common;
@@ -46,7 +46,7 @@ fn top(home: &Path, columns: Option<&str>) -> Command {
     cmd.env("FLEETOS_HOME", home)
         .env("TZ", "Asia/Kolkata")
         .env_remove("COLUMNS")
-        .arg("top");
+        .arg("console");
     if let Some(columns) = columns {
         cmd.env("COLUMNS", columns);
     }
@@ -371,7 +371,7 @@ fn hook_model_shows_in_peers_and_top_once() {
             .clone()
     };
 
-    // Before any hook reports a model, peers has none and `fleetos top --once` shows none.
+    // Before any hook reports a model, peers has none and `fleetos console --once` shows none.
     assert_eq!(peers_model(), Value::Null);
     let before = top(&home, None).arg("--once").output().expect("top before");
     assert!(before.status.success(), "{before:?}");

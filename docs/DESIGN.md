@@ -1581,3 +1581,5 @@ ssh on the VPS; a page served by fleetosd can come later on the same daemon call
   costs no further requests. Hosts and Stats are read when their tab opens and on `r`.
 - Keys are read as text, not single bytes, so a form takes any character; `K` (not `k`) kills
   because `j`/`k` still move the selection.
+- It is named `fleetos console`, since it is no longer only a view; `fleetos top` stays as an
+  alias so the old name still opens it.
