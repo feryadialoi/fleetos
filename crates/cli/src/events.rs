@@ -10,8 +10,14 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 use unicode_width::UnicodeWidthChar;
 
-/// The event kinds the feed shows; the rest (tool calls, notes) belong to `fleetos watch`.
-pub(crate) const KINDS: [&str; 8] = [
+/// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
+/// Notes stay in `fleetos watch`.
+pub(crate) const KINDS: [&str; 13] = [
+    "dispatched",
+    "tool",
+    "said",
+    "steered",
+    "stalled",
     "approval_needed",
     "approval_auto",
     "approval_answered",
@@ -239,16 +245,6 @@ pub(crate) fn model_name(model: Option<&str>) -> String {
     }
 }
 
-/// A supervisor's model id as shown: without a provider prefix before the last `/`, and `unknown`
-/// when its hooks have not reported one yet.
-pub(crate) fn supervisor_model_name(model: Option<&str>) -> String {
-    let id = one_line(model.unwrap_or(""));
-    match id.rsplit('/').next() {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => "unknown".to_owned(),
-    }
-}
-
 /// `text` cut to `columns`, ending in `…` when something was left out: the text, the columns
 /// it takes, and whether it is whole.
 pub(crate) fn fit(text: &str, columns: usize) -> (String, usize, bool) {
@@ -290,7 +286,15 @@ pub(crate) fn one_line(text: &str) -> String {
 pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     match kind {
-        // Not in the feed's KINDS; `fleetos top` shows tool calls.
+        "dispatched" => {
+            let first = field("prompt").trim().lines().next().unwrap_or("");
+            ("task", Color::Plain, first.to_owned())
+        }
+        "steered" => {
+            let first = field("text").trim().lines().next().unwrap_or("");
+            ("steer", Color::Amber, first.to_owned())
+        }
+        "stalled" => ("stalled", Color::Amber, field("note").to_owned()),
         "tool" => {
             let tool = field("name");
             let call = json!({ "tool": tool, "detail": field("detail"), "cwd": data["cwd"] });
@@ -303,7 +307,7 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             };
             ("tool", Color::Plain, detail)
         }
-        // A worker's narration between its tool calls; `fleetos top` shows it whole.
+        // A worker's narration between its tool calls, its first line.
         "said" => {
             let first = field("text").trim().lines().next().unwrap_or("");
             ("said", Color::Plain, first.to_owned())

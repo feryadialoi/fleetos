@@ -244,8 +244,7 @@ A worker can supervise workers of its own, within limits set in `[limits]` of
 workers under one top supervisor have used more tokens than that today, ended ones included. The
 count starts again at local midnight; `budget_window = "total"` makes it a budget of all time
 that never resets. A refusal says which limit and why, and for the budget when it resets, and
-`fleetos top` shows each worker's depth, which supervisor is `full`, and when focused the usage
-against the budget (`1.2k of 5.0k today`). The `fleetos` CLI run from a worker's own shell acts
+`fleetos stats` counts the refusals of each limit. The `fleetos` CLI run from a worker's own shell acts
 as that worker, not as you.
 
 A worker starts fleetos and none of the other MCP servers you have configured, which saves their
@@ -276,12 +275,14 @@ From the terminal, as the human supervisor:
 
 ```sh
 fleetos spawn --kind pi --tier fast --worktree --base origin/dev   # -> pi.myproject.w1
+fleetos spawn --kind claude --name "add receipt function"   # -> claude.add-receipt-function
 fleetos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
 fleetos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in its directory
 fleetos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
 fleetos run -- cargo test                                  # pass or fail and the failing lines
-fleetos events --follow                                    # every worker, live
-fleetos top                                                # the live dashboard
+fleetos events --follow                                    # every worker's tasks, tool calls and replies, live
+fleetos top                                                # who works, who is stuck, who needs you
+fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
 fleetos approve <request_id> --allow                       # or --deny --note "why"
 fleetos handover <task> --to claude --kill-old
@@ -308,103 +309,71 @@ cut; `--json` carries it whole as `model`.
 15:11:40  exited        ▲ agy.fleetos.w1          gemini-4-neon-high  code 0
 ```
 
+### Join a worker from any terminal
+
+With `[workers] terminal = ["claude", "agy"]` in `~/.fleetos/config.toml`, claude and agy workers
+run their real TUI in a terminal that fleetosd holds, instead of headless. fleetosd keeps
+driving them, and you can watch or take over from any terminal: Rex, Warp, iTerm, an ssh
+session.
+
+```sh
+fleetos spawn --kind claude          # in Rex or tmux, a pane opens beside you showing it
+fleetos attach claude.myproject.w1   # join it from any terminal; Ctrl-] leaves, it goes on
+fleetos screen claude.myproject.w1   # the screen as text, for a script or an agent
+```
+
+A spawn from Rex or tmux opens a pane running `fleetos attach` (`--no-pane`, or `pane: false`
+for the MCP tool, skips it). The pane is only a view: closing it leaves the worker running,
+and it closes when the worker ends. The last row says which worker it is and that Ctrl-]
+leaves. Several people can attach at once; the screen takes the size of the one who last
+attached or typed, and a smaller view shows the part around the cursor.
+
+fleetosd types each prompt in and follows the agent's OSC 7501 status reports (working, needs
+you, done). A request the policy leaves to you shows the agent's own dialog: answer it in the
+pane or with `fleetos approve`, whichever comes first. Workers start in their CLI's default
+permission mode whatever yours is, so every gated call reaches the policy, and a new folder's
+trust dialog is answered for them.
+
+- claude: its hooks (given per run with `--settings`) report each tool call, answer permission
+  requests and end the turn; the transcript gives what it said and its tokens.
+- agy: its dialog is answered with keys (a denial stops agy's turn, so the reason is typed as
+  the next message and the task goes on), and its `done` report carries the reply. Tool calls
+  come from the `PreToolUse` hook that install.sh adds to `~/.gemini/config/hooks.json`.
+
+What a terminal worker does not report: the cost in dollars (claude's tokens are counted, agy's
+are not), and a command it leaves running in the background. The other kinds still run
+headless.
+
 ### fleetos top
 
-`fleetos top` is the dashboard for supervising them: who supervises whom, what waits on you, and
-what the selected worker is doing, read from the daemon about once a second.
-
-The time beside a state is how long the worker has been in it: `busy` since its turn began,
-`checking` since the done check began, `waiting on you` (or another supervisor) since the
-request. Where the task has run for a different time, that follows, dimmed, if there is room:
-`◐ checking 1m18s · task 56m`.
+`fleetos top` shows every worker as a tree of who supervises whom, one row each, saying whether it
+is working, stuck, or needs you, and what it is doing or wants:
 
 ```
-╭─ FleetOS ─ mac ────────────────────────────────────────────────────────────────────────────────────╮
-│                                                 3 workers live · 1 waiting on you · 45.0k tokens │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ tree · who supervises whom ─────────────────────────────────────────────────────────────────────╮
-│   ▾ • human                                    supervisor                                        │
-│ › └─ ▾ ✻ claude.fleetos.w1    claude-sonnet-5-5  ● busy 19m00s            40.0k                    │
-│      ├─   π pi.fleetos.w1     claude-haiku-5-5   ○ idle                    5.0k                    │
-│      └─   ◆ codex.fleetos.w1  default            ⏸ waiting on you 5m00s · task 10m                 │
-│             ⇠ handed over from pi.fleetos.w1                                                       │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ ⏸ ◆ codex.fleetos.w1 wants to run ──────────────────────────── held: matched hold rule: git push ─╮
-│ git push origin main                                                   a allow · d deny · n note │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ task 0193… · claude-sonnet-5-5 · Add tests for parse() ─────────────────────────────────────────╮
-│ 10:00:00  spawned       in /w                                                                    │
-│ 10:01:02  tool          Bash cargo test                                                          │
-│ 10:01:03  tool          Read src/lib.rs                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q
+FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
+
+▾ human
+› ├─ ▣ claude.app.w1     claude sonnet-5-5  ● working 4m      "Add NMS retry"   Edit api.ts · 12s ago
+  │  └─   claude.app.w3  claude haiku       ⏸ needs you 30s   "Run e2e"         wants: Bash git push origin dev
+  ├─   pi.app.w4         pi                 ⚠ stalled 6m      "Port bridge"     14 calls, no file changed
+  └─   codex.app.w5      codex              ✓ done 20s        "Fix lint"        check passed · cargo clippy
+▾ claude.site · claude-opus-5-5
+  └─   pi.site.w9        pi                 ○ idle
+
+↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit
 ```
 
-| Key | Does |
-|---|---|
-| `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
-| `s` | the stats of the last hour, a card for each part of `fleetos stats` |
-| `b` | the board: a table of the tasks (task, worker, repo, branch, PR, role, state, last change), unfinished first and newest change first; a task whose PR another worker also implements is amber with a mark |
-| arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
-| `enter` | open or close the selected worker's detail card. When that worker is asking, or the screen cuts or hides the request, show the whole request wrapped over the screen (`enter` or `esc` back); `a` works there once all of the command or path fits |
-| `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
-| `[`, `]` | while focused, the previous or next supervisor |
-| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card. Only what is on screen is answered: `a` needs the whole command or path shown, uncut; `d` and `n` need part of it |
-| `e` | show or hide exited workers. They are hidden at first, and the footer says how many; killed ones never show |
-| `c`, `h` | cancel the selected worker's task (asks y/n), or hand it over with wrap-up to a kind or worker |
-| `q` | quit |
+`▣` marks a terminal worker: `enter` joins its screen as `fleetos attach` does, and Ctrl-] comes
+back. `a` and `d` answer what the selected worker waits on, `c` cancels its task. `stalled` is a
+worker that made many tool calls without changing a file (`[workers] max_steps_without_change`);
+`done` says whether its check passed. A root that is an agent session shows the model it runs.
 
-With several supervisors at once, such as one per project, `f` focuses one: a card for each
-worker under it (what it runs now, its done check, usage and branch, or the command that waits
-on you and why), and the activity of those workers only, tool calls included, in the lines of
-`fleetos events`. The cards are the tree: a worker's own workers follow it, indented under it with
-branch lines, in the order they were spawned, and exited ones come last and dimmed. Direct
-workers with none of their own share a row where the screen is wide enough. `a`, `d`, `n`, `c`
-and `h` act on the selected card. `fleetos top --focus <name>` opens focused, by supervisor,
-worker or project.
-
-```
-╭─ FleetOS ─ mac ─ focus: • human · 1 of 2 ─────────────────────────────────── [ ] switch · esc all ─╮
-│                                                 3 workers live · 1 waiting on you · 45.0k tokens │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ focus · a card per worker ──────────────────────────────────────────────────────────────────────╮
-│ ╭─ › ✻ claude.fleetos.w1 · claude-sonnet-5-5 ────────────────────────────────────────────────────╮ │
-│ │ ● busy 19m00s  task 7c1e9a40 Add tests for parse()                                           │ │
-│ │ now Bash cargo clippy                                                                        │ │
-│ │ check cargo test --workspace · failed: 1 test failed                                         │ │
-│ │ 40.0k · fleetos/claude.fleetos.w1                                                                │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ ├─ ╭─ π pi.fleetos.w1 · claude-haiku-5-5 ────────────────────────────────────────────────────────╮ │
-│ │  │ ○ idle  task 2b8d06f3 Sketch the parser                                                   │ │
-│ │  │ now no tool call yet                                                                      │ │
-│ │  │ no done check                                                                             │ │
-│ │  │ █  5.0k · no worktree                                                                     │ │
-│ │  ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ └─ ╭─ ◆ codex.fleetos.w1 · default ──────────────────────────────────────────────────────────────╮ │
-│    │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                  │ │
-│    │ git push origin main                                                                      │ │
-│    │ held: matched hold rule: git push                                                         │ │
-│    │ no usage yet · no worktree                                                                │ │
-│    ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ activity · these workers only ──────────────────────────────────────────────────────────────────╮
-│ 10:00:00  spawned       ✻ claude.fleetos.w1       claude-sonnet-5-5   in /w                        │
-│ 10:00:01  spawned       π pi.fleetos.w1           claude-haiku-5-5    in /w                        │
-│ 10:00:02  spawned       ◆ codex.fleetos.w1        default             in /w                        │
-│ 10:01:30  cancelled     π pi.fleetos.w1           claude-haiku-5-5                                 │
-│ 10:15:00  ask           ◆ codex.fleetos.w1        default             git push origin main         │
-│ 10:15:50  tool          ✻ claude.fleetos.w1       claude-sonnet-5-5   Bash cargo build             │
-│ 10:16:40  check failed  ✻ claude.fleetos.w1       claude-sonnet-5-5   1 test failed                │
-│ 10:18:20  tool          ✻ claude.fleetos.w1       claude-sonnet-5-5   Bash cargo clippy            │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q
-```
-
-It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
-and a worker resumed after a daemon restart keeps its total, as in `fleetos status`. `fleetos top --once` prints one frame
-without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
-answers, or when `--focus` names nothing. `--view tree|graph|timeline|stats|board` picks the view it
-opens in.
+It redraws when fleetosd records an event, not on a timer: it waits on the `events` feed. Workers
+on paired hosts are read again on each local change and on `r`. `fleetos top --focus <name>` keeps
+one supervisor's workers, by supervisor, worker or project; `fleetos top --once` prints one frame
+without color (at `COLUMNS`, else 100) and fails when no daemon answers or `--focus` names
+nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and the numbers are
+`fleetos stats`.
 
 ### fleetos stats
 
@@ -452,8 +421,7 @@ under way in the one it began in (created, queued or asked), so a long task that
 in today's report. Something still under way, or stored before a time was measured, is counted
 but is in no percentile. Tokens and cost are
 those of worker tasks and woken turns, as each CLI reports them; a woken turn is under no
-supervisor, so it has its own `woken turns` row. The
-same report is the `s` view of `fleetos top` for the last hour, and the MCP tool `fleetos_stats`
+supervisor, so it has its own `woken turns` row. The MCP tool `fleetos_stats`
 (`since`) gives it to an agent as compact JSON, so a supervisor can check its own cost.
 Measuring starts with the build that has it: an older database is kept as it is and what it
 holds is not in the report. Measures are kept 30 days (`[metrics] keep_days` in

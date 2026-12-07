@@ -1,5 +1,6 @@
 //! The `fleetos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod attach;
 mod bench;
 mod events;
 mod hook;
@@ -144,6 +145,13 @@ enum Cmd {
         /// Run with the CLI's default model when the tier maps to none (else refused).
         #[arg(long)]
         allow_default_model: bool,
+        /// Do not open a pane that shows a terminal worker (one opens in Rex or tmux).
+        #[arg(long)]
+        no_pane: bool,
+        /// What it is for, in at most 4 words: "add receipt function" names it
+        /// claude.add-receipt-function.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -223,7 +231,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What the workers did, across all tasks: approvals, task ends, checks and exits.
+    /// What the workers do, across all tasks: tasks given, tool calls, what they say, approvals,
+    /// checks, ends and exits.
     Events {
         /// Keep printing new events as they come.
         #[arg(long)]
@@ -240,13 +249,9 @@ enum Cmd {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
         once: bool,
-        /// Open focused on one supervisor's workers: its name, one of its workers, or their
-        /// project.
+        /// Show one supervisor's workers: its name, one of its workers, or their project.
         #[arg(long)]
         focus: Option<String>,
-        /// The view to open in: tree, graph, timeline, stats or board.
-        #[arg(long, value_enum)]
-        view: Option<top::state::View>,
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
@@ -303,6 +308,14 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Join a terminal worker's live screen from this terminal: watch it, type to it, answer
+    /// its dialogs. Ctrl-] detaches and leaves it running.
+    Attach { worker: String },
+    /// Print a terminal worker's screen as it is now.
+    Screen { worker: String },
+    /// Run by a terminal worker's hooks (fleetosd sets them up).
+    #[command(hide = true)]
+    TerminalHook { event: String },
     /// Forget exited workers, their finished tasks and events; `stats` totals stay.
     Prune {
         /// Only those that exited longer ago than this, such as 30m, 24h or 7d.
@@ -370,7 +383,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once, focus, view } => top::run(once, focus, view),
+        Cmd::Top { once, focus } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
             command,
@@ -543,6 +556,8 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             bypass,
             no_hold,
             allow_default_model,
+            no_pane,
+            name,
         } => {
             let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
             let hold = no_hold.then_some(false);
@@ -553,8 +568,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true) });
-            print(Client::new(paths).call("spawn", p).await)
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name });
+            let mut spawned = Client::new(paths).call("spawn", p).await;
+            if let Ok(v) = &mut spawned {
+                show(v, no_pane);
+            }
+            print(spawned)
         }
         Cmd::Dispatch {
             worker,
@@ -660,6 +679,28 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 .call("kill", json!({ "as": caller(), "worker": worker }))
                 .await,
         ),
+        Cmd::Attach { worker } => match attach::attach(&paths, &worker).await {
+            Ok(attach::Ended::Detached) => {
+                println!("detached from {worker}; it keeps running");
+                ExitCode::SUCCESS
+            }
+            Ok(attach::Ended::WorkerGone) => {
+                println!("{worker} ended");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Cmd::Screen { worker } => match Client::new(paths)
+            .call("screen", json!({ "worker": worker }))
+            .await
+        {
+            Ok(v) => {
+                print!("{}", v["text"].as_str().unwrap_or(""));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        Cmd::TerminalHook { event } => attach::hook(paths, &event).await,
         Cmd::Prune { older_than } => print(
             Client::new(paths)
                 .call("prune", json!({ "as": caller(), "older_than": older_than }))
@@ -782,6 +823,20 @@ async fn start_daemon(paths: &Paths) -> Result<(), String> {
     fleetos_daemon::ensure_running(paths, &exe)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Open a pane on a terminal worker just spawned, and say where in its answer as `pane`.
+fn show(spawned: &mut Value, no_pane: bool) {
+    let Some(name) = spawned["name"].as_str().map(str::to_owned) else {
+        return;
+    };
+    if no_pane || spawned["terminal"] != json!(true) {
+        return;
+    }
+    spawned["pane"] = match fleetos_daemon::pane::open(&name) {
+        Ok(at) => json!(at),
+        Err(why) => json!(format!("none: {why}")),
+    };
 }
 
 fn print(r: Result<Value, fleetos_daemon::client::ClientError>) -> ExitCode {

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use fleetos_daemon::Client;
 use serde_json::{Value, json};
 
-use crate::top::layout::tokens;
+use crate::top::tokens;
 
 /// One part of the report: a title and its lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ fn time(ms: &Value) -> String {
     match ms {
         ..1000 => format!("{ms}ms"),
         1000..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
-        _ => crate::top::layout::age(ms),
+        _ => crate::top::age(ms),
     }
 }
 

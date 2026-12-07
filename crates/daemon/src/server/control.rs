@@ -51,6 +51,8 @@ pub(super) struct WorkerSlot {
     /// Counts the waits of the current task on background jobs, so a bound set for an
     /// earlier wait does not end a later one.
     background_waits: u64,
+    /// A terminal worker's PTY, which `fleetos attach` joins.
+    pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -250,6 +252,9 @@ pub(super) struct WorkerInfo {
     /// Stopped by `kill`, itself or as one under what was killed: `fleetos top` does not show it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     killed: bool,
+    /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    terminal: bool,
 }
 
 impl WorkerInfo {
@@ -405,6 +410,39 @@ pub(super) struct SpawnParams {
     /// Run the CLI's own default model when the tier has none for this kind.
     #[serde(default)]
     allow_default_model: Option<bool>,
+    /// What it is for, in at most 4 words: it is named `<kind>.<words-joined-by-dashes>`
+    /// instead of `<kind>.<project>.w<n>`.
+    name: Option<String>,
+}
+
+/// The longest name a spawn may give, in words.
+const NAME_WORDS: usize = 4;
+
+/// `add receipt function` as a worker name's part: lowercase words of letters and digits,
+/// joined by dashes. Refused when it has none, or more than [`NAME_WORDS`].
+fn name_part(name: &str) -> Result<String, RpcError> {
+    let words: Vec<String> = name
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        .map(|w| {
+            w.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "name {name:?} has no letters or digits to name a worker by"
+        )));
+    }
+    if words.len() > NAME_WORDS {
+        return Err(RpcError::invalid_params(format!(
+            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS}",
+            words.len()
+        )));
+    }
+    Ok(words.join("-"))
 }
 
 #[derive(Deserialize)]
@@ -1061,7 +1099,7 @@ fn create_worktree(
 }
 
 impl Daemon {
-    fn workers(&self) -> MutexGuard<'_, Workers> {
+    pub(super) fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -1369,6 +1407,7 @@ impl Daemon {
                 "{cwd} is not a directory"
             )));
         }
+        let named = p.name.as_deref().map(name_part).transpose()?;
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model,
@@ -1406,7 +1445,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
@@ -1465,6 +1504,7 @@ impl Daemon {
         worktree: bool,
         base: Option<String>,
         mode: Mode,
+        named: Option<String>,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1482,7 +1522,11 @@ impl Daemon {
         let mut n = 0u32;
         let name = loop {
             n += 1;
-            let name = format!("{kind}.{project}.w{n}");
+            let name = match (&named, n) {
+                (Some(part), 1) => format!("{kind}.{part}"),
+                (Some(part), n) => format!("{kind}.{part}-{n}"),
+                (None, n) => format!("{kind}.{project}.w{n}"),
+            };
             if self.reserve_name(&name, &lineage, root.as_deref())? {
                 break name;
             }
@@ -1772,7 +1816,14 @@ impl Daemon {
                 ],
             }),
         };
-        let handle = fleetos_workers::spawn(&spec).map_err(|e| {
+        let in_terminal = matches!(row.kind, AgentKind::Claude | AgentKind::Agy)
+            && self.cfg.workers.terminal.contains(&row.kind);
+        let started = if in_terminal {
+            fleetos_workers::terminal::spawn(&spec, &self.exe, &self.home)
+        } else {
+            fleetos_workers::spawn(&spec)
+        };
+        let handle = started.map_err(|e| {
             RpcError::app(
                 "spawn_failed",
                 format!("cannot start {}: {e}", spec.program),
@@ -1802,6 +1853,7 @@ impl Daemon {
             mcp_notes: missing.clone(),
             started_at: row.started_at,
             killed: false,
+            terminal: handle.terminal.is_some(),
         };
         let mut workers = self.workers();
         // From here the slot holds the name. Released in the same locked step, and before
@@ -1826,6 +1878,7 @@ impl Daemon {
                 retries: 0,
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
+                terminal: handle.terminal,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2070,6 +2123,38 @@ impl Daemon {
                 }
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
+            Event::ApprovalSettled { request } => {
+                // Answered by a person in the worker's own terminal.
+                let mut settled = None;
+                if let Some(w) = self.workers().get_mut(name) {
+                    let public = w
+                        .approvals
+                        .iter()
+                        .find(|(_, a)| a.request == request)
+                        .map(|(id, _)| id.clone());
+                    if let Some(a) = public.as_ref().and_then(|id| w.approvals.remove(id)) {
+                        settled = Some((public.unwrap_or_default(), a, w.info.cwd.clone()));
+                    }
+                    if w.approvals.is_empty() && w.info.state == "awaiting_approval" {
+                        w.info.state = "busy";
+                    }
+                }
+                if let Some((public, a, cwd)) = settled {
+                    let _ = self.store().set_task_state(
+                        a.task,
+                        "running",
+                        None,
+                        OffsetDateTime::now_utc(),
+                    );
+                    self.event(
+                        Some(a.task),
+                        name,
+                        "approval_answered",
+                        json!({ "tool": a.tool, "detail": a.detail, "cwd": cwd,
+                            "request_id": public, "by": "terminal" }),
+                    );
+                }
+            }
             Event::Exited { code, stderr } => {
                 let exiting = self.mark_exited(name);
                 // However it ended, the workers under it have lost their supervisor.
@@ -2333,6 +2418,7 @@ impl Daemon {
             false,
             None,
             mode,
+            None,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -3118,7 +3204,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -3427,6 +3513,15 @@ fn answer_note(allow: bool, note: Option<&str>, held: Option<&str>) -> Option<St
 mod tests {
 
     #[test]
+    fn a_spawn_name_is_at_most_four_words() {
+        assert_eq!(name_part("Add receipt function").ok().as_deref(), Some("add-receipt-function"));
+        assert_eq!(name_part("fix  the_login-bug!").ok().as_deref(), Some("fix-the-login-bug"));
+        assert!(name_part("one two three four five").is_err());
+        assert!(name_part(" -- ").is_err());
+    }
+
+
+    #[test]
     fn a_denied_held_request_tells_the_worker_the_rest_may_run() {
         let held = Some("matched hold rule: cmd:git push *");
         let n = answer_note(false, None, held).expect("note");
@@ -3611,6 +3706,7 @@ mod tests {
             worktree,
             None,
             Mode::default(),
+            None,
         )
             .map(|w| w.name)
     }
@@ -3648,6 +3744,7 @@ mod tests {
                 mcp_notes: Vec::new(),
                 started_at: OffsetDateTime::now_utc(),
                 killed: false,
+                terminal: false,
             },
             commands: mpsc::unbounded_channel().0,
             kill: None,
@@ -3664,6 +3761,7 @@ mod tests {
             retries: 0,
             steps: steps::StepGuard::default(),
             background_waits: 0,
+            terminal: None,
         }
     }
 

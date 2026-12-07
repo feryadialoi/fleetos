@@ -1,0 +1,727 @@
+//! What `fleetos top` shows, from what fleetosd answers: one row per worker in a tree of who
+//! supervises whom, each saying whether it works, is stuck, or needs the person. Pure, so a
+//! test can draw it without a terminal.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+use time::OffsetDateTime;
+
+/// What fleetosd said, local and from paired hosts.
+#[derive(Default)]
+pub struct Fleet {
+    pub workers: Vec<Value>,
+    pub tasks: Vec<Value>,
+    pub approvals: Vec<Value>,
+    /// The model each live agent session runs, by endpoint name: a supervisor's.
+    pub models: HashMap<String, String>,
+    /// Asks between agents not yet answered.
+    pub asks_open: usize,
+    /// Hosts that could not be read, and why.
+    pub unreachable: Vec<(String, String)>,
+}
+
+/// What the event stream told about each worker and task, beyond the snapshot.
+#[derive(Default)]
+pub struct Activity {
+    /// Worker -> its last tool call: (tool, detail, when, in ms).
+    pub last_tool: HashMap<String, (String, String, i64)>,
+    /// Task -> the stall note.
+    pub stalled: HashMap<String, String>,
+    /// Task -> the check command.
+    pub check: HashMap<String, String>,
+    /// Task -> whether its check passed.
+    pub checked: HashMap<String, bool>,
+}
+
+impl Activity {
+    /// Take in one event of the `events` feed.
+    pub fn add(&mut self, e: &Value) {
+        let worker = text(e, "worker");
+        let task = text(e, "task");
+        let data = &e["data"];
+        match text(e, "kind").as_str() {
+            "tool" => {
+                let at = ms(e["at"].as_str());
+                self.last_tool
+                    .insert(worker, (text(data, "name"), text(data, "detail"), at));
+            }
+            "stalled" => {
+                self.stalled.insert(task, text(data, "note"));
+            }
+            "checking" => {
+                self.check.insert(task, text(data, "command"));
+            }
+            "check" => {
+                self.checked
+                    .insert(task, data["passed"].as_bool().unwrap_or(false));
+            }
+            "started" => {
+                self.stalled.remove(&task);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How a worker stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Starting,
+    Working,
+    NeedsYou,
+    Stalled,
+    Checking,
+    Done,
+    Failed,
+    Cancelled,
+    Idle,
+}
+
+impl Standing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Standing::Starting => "… starting",
+            Standing::Working => "● working",
+            Standing::NeedsYou => "⏸ needs you",
+            Standing::Stalled => "⚠ stalled",
+            Standing::Checking => "◌ checking",
+            Standing::Done => "✓ done",
+            Standing::Failed => "✗ failed",
+            Standing::Cancelled => "◼ cancelled",
+            Standing::Idle => "○ idle",
+        }
+    }
+
+    /// The ANSI color of its label.
+    pub fn color(self) -> &'static str {
+        match self {
+            Standing::Working => "\x1b[32m",
+            Standing::NeedsYou => "\x1b[1;33m",
+            Standing::Stalled | Standing::Failed => "\x1b[1;31m",
+            Standing::Checking => "\x1b[36m",
+            Standing::Done => "\x1b[2;32m",
+            _ => "\x1b[2m",
+        }
+    }
+}
+
+/// One line of the tree.
+#[derive(Debug, Clone)]
+pub enum Row {
+    /// A supervisor that is no worker shown here: `human`, or an agent session, with the
+    /// model it runs when known.
+    Root(String, Option<String>),
+    Worker(WorkerRow),
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerRow {
+    pub name: String,
+    /// Input, output and cached tokens of its turns so far.
+    pub tokens: u64,
+    /// The tree lines before the name.
+    pub prefix: String,
+    pub what: String,
+    pub standing: Standing,
+    /// How long it has stood so, when that is known.
+    pub since: Option<i64>,
+    pub title: String,
+    /// The last thing worth knowing: what it does, wants, or how it ended.
+    pub note: String,
+    /// It runs in a terminal fleetosd holds: enter attaches.
+    pub terminal: bool,
+    /// Its current task, to cancel.
+    pub task: Option<String>,
+    /// Its oldest open approval, to answer.
+    pub approval: Option<String>,
+}
+
+fn text(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// An RFC 3339 time in ms since the epoch, 0 when there is none.
+pub fn ms(at: Option<&str>) -> i64 {
+    at.and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+        .map(|t| i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// `950`, `1.2k`, `3.4M`.
+pub fn tokens(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..999_950 => format!("{:.1}k", n as f64 / 1000.0),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// `42s`, `5m07s`, `1h04m`.
+pub fn age(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// A duration to the minute, for one that is only background: `42s`, `56m`, `1h04m`.
+pub fn rough_age(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s @ 60..3600 => format!("{}m", s / 60),
+        _ => age(ms),
+    }
+}
+
+/// What a tool call is about, short: a command, a file name, a pattern.
+fn gist(tool: &str, detail: &str) -> String {
+    let what = serde_json::from_str::<Value>(detail)
+        .ok()
+        .and_then(|v| {
+            for key in [
+                "command",
+                "file_path",
+                "notebook_path",
+                "path",
+                "pattern",
+                "url",
+                "query",
+            ] {
+                if let Some(s) = v[key].as_str() {
+                    return Some(if key.ends_with("path") {
+                        s.rsplit('/').next().unwrap_or(s).to_owned()
+                    } else {
+                        s.to_owned()
+                    });
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| detail.to_owned());
+    let what: String = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{tool} {what}").trim().to_owned()
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// The rows to show at `now` (ms), workers under their supervisors. `focus` keeps only what
+/// is under one supervisor, worker or project.
+pub fn rows(fleet: &Fleet, act: &Activity, now: i64, focus: Option<&str>) -> Vec<Row> {
+    let live: Vec<&Value> = fleet
+        .workers
+        .iter()
+        .filter(|w| w["state"] != "exited" && w["killed"] != Value::Bool(true))
+        .collect();
+    let names: HashSet<String> = live.iter().map(|w| text(w, "name")).collect();
+    let tasks: HashMap<String, &Value> = fleet.tasks.iter().map(|t| (text(t, "id"), t)).collect();
+    // A worker's newest task, for one that has none running.
+    let mut latest: HashMap<String, &Value> = HashMap::new();
+    for t in &fleet.tasks {
+        let w = text(t, "worker");
+        if latest
+            .get(&w)
+            .is_none_or(|l| text(l, "created_at") < text(t, "created_at"))
+        {
+            latest.insert(w, t);
+        }
+    }
+    let mut asks: HashMap<String, &Value> = HashMap::new();
+    for a in &fleet.approvals {
+        asks.entry(text(a, "worker")).or_insert(a);
+    }
+
+    let mut under: HashMap<String, Vec<&Value>> = HashMap::new();
+    for w in &live {
+        under.entry(text(w, "supervisor")).or_default().push(w);
+    }
+    for list in under.values_mut() {
+        list.sort_by_key(|w| text(w, "started_at"));
+    }
+    let mut roots: Vec<String> = under
+        .keys()
+        .filter(|s| !names.contains(*s))
+        .cloned()
+        .collect();
+    roots.sort_by_key(|r| (r != "human", r.clone()));
+
+    let wanted = |root: &str| -> bool {
+        let Some(f) = focus else { return true };
+        if root == f {
+            return true;
+        }
+        // A worker under it, or its project.
+        let mut stack = vec![root.to_owned()];
+        while let Some(s) = stack.pop() {
+            for w in under.get(&s).into_iter().flatten() {
+                let name = text(w, "name");
+                if name == f || text(w, "project") == f {
+                    return true;
+                }
+                stack.push(name);
+            }
+        }
+        false
+    };
+
+    let mut out = Vec::new();
+    for root in roots.iter().filter(|r| wanted(r)) {
+        out.push(Row::Root(root.clone(), fleet.models.get(root).cloned()));
+        let mut stack: Vec<(&Value, String, bool)> = under
+            .get(root)
+            .map(|list| {
+                list.iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, w)| (*w, String::new(), i + 1 == list.len()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        while let Some((w, indent, last)) = stack.pop() {
+            let name = text(w, "name");
+            let prefix = format!("{indent}{}", if last { "└─ " } else { "├─ " });
+            out.push(Row::Worker(worker_row(
+                w, &prefix, &tasks, &latest, &asks, act, now,
+            )));
+            let child_indent = format!("{indent}{}", if last { "   " } else { "│  " });
+            if let Some(kids) = under.get(&name) {
+                for (i, k) in kids.iter().enumerate().rev() {
+                    stack.push((*k, child_indent.clone(), i + 1 == kids.len()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn worker_row(
+    w: &Value,
+    prefix: &str,
+    tasks: &HashMap<String, &Value>,
+    latest: &HashMap<String, &Value>,
+    asks: &HashMap<String, &Value>,
+    act: &Activity,
+    now: i64,
+) -> WorkerRow {
+    let name = text(w, "name");
+    let model = text(w, "model");
+    let what = if model.is_empty() {
+        text(w, "kind")
+    } else {
+        // Without its provider, as `opencode-go/claude-haiku-5-5` is `haiku-5-5`.
+        let model = model.rsplit('/').next().unwrap_or(&model);
+        format!(
+            "{} {}",
+            text(w, "kind"),
+            model.trim_start_matches("claude-")
+        )
+    };
+    let current = w["current_task"].as_str().map(str::to_owned);
+    let task = current
+        .as_ref()
+        .and_then(|id| tasks.get(id).copied())
+        .or_else(|| latest.get(&name).copied());
+    let task_id = task.map(|t| text(t, "id"));
+    let title = task
+        .map(|t| first_line(&text(t, "prompt")))
+        .unwrap_or_default();
+    let since_task = task.map(|t| ms(t["updated_at"].as_str().or(t["created_at"].as_str())));
+    let tool = act.last_tool.get(&name);
+    let doing = tool
+        .map(|(t, d, at)| format!("{} · {} ago", gist(t, d), rough_age(now - at)))
+        .unwrap_or_default();
+    let ask = asks.get(&name);
+    let state = text(w, "state");
+    let stalled = task_id.as_ref().and_then(|id| act.stalled.get(id));
+    let (standing, since, note) = match state.as_str() {
+        "starting" => (
+            Standing::Starting,
+            Some(ms(w["started_at"].as_str())),
+            String::new(),
+        ),
+        "awaiting_approval" => {
+            let wants = ask
+                .map(|a| gist(&text(a, "tool"), &text(a, "detail")))
+                .unwrap_or_default();
+            (Standing::NeedsYou, since_task, format!("wants: {wants}"))
+        }
+        "checking" => {
+            let cmd = task_id.as_ref().and_then(|id| act.check.get(id)).cloned();
+            let cmd = cmd
+                .or_else(|| task.map(|t| text(t, "check")))
+                .unwrap_or_default();
+            (Standing::Checking, since_task, cmd)
+        }
+        "busy" if stalled.is_some() => (
+            Standing::Stalled,
+            since_task,
+            stalled.cloned().unwrap_or_default(),
+        ),
+        "busy" => (
+            Standing::Working,
+            task.map(|t| ms(t["created_at"].as_str())),
+            doing,
+        ),
+        _ => match task.map(|t| text(t, "state")).as_deref() {
+            Some("done") => {
+                let id = task_id.clone().unwrap_or_default();
+                let note = match (act.checked.get(&id), task.map(|t| text(t, "check"))) {
+                    (Some(true), Some(c)) if !c.is_empty() => format!("check passed · {c}"),
+                    _ => first_line(&task.map(|t| text(t, "result")).unwrap_or_default()),
+                };
+                (Standing::Done, since_task, note)
+            }
+            Some("failed") => (
+                Standing::Failed,
+                since_task,
+                first_line(&task.map(|t| text(t, "result")).unwrap_or_default()),
+            ),
+            Some("cancelled") => (Standing::Cancelled, since_task, String::new()),
+            _ => (Standing::Idle, None, String::new()),
+        },
+    };
+    let usage = &w["usage"];
+    let tokens = ["input_tokens", "output_tokens", "cached_tokens"]
+        .iter()
+        .map(|k| usage[*k].as_u64().unwrap_or(0))
+        .sum();
+    WorkerRow {
+        name,
+        tokens,
+        prefix: prefix.to_owned(),
+        what,
+        standing,
+        since: since.filter(|s| *s > 0).map(|s| now - s),
+        title,
+        note,
+        terminal: w["terminal"] == Value::Bool(true),
+        task: current,
+        approval: ask.map(|a| text(a, "request_id")),
+    }
+}
+
+/// Cut `s` to `width` columns, with `…` when cut.
+pub fn fit(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut used = 0;
+    let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
+    if total <= width {
+        return s.to_owned();
+    }
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
+fn pad(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let s = fit(s, width);
+    let w = s.width();
+    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
+}
+
+/// The header: where, how many, and what needs the person.
+pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
+    let workers: Vec<&WorkerRow> = rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Worker(w) => Some(w),
+            Row::Root(..) => None,
+        })
+        .collect();
+    let count = |s: Standing| workers.iter().filter(|w| w.standing == s).count();
+    let mut parts = vec![
+        format!("FleetOS · {host}"),
+        format!("{} workers", workers.len()),
+    ];
+    let working = count(Standing::Working);
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    let needs = count(Standing::NeedsYou);
+    if needs > 0 {
+        parts.push(format!("{needs} needs you"));
+    }
+    let stalled = count(Standing::Stalled);
+    if stalled > 0 {
+        parts.push(format!("{stalled} stalled"));
+    }
+    if fleet.asks_open > 0 {
+        parts.push(format!("{} asks open", fleet.asks_open));
+    }
+    let used: u64 = workers.iter().map(|w| w.tokens).sum();
+    if used > 0 {
+        parts.push(format!("{} tokens", tokens(used)));
+    }
+    for (host, why) in &fleet.unreachable {
+        parts.push(format!("{host}: {why}"));
+    }
+    parts.join(" · ")
+}
+
+/// The columns a row keeps for what its worker does or wants before its title gets any.
+const NOTE_MIN: usize = 34;
+const TITLE_MAX: usize = 26;
+
+pub const KEYS: &str = "↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit";
+
+/// The rows as lines of at most `width` columns, the `selected` worker marked. With `color`,
+/// states are colored and the selection is shown reversed.
+pub fn lines(rows: &[Row], selected: Option<&str>, width: usize, color: bool) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let workers = rows.iter().filter_map(|r| match r {
+        Row::Worker(w) => Some(w),
+        Row::Root(..) => None,
+    });
+    let name_w = workers
+        .clone()
+        .map(|w| w.prefix.width() + w.name.width() + 4)
+        .max()
+        .unwrap_or(0)
+        .min(width / 3);
+    let what_w = workers.map(|w| w.what.width()).max().unwrap_or(0).min(18);
+    let state_w = 18;
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Row::Root(name, model) => {
+                let model = model
+                    .as_ref()
+                    .map(|m| format!(" · {m}"))
+                    .unwrap_or_default();
+                out.push(fit(&format!("▾ {name}{model}"), width));
+            }
+            Row::Worker(w) => {
+                let mark = if selected == Some(w.name.as_str()) {
+                    "›"
+                } else {
+                    " "
+                };
+                let tty = if w.terminal { "▣ " } else { "  " };
+                let since = w.since.map(rough_age).unwrap_or_default();
+                let state = format!("{} {since}", w.standing.label());
+                let left = format!(
+                    "{mark} {}{}  {}",
+                    pad(&format!("{}{tty}{}", w.prefix, w.name), name_w),
+                    pad(&w.what, what_w),
+                    pad(&state, state_w),
+                );
+                let rest = width.saturating_sub(left.width());
+                // What it does or wants comes first: the title gets what is left beyond it.
+                let title_w = rest.saturating_sub(NOTE_MIN).min(TITLE_MAX);
+                let tail = if w.title.is_empty() || title_w < 8 {
+                    fit(&w.note, rest)
+                } else {
+                    let title = format!("\"{}\"", fit(&w.title, title_w - 2));
+                    fit(&format!("{}  {}", pad(&title, title_w), w.note), rest)
+                };
+                let line = fit(format!("{left}{tail}").trim_end(), width);
+                if color {
+                    let line = line.replacen(
+                        w.standing.label(),
+                        &format!("{}{}\x1b[0m", w.standing.color(), w.standing.label()),
+                        1,
+                    );
+                    if mark == "›" {
+                        out.push(format!("\x1b[7m{line}\x1b[0m"));
+                    } else {
+                        out.push(line);
+                    }
+                } else {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn at(ms_ago: i64) -> String {
+        let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(NOW - ms_ago) * 1_000_000)
+            .expect("time");
+        t.format(&time::format_description::well_known::Rfc3339)
+            .expect("format")
+    }
+
+    fn fleet() -> Fleet {
+        Fleet {
+            workers: vec![
+                json!({ "name": "claude.app.w1", "kind": "claude", "model": "claude-sonnet-5-5",
+                    "state": "busy", "supervisor": "human", "current_task": "t1",
+                    "started_at": at(600_000), "terminal": true, "project": "app" }),
+                json!({ "name": "claude.app.w3", "kind": "claude", "model": "haiku",
+                    "state": "awaiting_approval", "supervisor": "claude.app.w1",
+                    "current_task": "t3", "started_at": at(300_000), "project": "app" }),
+                json!({ "name": "pi.app.w4", "kind": "pi", "model": null, "state": "busy",
+                    "supervisor": "human", "current_task": "t4", "started_at": at(200_000),
+                    "project": "app" }),
+                json!({ "name": "codex.app.w5", "kind": "codex", "state": "idle",
+                    "supervisor": "human", "current_task": null, "started_at": at(100_000),
+                    "project": "app" }),
+                json!({ "name": "pi.site.w9", "kind": "pi", "state": "idle",
+                    "supervisor": "claude.site", "started_at": at(100_000), "project": "site" }),
+                json!({ "name": "pi.old.w2", "kind": "pi", "state": "exited",
+                    "supervisor": "human", "started_at": at(900_000) }),
+            ],
+            tasks: vec![
+                json!({ "id": "t1", "worker": "claude.app.w1", "prompt": "Add NMS retry\nmore",
+                    "state": "running", "created_at": at(240_000) }),
+                json!({ "id": "t3", "worker": "claude.app.w3", "prompt": "Run e2e",
+                    "state": "awaiting_approval", "created_at": at(60_000), "updated_at": at(30_000) }),
+                json!({ "id": "t4", "worker": "pi.app.w4", "prompt": "Port bridge",
+                    "state": "running", "created_at": at(360_000) }),
+                json!({ "id": "t5", "worker": "codex.app.w5", "prompt": "Fix lint",
+                    "state": "done", "check": "cargo clippy", "result": "Clean now.",
+                    "created_at": at(90_000), "updated_at": at(20_000) }),
+            ],
+            approvals: vec![json!({ "request_id": "r1", "worker": "claude.app.w3",
+                "tool": "Bash", "detail": "{\"command\":\"git push origin dev\"}" })],
+            models: HashMap::from([("claude.site".into(), "claude-opus-5-5".into())]),
+            asks_open: 0,
+            unreachable: Vec::new(),
+        }
+    }
+
+    fn activity() -> Activity {
+        let mut act = Activity::default();
+        for e in [
+            json!({ "kind": "tool", "worker": "claude.app.w1", "task": "t1", "at": at(12_000),
+                "data": { "name": "Edit", "detail": "{\"file_path\":\"/src/api.ts\"}" } }),
+            json!({ "kind": "stalled", "worker": "pi.app.w4", "task": "t4", "at": at(5_000),
+                "data": { "note": "14 calls, no file changed" } }),
+            json!({ "kind": "checking", "worker": "codex.app.w5", "task": "t5", "at": at(21_000),
+                "data": { "command": "cargo clippy" } }),
+            json!({ "kind": "check", "worker": "codex.app.w5", "task": "t5", "at": at(20_000),
+                "data": { "passed": true } }),
+        ] {
+            act.add(&e);
+        }
+        act
+    }
+
+    #[test]
+    fn draws_the_tree_with_what_each_worker_is_at() {
+        let fleet = fleet();
+        let rows = rows(&fleet, &activity(), NOW, None);
+        let lines = lines(&rows, Some("claude.app.w1"), 140, false);
+        let frame = lines.join("\n");
+        println!("{frame}");
+        assert_eq!(lines[0], "▾ human");
+        let w1 = &lines[1];
+        assert!(w1.starts_with("› ├─ ▣ claude.app.w1"), "{w1}");
+        assert!(w1.contains(" claude sonnet-5-5 "), "{w1}");
+        assert!(w1.contains("● working 4m"), "{w1}");
+        assert!(w1.contains("\"Add NMS retry\""), "{w1}");
+        assert!(w1.contains("Edit api.ts · 12s ago"), "{w1}");
+        let w3 = &lines[2];
+        assert!(w3.contains("│  └─   claude.app.w3"), "{w3}");
+        assert!(
+            w3.contains("⏸ needs you 30s") && w3.contains("wants: Bash git push origin dev"),
+            "{w3}"
+        );
+        assert!(
+            lines[3].contains("├─   pi.app.w4") && lines[3].contains("⚠ stalled"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[3].contains("14 calls, no file changed"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("└─   codex.app.w5") && lines[4].contains("✓ done 20s"),
+            "{}",
+            lines[4]
+        );
+        assert!(
+            lines[4].contains("check passed · cargo clippy"),
+            "{}",
+            lines[4]
+        );
+        assert_eq!(lines[5], "▾ claude.site · claude-opus-5-5");
+        assert!(
+            lines[6].contains("└─   pi.site.w9") && lines[6].contains("○ idle"),
+            "{}",
+            lines[6]
+        );
+        assert!(!frame.contains("pi.old.w2"), "exited workers are not shown");
+        assert_eq!(
+            header("mac", &rows, &fleet),
+            "FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled"
+        );
+        let Row::Worker(w3) = &rows[2] else { panic!() };
+        assert_eq!(w3.approval.as_deref(), Some("r1"));
+        assert_eq!(w3.task.as_deref(), Some("t3"));
+    }
+
+    #[test]
+    fn keeps_to_the_width() {
+        let rows = rows(&fleet(), &activity(), NOW, None);
+        for width in [60, 80, 100] {
+            for line in lines(&rows, None, width, false) {
+                use unicode_width::UnicodeWidthStr;
+                assert!(line.width() <= width, "{width}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn focus_keeps_one_supervisor() {
+        let fleet = fleet();
+        for f in ["claude.site", "pi.site.w9", "site"] {
+            let rows = rows(&fleet, &activity(), NOW, Some(f));
+            let frame = lines(&rows, None, 120, false).join("\n");
+            assert!(
+                frame.contains("pi.site.w9") && !frame.contains("claude.app.w1"),
+                "{f}: {frame}"
+            );
+        }
+        let rows = rows(&fleet, &activity(), NOW, Some("claude.app.w3"));
+        let frame = lines(&rows, None, 120, false).join("\n");
+        assert!(
+            frame.contains("claude.app.w1") && !frame.contains("pi.site.w9"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn colors_only_when_asked() {
+        let rows = rows(&fleet(), &activity(), NOW, None);
+        assert!(!lines(&rows, None, 120, false).join("").contains('\x1b'));
+        let colored = lines(&rows, Some("claude.app.w1"), 120, true).join("\n");
+        assert!(
+            colored.contains("\x1b[1;33m⏸ needs you\x1b[0m"),
+            "{colored}"
+        );
+        assert!(colored.contains("\x1b[7m"), "the selection is reversed");
+    }
+}

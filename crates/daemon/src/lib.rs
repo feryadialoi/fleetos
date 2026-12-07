@@ -7,6 +7,7 @@
 pub mod client;
 pub mod config;
 pub mod lineage;
+pub mod pane;
 pub mod paths;
 pub mod rpc;
 pub mod server;

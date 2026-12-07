@@ -1,52 +1,56 @@
-//! `fleetos top`: a live terminal dashboard for supervising workers (DESIGN.md 9.8).
+//! `fleetos top`: the workers as a tree of who supervises whom, each row saying whether it is
+//! working, stuck, or needs you, and the keys to act on it. Enter joins a terminal worker's
+//! real screen (`fleetos attach`); Ctrl-] there comes back here.
 //!
-//! The screen and the keys run on the main thread. A second thread reads the daemon about once a
-//! second and does what the keys ask, so a slow daemon never stops the drawing.
+//! It redraws when fleetosd says something happened: it waits on the `events` feed, which
+//! answers as soon as an event is recorded, and reads the workers again then. Paired hosts
+//! have no feed here, so their workers are read again on each local change and on `r`. A clock
+//! redraws the ages once a second without asking fleetosd anything.
 
-mod draw;
-mod focus;
-mod inside;
-pub(crate) mod layout;
-mod poll;
-mod request;
-pub(crate) mod state;
+pub(crate) mod view;
 
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::collections::HashMap;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use fleetos_daemon::{Client, Paths};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{self, Event};
-use time::{OffsetDateTime, UtcOffset};
-use tokio::runtime::Runtime;
+use ratatui::crossterm::terminal;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
-use state::{Action, App, Link, Update};
+use crate::attach::{self, Keys};
+use view::{Activity, Fleet, Row};
 
-/// How often the daemon is read.
-const EVERY: Duration = Duration::from_secs(1);
+pub use view::{age, tokens};
 
-/// The longest the screen waits for a key before it draws again.
-const FRAME: Duration = Duration::from_millis(100);
+/// The event kinds that change what top shows.
+const KINDS: [&str; 18] = [
+    "spawned",
+    "ready",
+    "dispatched",
+    "started",
+    "tool",
+    "approval_needed",
+    "approval_answered",
+    "approval_auto",
+    "stalled",
+    "checking",
+    "check",
+    "turn_ended",
+    "finished",
+    "exited",
+    "killed",
+    "cancel_requested",
+    "steered",
+    "note",
+];
 
-const ONCE_WIDTH: u16 = 100;
+/// How long one wait on the events feed lasts before it is asked again.
+const FEED_WAIT_S: u64 = 30;
 
-/// To the reading thread.
-enum Ask {
-    Watch(Option<String>),
-    Focus(Vec<String>),
-    /// Whether the stats view shows, which alone reads the stats.
-    Stats(bool),
-    Do(Action),
-}
-
-/// From the reading thread.
-enum Told {
-    Read(Result<Box<Update>, String>),
-    Did(Result<String, String>),
-}
+const ONCE_WIDTH: usize = 100;
 
 fn now() -> i64 {
     i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
@@ -63,191 +67,456 @@ fn hostname() -> String {
         .unwrap_or(name)
 }
 
-/// The workers whose tool calls the focused screen shows.
-fn focused(app: &App) -> Vec<String> {
-    app.focus_cards()
-        .into_iter()
-        .map(|(w, _)| w.name.clone())
-        .collect()
+fn list(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    }
 }
 
-/// Run the dashboard, or with `once` print one frame; `focus` names what to open focused on,
-/// and `view` the view to open in.
-/// Call it while the process has one thread: only then can the local time offset be read.
-pub fn run(once: bool, focus: Option<String>, view: Option<state::View>) -> ExitCode {
+/// Read the workers, their tasks and open approvals, here and on each paired host.
+async fn read(client: &Client) -> Result<Fleet, String> {
+    let mut fleet = Fleet {
+        workers: list(
+            client
+                .call("status", json!({}))
+                .await
+                .map_err(|e| e.to_string())?,
+        ),
+        tasks: list(
+            client
+                .call("tasks", json!({}))
+                .await
+                .map_err(|e| e.to_string())?,
+        ),
+        approvals: list(
+            client
+                .call("approvals", json!({}))
+                .await
+                .map_err(|e| e.to_string())?,
+        ),
+        models: HashMap::new(),
+        asks_open: 0,
+        unreachable: Vec::new(),
+    };
+    let peers = client.call("peers", json!({})).await.unwrap_or(Value::Null);
+    for p in peers.as_array().into_iter().flatten() {
+        if let (Some(name), Some(model)) = (p["name"].as_str(), p["model"].as_str()) {
+            fleet.models.insert(name.to_owned(), model.to_owned());
+        }
+    }
+    fleet.asks_open = list(client.call("asks", json!({})).await.unwrap_or(Value::Null)).len();
+    let hosts = client.call("hosts", json!({})).await.unwrap_or(Value::Null);
+    for host in hosts["hosts"].as_array().into_iter().flatten() {
+        let Some(label) = host["label"].as_str() else {
+            continue;
+        };
+        if host["connected"] != Value::Bool(true) {
+            fleet.unreachable.push((label.to_owned(), "offline".into()));
+            continue;
+        }
+        match client.call("status", json!({ "host": label })).await {
+            Ok(v) => fleet.workers.extend(list(v)),
+            // A host that keeps its workers to itself has nothing to show here.
+            Err(e) if e.to_string().contains("control") => {}
+            Err(e) => fleet.unreachable.push((label.to_owned(), e.to_string())),
+        }
+        if let Ok(v) = client.call("tasks", json!({ "host": label })).await {
+            fleet.tasks.extend(list(v));
+        }
+    }
+    Ok(fleet)
+}
+
+/// Run top, or with `once` print one frame without color and exit. `focus` keeps one
+/// supervisor's workers: its name, one of its workers, or their project.
+pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
             "top needs a terminal; for a feed use `fleetos events` (--follow), \
-             or `fleetos top --once` for one frame",
+             for one frame `fleetos top --once`",
         );
     }
-    let zone = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
     let paths = match Paths::from_env() {
         Ok(p) => p,
         Err(e) => return crate::fail(e),
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(r) => r,
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
         Err(e) => return crate::fail(e),
     };
-    let mut app = App::new(hostname(), zone);
-    app.wanted_focus = focus;
-    app.view = view.unwrap_or(app.view);
-    let client = Client::new(paths);
     if once {
-        print_frame(&runtime, &client, app)
+        rt.block_on(print_once(paths, focus))
     } else {
-        match live(runtime, client, app) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => crate::fail(e),
-        }
+        rt.block_on(live(paths, focus))
     }
 }
 
-/// The width `--once` draws at: the terminal's, else `COLUMNS`, else 100.
-fn once_width() -> u16 {
-    let terminal = std::io::stdout()
-        .is_terminal()
-        .then(terminal_size::terminal_size)
-        .flatten()
-        .map(|(width, _)| width.0);
-    terminal
-        .or_else(|| std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()))
-        .filter(|w| *w > 0)
-        .unwrap_or(ONCE_WIDTH)
-}
-
-/// One frame, as tall as it needs to be, without color. Fails when no daemon answers.
-fn print_frame(runtime: &Runtime, client: &Client, mut app: App) -> ExitCode {
-    let wanted = app.wanted_focus.clone();
-    let read = runtime.block_on(async {
-        let mut poller = poll::Poller::default();
-        poller.stats(app.view == state::View::Stats);
-        app.apply(poller.poll(client).await?, now());
-        // The first read picks the selection and the focus; the second reads their events.
-        poller.focus(focused(&app));
-        poller.watch(app.selected_task());
-        app.apply(poller.poll(client).await?, now());
-        Ok::<(), String>(())
-    });
-    let answered = read.is_ok();
-    // One frame of everything would pass for the focused one that was asked for.
-    if answered
-        && app.focus.is_none()
-        && let Some(name) = wanted
+async fn print_once(paths: Paths, focus: Option<String>) -> ExitCode {
+    let client = Client::new(paths);
+    let width = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(ONCE_WIDTH);
+    let host = hostname();
+    let fleet = match read(&client).await {
+        Ok(f) => f,
+        Err(e) => {
+            println!(
+                "{}",
+                view::fit(&format!("FleetOS · {host} · no daemon: {e}"), width)
+            );
+            println!("{}", view::fit(view::KEYS, width));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut act = Activity::default();
+    let events = client
+        .call("events", json!({ "kinds": KINDS, "timeout_s": 0 }))
+        .await
+        .unwrap_or(Value::Null);
+    for e in events["events"].as_array().into_iter().flatten() {
+        act.add(e);
+    }
+    let rows = view::rows(&fleet, &act, now(), focus.as_deref());
+    if let Some(f) = &focus
+        && rows.is_empty()
     {
-        return crate::fail(format!("no supervisor, worker or project named {name}"));
+        return crate::fail(format!("no supervisor, worker or project named {f}"));
     }
-    if let Err(e) = read {
-        app.link = Link::Offline(e);
+    println!("{}", view::fit(&view::header(&host, &rows, &fleet), width));
+    println!();
+    for line in view::lines(&rows, None, width, false) {
+        println!("{line}");
     }
-    let width = once_width();
-    let at = now();
-    let height = draw::natural_height(&app, width, at);
-    // A test backend cannot fail. These patterns stop compiling if that ever changes.
-    let Ok(mut terminal) = Terminal::new(TestBackend::new(width, height));
-    let Ok(_) = terminal.draw(|f| {
-        draw::draw(f, &app, at);
-    });
-    let text = draw::text_of(terminal.backend().buffer());
-    match std::io::stdout().lock().write_all(text.as_bytes()) {
-        Err(e) if e.kind() != ErrorKind::BrokenPipe => crate::fail(e),
-        _ if answered => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
+    println!();
+    println!("{}", view::fit(view::KEYS, width));
+    ExitCode::SUCCESS
 }
 
-/// Read the daemon every [`EVERY`], and at once after a change of selection or an action. Ends
-/// when the screen is gone.
-async fn read(
-    client: Client,
-    mut asks: mpsc::UnboundedReceiver<Ask>,
-    tell: mpsc::UnboundedSender<Told>,
-) {
-    let mut poller = poll::Poller::default();
-    let mut tick = tokio::time::interval(EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {}
-            ask = asks.recv() => match ask {
-                Some(Ask::Watch(task)) => poller.watch(task),
-                Some(Ask::Focus(workers)) => poller.focus(workers),
-                Some(Ask::Stats(shown)) => poller.stats(shown),
-                Some(Ask::Do(action)) => {
-                    let did = poll::act(&client, action).await;
-                    if tell.send(Told::Did(did)).is_err() {
-                        return;
-                    }
-                }
-                None => return,
-            }
-        }
-        let read = poller.poll(&client).await.map(Box::new);
-        if tell.send(Told::Read(read)).is_err() {
-            return;
-        }
-    }
+/// What wakes the screen.
+enum Wake {
+    Changed,
+    Key(Vec<u8>),
+    Tick,
 }
 
-fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
-    let (ask, asks) = mpsc::unbounded_channel();
-    let (tell, mut told) = mpsc::unbounded_channel();
-    // Left running at exit: the process ends, and nothing it does needs finishing.
-    std::thread::spawn(move || runtime.block_on(read(client, asks, tell)));
-    // Also restores the terminal if the program panics.
-    let mut terminal = ratatui::try_init()?;
-    let result = (|| {
-        let mut watching = None;
-        let mut reading = Vec::new();
-        let mut stats_shown = false;
-        loop {
-            while let Ok(message) = told.try_recv() {
-                match message {
-                    Told::Read(Ok(update)) => app.apply(*update, now()),
-                    Told::Read(Err(e)) => app.link = Link::Offline(e),
-                    Told::Did(Ok(said)) => app.notify(said, false, now()),
-                    Told::Did(Err(e)) => app.notify(e, true, now()),
+/// One key, as top reads them.
+#[derive(Debug, PartialEq, Eq)]
+enum Key {
+    Up,
+    Down,
+    Enter,
+    Char(char),
+    Quit,
+}
+
+fn keys_of(bytes: &[u8]) -> Vec<Key> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1b if matches!(bytes.get(i + 1), Some(b'[' | b'O')) => {
+                match bytes.get(i + 2) {
+                    Some(b'A') => out.push(Key::Up),
+                    Some(b'B') => out.push(Key::Down),
+                    _ => {}
                 }
-            }
-            let task = app.selected_task();
-            if task != watching {
-                watching = task.clone();
-                let _ = ask.send(Ask::Watch(task));
-            }
-            let stats = app.view == state::View::Stats && app.focus.is_none();
-            if stats != stats_shown {
-                stats_shown = stats;
-                let _ = ask.send(Ask::Stats(stats));
-            }
-            let workers = focused(&app);
-            if workers != reading {
-                reading = workers.clone();
-                let _ = ask.send(Ask::Focus(workers));
-            }
-            let at = now();
-            let mut seen = request::Seen::new();
-            terminal.draw(|f| seen = draw::draw(f, &app, at))?;
-            // The next key is judged by what this frame shows.
-            app.seen = seen;
-            if !event::poll(FRAME)? {
+                i += 3;
                 continue;
             }
-            // One key per frame, so each is read against what is on the screen.
-            if let Event::Key(key) = event::read()? {
-                match app.key(key, now()) {
-                    Some(Action::Quit) => return Ok(()),
-                    Some(action) => {
-                        let _ = ask.send(Ask::Do(action));
+            b'\r' | b'\n' => out.push(Key::Enter),
+            0x03 | b'q' => out.push(Key::Quit),
+            b'k' => out.push(Key::Up),
+            b'j' => out.push(Key::Down),
+            c if c.is_ascii_graphic() => out.push(Key::Char(c as char)),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The terminal in top's mode: raw, on the alternate screen, cursor hidden.
+struct Screen {
+    on: bool,
+}
+
+impl Screen {
+    fn enter() -> Screen {
+        let _ = terminal::enable_raw_mode();
+        print!("\x1b[?1049h\x1b[?25l");
+        let _ = std::io::stdout().flush();
+        Screen { on: true }
+    }
+
+    fn leave(&mut self) {
+        if self.on {
+            print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+            let _ = std::io::stdout().flush();
+            let _ = terminal::disable_raw_mode();
+            self.on = false;
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// Wait on fleetosd's events feed and pass on what it records. While fleetosd cannot be
+/// reached, try again every two seconds.
+fn follow(
+    paths: Paths,
+    since: Option<i64>,
+    wake: mpsc::UnboundedSender<Wake>,
+    events: mpsc::UnboundedSender<Vec<Value>>,
+) {
+    tokio::spawn(async move {
+        let client = Client::new(paths);
+        let mut cursor = since;
+        loop {
+            let params = json!({ "since": cursor, "kinds": KINDS, "timeout_s": FEED_WAIT_S });
+            match client.call("events", params).await {
+                Ok(v) => {
+                    cursor = v["cursor"].as_i64().or(cursor);
+                    let got = list(v["events"].clone());
+                    if !got.is_empty() {
+                        let _ = events.send(got);
+                        if wake.send(Wake::Changed).is_err() {
+                            return;
+                        }
                     }
-                    None => {}
+                }
+                Err(_) => {
+                    if wake.send(Wake::Changed).is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
-    })();
-    ratatui::restore();
-    result
+    });
+}
+
+/// The keys' effect on the selected worker, said on the message line.
+async fn act_on(client: &Client, key: char, w: &view::WorkerRow) -> String {
+    match key {
+        'a' | 'd' => {
+            let Some(request) = &w.approval else {
+                return "nothing waits on you there".into();
+            };
+            let allow = key == 'a';
+            let done = client
+                .call(
+                    "approve",
+                    json!({ "as": "human", "request_id": request, "allow": allow }),
+                )
+                .await;
+            match done {
+                Ok(_) => format!("{}: {}", if allow { "allowed" } else { "denied" }, w.note),
+                Err(e) => format!("could not answer: {e}"),
+            }
+        }
+        'c' => {
+            let Some(task) = &w.task else {
+                return "no task running there".into();
+            };
+            match client
+                .call("cancel", json!({ "as": "human", "task": task }))
+                .await
+            {
+                Ok(_) => format!("cancelling \"{}\"", w.title),
+                Err(e) => format!("could not cancel: {e}"),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
+    let client = Client::new(paths.clone());
+    let host = hostname();
+    let mut act = Activity::default();
+    // The latest events, then everything after them.
+    let first = client
+        .call("events", json!({ "kinds": KINDS, "timeout_s": 0 }))
+        .await
+        .unwrap_or(Value::Null);
+    for e in first["events"].as_array().into_iter().flatten() {
+        act.add(e);
+    }
+    let (wake_tx, mut wake) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    follow(
+        paths.clone(),
+        first["cursor"].as_i64(),
+        wake_tx.clone(),
+        ev_tx,
+    );
+    let tick = wake_tx.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            every.tick().await;
+            if tick.send(Wake::Tick).is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut screen = Screen::enter();
+    let (mut keys, mut keys_rx) = Keys::start();
+    let mut fleet = read(&client).await;
+    let mut selected: Option<String> = None;
+    let mut message = String::new();
+    let mut drawn = String::new();
+    loop {
+        let rows = match &fleet {
+            Ok(f) => view::rows(f, &act, now(), focus.as_deref()),
+            Err(_) => Vec::new(),
+        };
+        let workers: Vec<view::WorkerRow> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Worker(w) => Some(w.clone()),
+                Row::Root(..) => None,
+            })
+            .collect();
+        if selected
+            .as_ref()
+            .is_none_or(|s| !workers.iter().any(|w| &w.name == s))
+        {
+            selected = workers.first().map(|w| w.name.clone());
+        }
+        let (cols, height) = terminal::size().unwrap_or((100, 30));
+        let width = usize::from(cols);
+        let mut frame = Vec::new();
+        match &fleet {
+            Ok(f) => frame.push(view::fit(&view::header(&host, &rows, f), width)),
+            Err(e) => frame.push(view::fit(
+                &format!("FleetOS · {host} · no daemon: {e}"),
+                width,
+            )),
+        }
+        frame.push(String::new());
+        let body = view::lines(&rows, selected.as_deref(), width, true);
+        if body.is_empty() && fleet.is_ok() {
+            frame.push("no workers: `fleetos spawn --kind claude` starts one".into());
+        }
+        let room = usize::from(height).saturating_sub(5);
+        let at = body
+            .iter()
+            .position(|l| l.starts_with("\x1b[7m"))
+            .unwrap_or(0);
+        let skip = (at + 2).saturating_sub(room);
+        frame.extend(body.into_iter().skip(skip).take(room));
+        let pad = usize::from(height).saturating_sub(frame.len() + 2);
+        frame.extend(std::iter::repeat_n(String::new(), pad));
+        frame.push(view::fit(&message, width));
+        frame.push(format!("\x1b[2m{}\x1b[0m", view::fit(view::KEYS, width)));
+        let text = frame.join("\x1b[K\r\n");
+        if text != drawn {
+            print!("\x1b[H{text}\x1b[K\x1b[J");
+            let _ = std::io::stdout().flush();
+            drawn = text;
+        }
+
+        let woke = tokio::select! {
+            Some(w) = wake.recv() => w,
+            Some(k) = keys_rx.recv() => Wake::Key(k),
+        };
+        match woke {
+            Wake::Tick => {}
+            Wake::Changed => {
+                while let Ok(batch) = ev_rx.try_recv() {
+                    for e in &batch {
+                        act.add(e);
+                    }
+                }
+                fleet = read(&client).await;
+            }
+            Wake::Key(bytes) => {
+                let current = workers
+                    .iter()
+                    .find(|w| Some(&w.name) == selected.as_ref())
+                    .cloned();
+                for key in keys_of(&bytes) {
+                    message.clear();
+                    match key {
+                        Key::Quit => return ExitCode::SUCCESS,
+                        Key::Up | Key::Down => {
+                            let i = workers
+                                .iter()
+                                .position(|w| Some(&w.name) == selected.as_ref())
+                                .unwrap_or(0);
+                            let j = if key == Key::Up {
+                                i.saturating_sub(1)
+                            } else {
+                                (i + 1).min(workers.len().saturating_sub(1))
+                            };
+                            selected = workers.get(j).map(|w| w.name.clone());
+                        }
+                        Key::Char('r') => fleet = read(&client).await,
+                        Key::Enter => {
+                            let Some(w) = &current else { continue };
+                            if w.name.contains('@') {
+                                message = format!("{} is on another host: attach there", w.name);
+                            } else if !w.terminal {
+                                let kind = w.what.split(' ').next().unwrap_or("claude");
+                                message = format!(
+                                    "{} runs headless; [workers] terminal = [\"{kind}\"] starts new ones in a terminal",
+                                    w.name
+                                );
+                            } else {
+                                keys.stop();
+                                screen.leave();
+                                let ended = attach::attach(&paths, &w.name).await;
+                                screen = Screen::enter();
+                                (keys, keys_rx) = Keys::start();
+                                drawn.clear();
+                                message = match ended {
+                                    Ok(attach::Ended::Detached) => {
+                                        format!("detached from {}; it keeps running", w.name)
+                                    }
+                                    Ok(attach::Ended::WorkerGone) => format!("{} ended", w.name),
+                                    Err(e) => format!("attach {}: {e}", w.name),
+                                };
+                                fleet = read(&client).await;
+                            }
+                        }
+                        Key::Char(c) => {
+                            if let Some(w) = &current {
+                                message = act_on(&client, c, w).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_keys() {
+        assert_eq!(
+            keys_of(b"\x1b[A\x1b[Bjk\rad\x03"),
+            [
+                Key::Up,
+                Key::Down,
+                Key::Down,
+                Key::Up,
+                Key::Enter,
+                Key::Char('a'),
+                Key::Char('d'),
+                Key::Quit
+            ]
+        );
+    }
 }

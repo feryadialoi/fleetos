@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "g/w/t/s/k/b view · f focus · ←↑↓→ · enter · c cancel · h handover · q";
+const KEYS: &str = "↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
@@ -93,7 +93,7 @@ fn once_without_a_daemon_says_so_in_the_header_and_fails() {
     let out = top(&home, None).arg("--once").output().expect("run");
     assert!(!out.status.success(), "{out:?}");
     let (stdout, _) = text(&out);
-    line_with(&stdout, "no daemon, retrying: cannot reach fleetosd");
+    line_with(&stdout, "· no daemon: ");
     line_with(&stdout, KEYS);
     assert!(!home.join("fleetosd.lock").exists(), "top starts no daemon");
 }
@@ -189,31 +189,25 @@ fn once_draws_the_workers_and_what_waits() {
     println!("{frame}");
     assert!(!frame.contains('\x1b'), "no color: {frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
-    line_with(&frame, "╭─ FleetOS ─ ");
-    line_with(&frame, "2 of 10 workers · 1 waiting on you · 1.2k tokens │");
-    line_with(&frame, "• human");
-    let above = line_with(&frame, &format!("› └─ ▾ ✻ {lead}"));
-    assert!(above.contains("⏸ waiting on you"), "{above}");
-    assert!(above.contains(" claude-opus-9-test "), "{above}");
-    // The helper is nested under the lead.
-    let below = line_with(&frame, &format!("   └─   π {helper}"));
+    line_with(&frame, "FleetOS · ");
+    line_with(&frame, " · 2 workers · 1 needs you");
+    line_with(&frame, "▾ human");
+    let above = line_with(&frame, &format!("  └─   {lead}"));
+    assert!(above.contains("⏸ needs you"), "{above}");
+    assert!(above.contains(" claude opus-9-test "), "{above}");
     assert!(
-        below.contains("✓ done") && below.contains("1.2k") && below.contains(" claude-haiku-"),
+        above.contains("wants: Bash git push origin main"),
+        "{above}"
+    );
+    // The helper is nested under the lead.
+    let below = line_with(&frame, &format!("     └─   {helper}"));
+    assert!(
+        below.contains("✓ done") && below.contains(" pi haiku-5-5 "),
         "{below}"
     );
     assert!(frame.find(above) < frame.find(below), "{frame}");
-    line_with(&frame, &format!("⏸ ✻ {lead} wants to run"));
-    line_with(&frame, "held: matched hold rule:");
-    let command = line_with(&frame, "a allow · d deny · n note");
-    assert!(command.contains("│ git push origin main "), "{command}");
-    line_with(
-        &frame,
-        &format!("╭─ task {task} · claude-opus-9-test · Ship the release"),
-    );
-    assert!(!frame.contains("opencode-go"), "{frame}");
-    line_with(&frame, "tool          Bash cargo test");
-    line_with(&frame, "ask           git push origin main");
     assert!(!frame.contains("with care"), "{frame}");
+    let _ = task;
     assert_eq!(frame.lines().last(), Some(KEYS), "{frame}");
 
     let narrow = top(&home, Some("80")).arg("--once").output().expect("run");
@@ -222,7 +216,7 @@ fn once_draws_the_workers_and_what_waits() {
     assert!(narrow.lines().all(|l| l.chars().count() <= 80), "{narrow}");
     line_with(&narrow, &lead);
     line_with(&narrow, &helper);
-    line_with(&narrow, "c cancel · h handover · q");
+    line_with(&narrow, "⏸ needs you");
 
     // A second supervisor, an agent session in another project, with a worker of its own.
     let site = dir.path().join("site");
@@ -262,31 +256,15 @@ fn once_draws_the_workers_and_what_waits() {
         frame
     };
 
-    // Only the second supervisor's card and activity, by its name, its worker or its project.
+    // Only the second supervisor and its worker, by its name, its worker or its project.
     for name in [boss.name.as_str(), other.as_str(), "site"] {
         let frame = focus(name);
         println!("{frame}");
-        line_with(
-            &frame,
-            &format!("─ focus: ✻ {} · unknown · 2 of 2 ", boss.name),
-        );
-        line_with(&frame, "[ ] switch · esc all ─╮");
-        line_with(&frame, "1 workers live · 0 waiting on you · 1.2k tokens │");
-        // Its card in the graph, and the panel on it.
-        line_with(&frame, &format!("╭› π {other} ─"));
-        line_with(&frame, &format!("╭─ π {other} ─"));
-        let short = &built[built.len() - 8..];
-        let state = line_with(&frame, &format!("task {short} Build the site"));
-        assert!(state.contains("✓ done"), "{state}");
-        line_with(&frame, "│ now bash make site ");
-        line_with(&frame, "│ check echo site is f");
-        line_with(&frame, " · ok: site is fine ");
-        line_with(&frame, "· no worktree ");
-        line_with(&frame, "│ recent ");
-        line_with(&frame, " tool bash make site ");
-        line_with(&frame, " check ok site is fine ");
-        line_with(&frame, "[ ] switch · esc all · q");
-        for hidden in [&lead, &helper, "cargo test", "make proj", "git push"] {
+        line_with(&frame, &format!("▾ {}", boss.name));
+        let row = line_with(&frame, &format!("└─   {other}"));
+        assert!(row.contains("✓ done"), "{row}");
+        assert!(row.contains("check passed · echo site is fine"), "{row}");
+        for hidden in [&lead, &helper, "git push"] {
             assert!(!frame.contains(hidden), "{hidden} in {name}:\n{frame}");
         }
     }
@@ -294,25 +272,13 @@ fn once_draws_the_workers_and_what_waits() {
     // The first one: the lead, which waits, and the worker it spawned.
     let frame = focus(&lead);
     println!("{frame}");
-    line_with(&frame, "─ focus: • human · 1 of 2 ");
-    line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
-    // The lead's card, the helper it spawned under it, and the panel on the lead.
-    let rows: Vec<&str> = frame.lines().collect();
-    let card = |title: &str| {
-        rows.iter()
-            .position(|l| l.contains(title))
-            .unwrap_or_else(|| panic!("no {title:?} in\n{frame}"))
-    };
-    assert!(card(&format!("╭› ✻ {lead} ─")) < card(&format!("╭─ π {helper} ─")), "{frame}");
-    line_with(&frame, &format!("╭─ ✻ {lead} ─"));
-    assert!(!frame.contains(" · under "), "{frame}");
-    line_with(&frame, "│ git push origin main ");
-    line_with(&frame, "│ held: matched hold rule:");
-    // The helper's card says what it does now.
-    line_with(&frame, "│ bash make proj ");
-    line_with(&frame, " tool Bash cargo test ");
-    line_with(&frame, " ask git push origin main ");
-    for hidden in [other.as_str(), &boss.name, "make site", "site is fine"] {
+    line_with(&frame, "▾ human");
+    line_with(&frame, " · 2 workers · 1 needs you");
+    assert!(
+        frame.find(lead.as_str()) < frame.find(helper.as_str()),
+        "{frame}"
+    );
+    for hidden in [other.as_str(), &boss.name] {
         assert!(!frame.contains(hidden), "{hidden} in\n{frame}");
     }
 
@@ -405,13 +371,13 @@ fn hook_model_shows_in_peers_and_top_once() {
             .clone()
     };
 
-    // Before any hook reports a model, peers has none and `fleetos top --once` shows `unknown`.
+    // Before any hook reports a model, peers has none and `fleetos top --once` shows none.
     assert_eq!(peers_model(), Value::Null);
     let before = top(&home, None).arg("--once").output().expect("top before");
     assert!(before.status.success(), "{before:?}");
     let (before_frame, _) = text(&before);
-    let sup_row = line_with(&before_frame, "✻ claude.home.1");
-    assert!(sup_row.contains("unknown"), "{before_frame}");
+    let sup_row = line_with(&before_frame, "▾ claude.home.1");
+    assert!(!sup_row.contains(" · "), "{before_frame}");
 
     let run_hook = |args: &[&str], stdin_bytes: &[u8]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fleetos"))
@@ -465,9 +431,8 @@ fn hook_model_shows_in_peers_and_top_once() {
     assert!(after.status.success(), "{after:?}");
     let (frame, _) = text(&after);
     println!("{frame}");
-    let sup_row = line_with(&frame, "✻ claude.home.1");
-    assert!(sup_row.contains("claude-opus-5-5"), "{frame}");
-    line_with(&frame, &format!("π {worker}"));
+    line_with(&frame, "▾ claude.home.1 · claude-opus-5-5");
+    line_with(&frame, &format!("└─   {worker}"));
 
     let focused = top(&home, None)
         .args(["--once", "--focus", "claude.home.1"])
@@ -475,10 +440,7 @@ fn hook_model_shows_in_peers_and_top_once() {
         .expect("top focus");
     assert!(focused.status.success(), "{focused:?}");
     let (focus_frame, _) = text(&focused);
-    line_with(
-        &focus_frame,
-        "─ focus: ✻ claude.home.1 · claude-opus-5-5 · 1 of 1 ",
-    );
+    line_with(&focus_frame, "▾ claude.home.1 · claude-opus-5-5");
 
     // Mid-session model switch updates on the next hook turn.
     let mut f = std::fs::OpenOptions::new()
@@ -496,10 +458,7 @@ fn hook_model_shows_in_peers_and_top_once() {
     let switched = top(&home, None).arg("--once").output().expect("top switch");
     assert!(switched.status.success(), "{switched:?}");
     let (switched_frame, _) = text(&switched);
-    assert!(
-        line_with(&switched_frame, "✻ claude.home.1").contains("claude-sonnet-5-5"),
-        "{switched_frame}"
-    );
+    line_with(&switched_frame, "▾ claude.home.1 · claude-sonnet-5-5");
 
     // Explicit --model flag (as used by Pi and OpenCode extensions) also updates the endpoint.
     run_hook(
@@ -519,14 +478,17 @@ fn hook_model_shows_in_peers_and_top_once() {
     drop(supervisor);
 }
 
-/// Asks between agents that are no workers, all of the review's day, show: counted in the
-/// header, pointed to from the empty tree, and listed by the asks view with their state.
+/// Asks between agents that are no workers are counted in the header.
 #[test]
-fn asks_between_live_agents_show_without_any_worker() {
+fn asks_between_live_agents_are_counted() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
-    std::fs::write(home.join("config.toml"), "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n").expect("config");
+    std::fs::write(
+        home.join("config.toml"),
+        "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n",
+    )
+    .expect("config");
     let _guard = common::DaemonGuard::new(&home);
     let mut asker = Mcp::start(&home, "pi", "p", dir.path());
     let mut answerer = Mcp::start(&home, "claude", "p", dir.path());
@@ -536,28 +498,8 @@ fn asks_between_live_agents_show_without_any_worker() {
         "fleetos_ask",
         json!({ "to": "claude.p.1", "text": "Review the parser\nsecond line" }),
     );
-
-    let once = |view: &str| {
-        let out = top(&home, Some("100"))
-            .args(["--once", "--view", view])
-            .output()
-            .expect("top");
-        text(&out).0
-    };
-    let tree = once("tree");
-    line_with(&tree, "1 asks open");
-    line_with(&tree, "k shows 1 open asks");
-
-    let asks = once("asks");
-    let row = line_with(&asks, "pi.p.1 → claude.p.1");
-    assert!(row.contains("delivered"), "{asks}");
-    assert!(row.trim_start_matches('│').trim_start().starts_with('›'), "{asks}");
-    // The selected ask's first line, and only that.
-    line_with(&asks, "\"Review the parser\"");
-    assert!(!asks.contains("second line"), "{asks}");
-
-    // Read by its answerer: the state moves on.
-    answerer.tool("fleetos_inbox", json!({}));
-    let asks = once("asks");
-    assert!(line_with(&asks, "pi.p.1 → claude.p.1").contains("read"), "{asks}");
+    let out = top(&home, Some("100")).arg("--once").output().expect("top");
+    assert!(out.status.success(), "{out:?}");
+    let (frame, _) = text(&out);
+    line_with(&frame, " · 0 workers · 1 asks open");
 }

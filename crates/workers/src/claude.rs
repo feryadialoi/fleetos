@@ -165,12 +165,40 @@ impl Claude {
     }
 }
 
+/// The MCP servers a claude worker starts with, headless or in a terminal: fleetos itself and
+/// the kept servers of the user's own config. `--strict-mcp-config` goes with them.
+pub(crate) fn mcp_args(
+    mcp: Option<&crate::Mcp>,
+    user_mcp: Option<&std::path::Path>,
+    allow_mcp: &[String],
+) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(m) = mcp {
+        let env: serde_json::Map<String, Value> =
+            m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let cfg = json!({ "mcpServers": { "fleetos": {
+            "command": m.exe.display().to_string(),
+            "args": ["mcp", "--kind", "claude"],
+            "env": env,
+        }}});
+        a.extend(["--mcp-config".into(), cfg.to_string()]);
+        a.extend(["--allowedTools".into(), "mcp__fleetos".into()]);
+    }
+    if let Some(file) = user_mcp {
+        a.extend(["--mcp-config".into(), file.display().to_string()]);
+        for server in allow_mcp {
+            a.extend(["--allowedTools".into(), format!("mcp__{server}")]);
+        }
+    }
+    a
+}
+
 fn deny(id: &str, why: &str) -> Value {
     json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id,
         "response": { "behavior": "deny", "message": why } } })
 }
 
-fn approval_detail(input: &Value) -> String {
+pub(crate) fn approval_detail(input: &Value) -> String {
     let full = compact(input);
     if full.chars().count() <= 300 || !full.ends_with("...") {
         return full;
@@ -224,23 +252,11 @@ impl Protocol for Claude {
         if let Some(e) = &self.effort {
             a.extend(["--effort".into(), e.clone()]);
         }
-        if let Some(m) = &self.mcp {
-            let env: serde_json::Map<String, Value> =
-                m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            let cfg = json!({ "mcpServers": { "fleetos": {
-                "command": m.exe.display().to_string(),
-                "args": ["mcp", "--kind", "claude"],
-                "env": env,
-            }}});
-            a.extend(["--mcp-config".into(), cfg.to_string()]);
-            a.extend(["--allowedTools".into(), "mcp__fleetos".into()]);
-        }
-        if let Some(file) = &self.user_mcp {
-            a.extend(["--mcp-config".into(), file.display().to_string()]);
-            for server in &self.allow_mcp {
-                a.extend(["--allowedTools".into(), format!("mcp__{server}")]);
-            }
-        }
+        a.extend(mcp_args(
+            self.mcp.as_ref(),
+            self.user_mcp.as_deref(),
+            &self.allow_mcp,
+        ));
         a
     }
 

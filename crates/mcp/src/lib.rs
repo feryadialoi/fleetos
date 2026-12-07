@@ -326,7 +326,24 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             if method == "watch" && p.get("timeout_s").is_none() {
                 p["timeout_s"] = json!(30);
             }
-            state.call_as(method, p).await
+            // A terminal worker gets a pane beside the agent that spawned it, unless it asked not.
+            let pane = method == "spawn"
+                && p.as_object_mut()
+                    .and_then(|o| o.remove("pane"))
+                    .and_then(|v| v.as_bool())
+                    != Some(false);
+            let mut r = state.call_as(method, p).await;
+            if pane
+                && let Ok(v) = &mut r
+                && v["terminal"] == json!(true)
+                && let Some(name) = v["name"].as_str().map(str::to_owned)
+            {
+                v["pane"] = match fleetos_daemon::pane::open(&name) {
+                    Ok(at) => json!(at),
+                    Err(why) => json!(format!("none: {why}")),
+                };
+            }
+            r
         }
         "fleetos_stats" => {
             state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
@@ -580,44 +597,46 @@ fn tools() -> Value {
                 "text": text("The answer, or why not."),
                 "refs": refs("As in fleetos_ask."),
                 "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: will not; busy: not now." },
-                "data": text("JSON answer (as text) if the ask expects json."),
+                "data": text("JSON answer as text, if expected."),
             }),
             &["message_id", "text"],
         ),
         tool(
             "fleetos_progress",
-            "On a long answer: one line on how far you are, for the asker. Not mail.",
+            "One line of progress on a long answer, for the asker. Not mail.",
             json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
             &["text"],
         ),
         tool(
             "fleetos_spawn",
-            "Start a persistent worker you supervise; returns its name.",
+            "Start a worker you supervise; returns its name.",
             json!({
                 "kind": kind(),
-                "tier": tier("Default standard; deep only to design or review."),
+                "tier": tier("Default standard; deep: design, review."),
                 "model": s(),
-                "cwd": text("Default yours; with host, a dir there."),
+                "cwd": text("Default yours; with host, one there."),
                 "host": s(),
                 "worktree": flag("In a new git worktree."),
                 "base": text("Branch from (origin/dev: fetched)."),
                 "permissions": { "type": "string", "enum": ["bypass", "auto", "worktree", "ask"], "description": "bypass: no asks, no audit; auto: all but hold rules." },
-                "hold": flag("Hold rules still ask (default true)."),
-                "allow_default_model": flag("If the tier maps no model."),
+                "hold": flag("Hold rules ask (default true)."),
+                "allow_default_model": flag("Tier maps no model."),
+                "pane": { "type": "boolean" },
+                "name": text("Its job: max 4 words"),
             }),
             &["kind"],
         ),
         tool(
             "fleetos_dispatch",
-            "Give a worker a task (queued if busy); returns its id. Its mail comes on thread = task id.",
+            "Give a worker a task (queued if busy); returns its id, also its mail thread.",
             json!({
                 "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
-                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its requests (default: you)." },
+                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its asks (default: you)." },
                 "policy": { "type": "string", "enum": ["worktree", "auto", "ask"], "description": "Over the worker's mode." },
                 "hold": { "type": "boolean" },
-                "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
-                "check": text("Shell run after a done turn; failing fails the task."),
+                "wall_s": { "type": "integer", "description": "Cancel after N seconds." },
+                "check": text("Shell run after the turn; failing fails the task."),
                 "allow_read": text("worktree: dirs it may read (a,b)."),
                 "allow_write": text("worktree: and write."),
                 "fresh": flag("New session in its dir."),
