@@ -5,6 +5,7 @@ mod bench;
 mod events;
 mod hook;
 mod run;
+mod schedule;
 mod stats;
 mod top;
 mod update;
@@ -244,8 +245,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// A live dashboard of the workers: who supervises whom, and what waits on you.
-    Top {
+    /// The console for all of FleetOS: workers, schedules, approvals, events, hosts and stats,
+    /// with forms to act on them. `fleetos top` still opens it.
+    #[command(alias = "top")]
+    Console {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
         once: bool,
@@ -308,6 +311,19 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Work on a timetable: each schedule says what it runs, how, when and why, and keeps
+    /// every run, missed ones too.
+    Schedule {
+        #[command(subcommand)]
+        cmd: schedule::ScheduleCmd,
+    },
+    /// Every schedule with its last runs: `fleetos schedule list`.
+    Schedules {
+        #[arg(long, default_value_t = 5)]
+        runs: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Join a terminal worker's live screen from this terminal: watch it, type to it, answer
     /// its dialogs. Ctrl-] detaches and leaves it running.
     Attach { worker: String },
@@ -383,7 +399,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once, focus } => top::run(once, focus),
+        Cmd::Console { once, focus } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
             command,
@@ -679,6 +695,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 .call("kill", json!({ "as": caller(), "worker": worker }))
                 .await,
         ),
+        Cmd::Schedule { cmd } => schedule::run(paths, caller(), cmd, zone).await,
+        Cmd::Schedules { runs, json } => {
+            let cmd = schedule::ScheduleCmd::List { runs, json };
+            schedule::run(paths, caller(), cmd, zone).await
+        }
         Cmd::Attach { worker } => match attach::attach(&paths, &worker).await {
             Ok(attach::Ended::Detached) => {
                 println!("detached from {worker}; it keeps running");
@@ -724,7 +745,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
         Cmd::Kinds
         | Cmd::Remark
         | Cmd::Parse { .. }
-        | Cmd::Top { .. }
+        | Cmd::Console { .. }
         | Cmd::Bench { .. }
         | Cmd::Run { .. } => {
             ExitCode::SUCCESS

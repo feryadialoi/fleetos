@@ -1524,3 +1524,62 @@ supervision tree with `working` (and its last tool call and age), `needs you` (a
 wants), `stalled`, `checking`, or how its task ended (`done` with the check that passed). It
 redraws when the `events` long poll answers instead of polling every second.
 
+### 16.20 Schedules that say what, how, when and why (2026-12-07)
+
+Recurring work had no home: a cron job outside FleetOS runs blind, with no record of what it
+started, and a schedule an agent sets up could spend tokens every night with nobody having
+seen it. A schedule is open about four things, shown by `fleetos schedule list`, the MCP tool
+and `fleetos top`:
+
+- **What**: the kind, the model the tier maps to today, the directory and the prompt.
+- **How**: each run spawns a new worker named after the schedule (`claude.<name>`), dispatches
+  the prompt with the check, and kills the worker when the task ends. A new worker per run
+  keeps the context, and so the cost, flat; the same worker every run would grow both.
+  Approvals of a run go to the human, as for any worker the human spawned.
+- **When**: the cron expression, the same in words ("at 02:00 on Mon-Fri"), the daemon's UTC
+  offset, and the next three due times.
+- **Why**: required at `add`, kept with the schedule, and put on every run's `scheduled`
+  event, so any task traces back to the schedule and its reason.
+
+Who: the human adds schedules that are `on` at once. An agent's (`fleetos_schedule`, or the
+CLI in a worker's shell) starts `proposed` and never runs until the human approves it (`a` in
+top or `fleetos schedule approve`); `d` in top rejects it. Only the human turns schedules on,
+off, removes them or starts a run by hand; an agent may remove its own proposal.
+
+Every due time is recorded in `schedule_runs`: `running` then the task's end (`done`,
+`failed`, `cancelled`), `skipped` when the last run was still going, `error` with why when it
+could not start, `killed` when a person killed its worker, `lost` when the daemon ended under
+it. When the daemon was down (stopped, or the machine slept) the latest missed due time runs
+once, late, saying by how much, and each earlier one is recorded as `missed` with that reason:
+the history never shows a run that did not happen. Turning a schedule on, or approving it,
+starts counting from then, so time spent off is not missed.
+
+The loop sleeps until the next due time, waking at once when a schedule changes, but at most
+60 s at a time: tokio's timer runs on the monotonic clock, which stops while the machine
+sleeps, so one long sleep would wake hours late after a night with the lid closed. macOS
+reports waking through IOKit only, which the crate cannot call without unsafe code. Each look
+is a comparison of times; the store is read only when something is due.
+
+Times use the UTC offset fleetosd read when it started (as the token budget's day does), so
+a change to or from daylight saving needs a daemon restart to move due times with it.
+
+### 16.21 One console for all of FleetOS (2026-12-07)
+
+`fleetos top` answered "who needs me" but most control still meant typing commands beside it:
+spawn, dispatch, steer, kill, schedules, a denial with a note, hosts, stats. It is now the
+console for all of them, chosen over a web page first because it works in any terminal and over
+ssh on the VPS; a page served by fleetosd can come later on the same daemon calls.
+
+- Six tabs (Workers, Schedules, Approvals, Events, Hosts, Stats), each drawn by a pure function
+  in `top/console.rs` so tests read frames without a terminal.
+- Forms for spawn, dispatch, steer, deny with a note and a new schedule: each field typed or
+  picked, required fields checked before sending, the daemon's own error shown in the form.
+  A form makes exactly the call the CLI makes, as `human`.
+- Killing a worker and removing a running schedule take the key twice; a proposed schedule is
+  rejected with one `d`, since it never ran.
+- The Events tab keeps the last 500 events from the same long poll that redraws the tree, so it
+  costs no further requests. Hosts and Stats are read when their tab opens and on `r`.
+- Keys are read as text, not single bytes, so a form takes any character; `K` (not `k`) kills
+  because `j`/`k` still move the selection.
+- It is named `fleetos console`, since it is no longer only a view; `fleetos top` stays as an
+  alias so the old name still opens it.

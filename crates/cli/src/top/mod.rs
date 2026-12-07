@@ -1,4 +1,4 @@
-//! `fleetos top`: the workers as a tree of who supervises whom, each row saying whether it is
+//! `fleetos console`: the workers as a tree of who supervises whom, each row saying whether it is
 //! working, stuck, or needs you, and the keys to act on it. Enter joins a terminal worker's
 //! real screen (`fleetos attach`); Ctrl-] there comes back here.
 //!
@@ -7,9 +7,10 @@
 //! have no feed here, so their workers are read again on each local change and on `r`. A clock
 //! redraws the ages once a second without asking fleetosd anything.
 
+pub(crate) mod console;
 pub(crate) mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -17,10 +18,12 @@ use std::time::Duration;
 use fleetos_daemon::{Client, Paths};
 use ratatui::crossterm::terminal;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::mpsc;
 
 use crate::attach::{self, Keys};
+use console::{Form, Input, Tab};
 use view::{Activity, Fleet, Row};
 
 pub use view::{age, tokens};
@@ -98,6 +101,15 @@ async fn read(client: &Client) -> Result<Fleet, String> {
         models: HashMap::new(),
         asks_open: 0,
         unreachable: Vec::new(),
+        schedules: list(
+            client
+                .call(
+                    "schedule",
+                    json!({ "as": "human", "op": "list", "runs": 1 }),
+                )
+                .await
+                .unwrap_or(Value::Null),
+        ),
     };
     let peers = client.call("peers", json!({})).await.unwrap_or(Value::Null);
     for p in peers.as_array().into_iter().flatten() {
@@ -134,13 +146,15 @@ pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
             "top needs a terminal; for a feed use `fleetos events` (--follow), \
-             for one frame `fleetos top --once`",
+             for one frame `fleetos console --once`",
         );
     }
     let paths = match Paths::from_env() {
         Ok(p) => p,
         Err(e) => return crate::fail(e),
     };
+    // Read before the runtime starts its threads: the offset cannot be read safely after.
+    let zone = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => return crate::fail(e),
@@ -148,7 +162,7 @@ pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if once {
         rt.block_on(print_once(paths, focus))
     } else {
-        rt.block_on(live(paths, focus))
+        rt.block_on(live(paths, focus, zone))
     }
 }
 
@@ -201,42 +215,6 @@ enum Wake {
     Tick,
 }
 
-/// One key, as top reads them.
-#[derive(Debug, PartialEq, Eq)]
-enum Key {
-    Up,
-    Down,
-    Enter,
-    Char(char),
-    Quit,
-}
-
-fn keys_of(bytes: &[u8]) -> Vec<Key> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x1b if matches!(bytes.get(i + 1), Some(b'[' | b'O')) => {
-                match bytes.get(i + 2) {
-                    Some(b'A') => out.push(Key::Up),
-                    Some(b'B') => out.push(Key::Down),
-                    _ => {}
-                }
-                i += 3;
-                continue;
-            }
-            b'\r' | b'\n' => out.push(Key::Enter),
-            0x03 | b'q' => out.push(Key::Quit),
-            b'k' => out.push(Key::Up),
-            b'j' => out.push(Key::Down),
-            c if c.is_ascii_graphic() => out.push(Key::Char(c as char)),
-            _ => {}
-        }
-        i += 1;
-    }
-    out
-}
-
 /// The terminal in top's mode: raw, on the alternate screen, cursor hidden.
 struct Screen {
     on: bool,
@@ -271,6 +249,7 @@ impl Drop for Screen {
 fn follow(
     paths: Paths,
     since: Option<i64>,
+    kinds: Vec<&'static str>,
     wake: mpsc::UnboundedSender<Wake>,
     events: mpsc::UnboundedSender<Vec<Value>>,
 ) {
@@ -278,7 +257,7 @@ fn follow(
         let client = Client::new(paths);
         let mut cursor = since;
         loop {
-            let params = json!({ "since": cursor, "kinds": KINDS, "timeout_s": FEED_WAIT_S });
+            let params = json!({ "since": cursor, "kinds": kinds, "timeout_s": FEED_WAIT_S });
             match client.call("events", params).await {
                 Ok(v) => {
                     cursor = v["cursor"].as_i64().or(cursor);
@@ -336,23 +315,94 @@ async fn act_on(client: &Client, key: char, w: &view::WorkerRow) -> String {
     }
 }
 
-async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
+/// A key on the Schedules tab, for the schedule `s`: a approves, d removes (a proposed one
+/// is rejected), o turns it off or on, x starts a run now.
+async fn act_on_schedule(client: &Client, key: char, s: &Value) -> String {
+    let name = s["name"].as_str().unwrap_or("");
+    let state = s["state"].as_str().unwrap_or("");
+    let (op, said) = match (key, state) {
+        ('a', "proposed") => (
+            "approve",
+            format!("approved {name}: it runs on its timetable"),
+        ),
+        ('a', _) => return format!("{name} is not waiting on you"),
+        ('d', "proposed") => ("remove", format!("rejected {name}: removed")),
+        ('d', _) => (
+            "remove",
+            format!("removed {name}; its runs stay in the history"),
+        ),
+        ('o' | 'x', "proposed") => return format!("{name} is proposed: a approves it first"),
+        ('o', "on") => ("off", format!("{name} is off: it runs only when turned on")),
+        ('o', _) => ("on", format!("{name} is on")),
+        ('x', _) => ("run", format!("started a run of {name} now")),
+        _ => return String::new(),
+    };
+    match client
+        .call("schedule", json!({ "as": "human", "op": op, "name": name }))
+        .await
+    {
+        Ok(_) => said,
+        Err(e) => format!("could not {op} {name}: {e}"),
+    }
+}
+
+/// Keep `selected` on a row that is still there, else the first.
+fn keep(selected: &mut Option<String>, names: &[String]) {
+    if selected.as_ref().is_none_or(|s| !names.contains(s)) {
+        *selected = names.first().cloned();
+    }
+}
+
+/// How many events the Events tab keeps.
+const FEED_KEPT: usize = 500;
+
+/// An event's time as `HH:MM:SS` in `zone`.
+fn clock(e: &Value, zone: UtcOffset) -> String {
+    e["at"]
+        .as_str()
+        .and_then(|a| OffsetDateTime::parse(a, &Rfc3339).ok())
+        .map(|t| {
+            let t = t.to_offset(zone);
+            format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+        })
+        .unwrap_or_else(|| "--:--:--".into())
+}
+
+/// Read what the Hosts and Stats tabs show, when one of them is open.
+async fn load(client: &Client, tab: Tab, hosts: &mut Value, stats: &mut Value) {
+    match tab {
+        Tab::Hosts => *hosts = client.call("hosts", json!({})).await.unwrap_or(Value::Null),
+        Tab::Stats => *stats = client.call("stats", json!({})).await.unwrap_or(Value::Null),
+        _ => {}
+    }
+}
+
+async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode {
     let client = Client::new(paths.clone());
     let host = hostname();
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // What top needs to draw the tree, and what the Events tab shows.
+    let mut kinds: Vec<&str> = KINDS.to_vec();
+    kinds.extend(crate::events::KINDS.iter().filter(|k| !KINDS.contains(k)));
     let mut act = Activity::default();
+    let mut feed: VecDeque<Value> = VecDeque::new();
     // The latest events, then everything after them.
     let first = client
-        .call("events", json!({ "kinds": KINDS, "timeout_s": 0 }))
+        .call("events", json!({ "kinds": kinds, "timeout_s": 0 }))
         .await
         .unwrap_or(Value::Null);
     for e in first["events"].as_array().into_iter().flatten() {
         act.add(e);
+        feed.push_back(e.clone());
     }
     let (wake_tx, mut wake) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     follow(
         paths.clone(),
         first["cursor"].as_i64(),
+        kinds,
         wake_tx.clone(),
         ev_tx,
     );
@@ -370,14 +420,26 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
     let mut screen = Screen::enter();
     let (mut keys, mut keys_rx) = Keys::start();
     let mut fleet = read(&client).await;
-    let mut selected: Option<String> = None;
+    let mut tab = Tab::Workers;
+    let mut form: Option<Form> = None;
+    let mut sel_worker: Option<String> = None;
+    let mut sel_schedule: Option<String> = None;
+    let mut sel_approval: Option<String> = None;
+    // A destructive key pressed once, on what: pressing it again does it.
+    let mut confirm: Option<(char, String)> = None;
+    // How many events back from the newest the Events tab is scrolled.
+    let mut scroll = 0usize;
+    let mut hosts = Value::Null;
+    let mut stats = Value::Null;
     let mut message = String::new();
     let mut drawn = String::new();
+    let empty = Fleet::default();
     loop {
-        let rows = match &fleet {
+        let all = match &fleet {
             Ok(f) => view::rows(f, &act, now(), focus.as_deref()),
             Err(_) => Vec::new(),
         };
+        let rows = console::worker_rows(all.clone());
         let workers: Vec<view::WorkerRow> = rows
             .iter()
             .filter_map(|r| match r {
@@ -385,38 +447,87 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
                 Row::Root(..) => None,
             })
             .collect();
-        if selected
-            .as_ref()
-            .is_none_or(|s| !workers.iter().any(|w| &w.name == s))
-        {
-            selected = workers.first().map(|w| w.name.clone());
-        }
+        let f = fleet.as_ref().unwrap_or(&empty);
+        let schedules = f.schedules.clone();
+        let approvals = f.approvals.clone();
+        let names = |v: &[Value], key: &str| -> Vec<String> {
+            v.iter()
+                .filter_map(|x| x[key].as_str().map(str::to_owned))
+                .collect()
+        };
+        let worker_names: Vec<String> = workers.iter().map(|w| w.name.clone()).collect();
+        let schedule_names = names(&schedules, "name");
+        let request_ids = names(&approvals, "request_id");
+        keep(&mut sel_worker, &worker_names);
+        keep(&mut sel_schedule, &schedule_names);
+        keep(&mut sel_approval, &request_ids);
+
         let (cols, height) = terminal::size().unwrap_or((100, 30));
         let width = usize::from(cols);
+        // Header, tab bar, a blank line, then message and two lines of keys below.
+        let room = usize::from(height).saturating_sub(7);
         let mut frame = Vec::new();
         match &fleet {
-            Ok(f) => frame.push(view::fit(&view::header(&host, &rows, f), width)),
+            Ok(f) => frame.push(view::fit(&view::header(&host, &all, f), width)),
             Err(e) => frame.push(view::fit(
                 &format!("FleetOS · {host} · no daemon: {e}"),
                 width,
             )),
         }
+        frame.push(console::tab_bar(tab, fleet.as_ref().ok()));
         frame.push(String::new());
-        let body = view::lines(&rows, selected.as_deref(), width, true);
-        if body.is_empty() && fleet.is_ok() {
-            frame.push("no workers: `fleetos spawn --kind claude` starts one".into());
-        }
-        let room = usize::from(height).saturating_sub(5);
+        let body: Vec<String> = match (&form, tab) {
+            (Some(form), _) => form.lines(width),
+            (None, Tab::Workers) => {
+                let lines = view::lines(&rows, sel_worker.as_deref(), width, true);
+                if lines.is_empty() && fleet.is_ok() {
+                    vec!["no workers: n starts one".into()]
+                } else {
+                    lines
+                }
+            }
+            (None, Tab::Schedules) => console::schedule_lines(
+                f,
+                sel_schedule.as_deref(),
+                OffsetDateTime::now_utc().to_offset(zone),
+                width,
+            ),
+            (None, Tab::Approvals) => console::approval_lines(f, sel_approval.as_deref(), width),
+            (None, Tab::Events) => {
+                let end = feed.len().saturating_sub(scroll);
+                let start = end.saturating_sub(room);
+                feed.range(start..end)
+                    .map(|e| console::event_line(e, &clock(e, zone), width))
+                    .collect()
+            }
+            (None, Tab::Hosts) => console::host_lines(&hosts, width),
+            (None, Tab::Stats) if stats.is_null() => vec!["no stats from fleetosd".into()],
+            (None, Tab::Stats) => crate::stats::text(&stats)
+                .lines()
+                .map(|l| view::fit(l, width))
+                .collect(),
+        };
+        // Keep the selected line in view.
         let at = body
             .iter()
             .position(|l| l.starts_with("\x1b[7m"))
             .unwrap_or(0);
         let skip = (at + 2).saturating_sub(room);
         frame.extend(body.into_iter().skip(skip).take(room));
-        let pad = usize::from(height).saturating_sub(frame.len() + 2);
+        let pad = usize::from(height).saturating_sub(frame.len() + 3);
         frame.extend(std::iter::repeat_n(String::new(), pad));
         frame.push(view::fit(&message, width));
-        frame.push(format!("\x1b[2m{}\x1b[0m", view::fit(view::KEYS, width)));
+        let (tab_keys, all_keys) = if form.is_some() {
+            ("", "")
+        } else {
+            (
+                tab.keys(),
+                "1-6 or Tab: tabs · ↑↓ select · r reload · q quit",
+            )
+        };
+        for keys in [tab_keys, all_keys] {
+            frame.push(format!("\x1b[2m{}\x1b[0m", view::fit(keys, width)));
+        }
         let text = frame.join("\x1b[K\r\n");
         if text != drawn {
             print!("\x1b[H{text}\x1b[K\x1b[J");
@@ -432,36 +543,99 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
             Wake::Tick => {}
             Wake::Changed => {
                 while let Ok(batch) = ev_rx.try_recv() {
-                    for e in &batch {
-                        act.add(e);
+                    for e in batch {
+                        act.add(&e);
+                        feed.push_back(e);
+                        if scroll > 0 {
+                            scroll += 1;
+                        }
                     }
+                }
+                while feed.len() > FEED_KEPT {
+                    feed.pop_front();
                 }
                 fleet = read(&client).await;
             }
             Wake::Key(bytes) => {
-                let current = workers
-                    .iter()
-                    .find(|w| Some(&w.name) == selected.as_ref())
-                    .cloned();
-                for key in keys_of(&bytes) {
-                    message.clear();
-                    match key {
-                        Key::Quit => return ExitCode::SUCCESS,
-                        Key::Up | Key::Down => {
-                            let i = workers
-                                .iter()
-                                .position(|w| Some(&w.name) == selected.as_ref())
-                                .unwrap_or(0);
-                            let j = if key == Key::Up {
-                                i.saturating_sub(1)
-                            } else {
-                                (i + 1).min(workers.len().saturating_sub(1))
-                            };
-                            selected = workers.get(j).map(|w| w.name.clone());
+                for input in console::inputs(&bytes) {
+                    if let Some(open) = &mut form {
+                        match open.key(&input) {
+                            Some(false) => {
+                                form = None;
+                                message = "cancelled".into();
+                            }
+                            Some(true) => {
+                                let (method, params) = open.call();
+                                match client.call(method, params).await {
+                                    Ok(v) => {
+                                        message = open.done(&v);
+                                        form = None;
+                                        fleet = read(&client).await;
+                                    }
+                                    Err(e) => open.error = Some(e.to_string()),
+                                }
+                            }
+                            None => {}
                         }
-                        Key::Char('r') => fleet = read(&client).await,
-                        Key::Enter => {
-                            let Some(w) = &current else { continue };
+                        continue;
+                    }
+                    message.clear();
+                    let pending = confirm.take();
+                    match input {
+                        Input::Interrupt | Input::Char('q') => return ExitCode::SUCCESS,
+                        Input::Tab | Input::Right | Input::BackTab | Input::Left => {
+                            let by = if matches!(input, Input::Tab | Input::Right) {
+                                1
+                            } else {
+                                -1
+                            };
+                            tab = tab.step(by);
+                            load(&client, tab, &mut hosts, &mut stats).await;
+                        }
+                        Input::Char(c @ '1'..='6') => {
+                            if let Some(t) = Tab::by_digit(c) {
+                                tab = t;
+                                load(&client, tab, &mut hosts, &mut stats).await;
+                            }
+                        }
+                        Input::Up | Input::Down | Input::Char('j' | 'k') => {
+                            let by = if matches!(input, Input::Up | Input::Char('k')) {
+                                -1
+                            } else {
+                                1
+                            };
+                            match tab {
+                                Tab::Workers => {
+                                    sel_worker =
+                                        console::moved(&worker_names, sel_worker.as_deref(), by);
+                                }
+                                Tab::Schedules => {
+                                    sel_schedule = console::moved(
+                                        &schedule_names,
+                                        sel_schedule.as_deref(),
+                                        by,
+                                    );
+                                }
+                                Tab::Approvals => {
+                                    sel_approval =
+                                        console::moved(&request_ids, sel_approval.as_deref(), by);
+                                }
+                                Tab::Events if by < 0 => scroll = (scroll + 1).min(feed.len()),
+                                Tab::Events => scroll = scroll.saturating_sub(1),
+                                Tab::Hosts | Tab::Stats => {}
+                            }
+                        }
+                        Input::Char('r') => {
+                            fleet = read(&client).await;
+                            load(&client, tab, &mut hosts, &mut stats).await;
+                        }
+                        Input::Char('G') if tab == Tab::Events => scroll = 0,
+                        Input::Enter if tab == Tab::Workers => {
+                            let current = workers
+                                .iter()
+                                .find(|w| Some(&w.name) == sel_worker.as_ref())
+                                .cloned();
+                            let Some(w) = current else { continue };
                             if w.name.contains('@') {
                                 message = format!("{} is on another host: attach there", w.name);
                             } else if !w.terminal {
@@ -487,36 +661,118 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
                                 fleet = read(&client).await;
                             }
                         }
-                        Key::Char(c) => {
-                            if let Some(w) = &current {
-                                message = act_on(&client, c, w).await;
+                        Input::Char(c) => match tab {
+                            Tab::Workers => {
+                                let current = workers
+                                    .iter()
+                                    .find(|w| Some(&w.name) == sel_worker.as_ref())
+                                    .cloned();
+                                match (c, current) {
+                                    ('n', _) => form = Some(Form::spawn(&cwd)),
+                                    (_, None) => message = "no worker here: n starts one".into(),
+                                    ('t', Some(w)) => form = Some(Form::dispatch(&w.name)),
+                                    ('s', Some(w)) => match &w.task {
+                                        Some(task) => form = Some(Form::steer(&w.name, task)),
+                                        None => message = "no task running there".into(),
+                                    },
+                                    ('D', Some(w)) => match &w.approval {
+                                        Some(r) => form = Some(Form::deny(r, &w.note)),
+                                        None => message = "nothing waits on you there".into(),
+                                    },
+                                    ('K', Some(w)) if pending == Some(('K', w.name.clone())) => {
+                                        message = match client
+                                            .call(
+                                                "kill",
+                                                json!({ "as": "human", "worker": w.name }),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => format!("killed {}", w.name),
+                                            Err(e) => format!("could not kill {}: {e}", w.name),
+                                        };
+                                        fleet = read(&client).await;
+                                    }
+                                    ('K', Some(w)) => {
+                                        let task = if w.task.is_some() {
+                                            ": its task ends unfinished"
+                                        } else {
+                                            ""
+                                        };
+                                        message = format!("press K again to kill {}{task}", w.name);
+                                        confirm = Some(('K', w.name));
+                                    }
+                                    (c, Some(w)) => {
+                                        message = act_on(&client, c, &w).await;
+                                        fleet = read(&client).await;
+                                    }
+                                }
                             }
-                        }
+                            Tab::Schedules => {
+                                let current = schedules
+                                    .iter()
+                                    .find(|s| s["name"].as_str() == sel_schedule.as_deref())
+                                    .cloned();
+                                match (c, current) {
+                                    ('n', _) => form = Some(Form::schedule(&cwd)),
+                                    (_, None) => message = "no schedules: n adds one".into(),
+                                    ('d', Some(s))
+                                        if s["state"] != "proposed"
+                                            && pending
+                                                != Some((
+                                                    'd',
+                                                    s["name"].as_str().unwrap_or("").into(),
+                                                )) =>
+                                    {
+                                        let name = s["name"].as_str().unwrap_or("").to_owned();
+                                        message = format!("press d again to remove {name}");
+                                        confirm = Some(('d', name));
+                                    }
+                                    (c, Some(s)) => {
+                                        message = act_on_schedule(&client, c, &s).await;
+                                        fleet = read(&client).await;
+                                    }
+                                }
+                            }
+                            Tab::Approvals => {
+                                let current = approvals
+                                    .iter()
+                                    .find(|a| a["request_id"].as_str() == sel_approval.as_deref())
+                                    .cloned();
+                                let Some(a) = current else { continue };
+                                let request = a["request_id"].as_str().unwrap_or("").to_owned();
+                                let what = format!(
+                                    "{} {}",
+                                    a["worker"].as_str().unwrap_or("?"),
+                                    a["tool"].as_str().unwrap_or("?")
+                                );
+                                match c {
+                                    'a' | 'd' => {
+                                        let allow = c == 'a';
+                                        message = match client
+                                            .call(
+                                                "approve",
+                                                json!({ "as": "human", "request_id": request, "allow": allow }),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => format!(
+                                                "{} {what}",
+                                                if allow { "allowed" } else { "denied" }
+                                            ),
+                                            Err(e) => format!("could not answer: {e}"),
+                                        };
+                                        fleet = read(&client).await;
+                                    }
+                                    'D' => form = Some(Form::deny(&request, &what)),
+                                    _ => {}
+                                }
+                            }
+                            Tab::Events | Tab::Hosts | Tab::Stats => {}
+                        },
+                        _ => {}
                     }
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_keys() {
-        assert_eq!(
-            keys_of(b"\x1b[A\x1b[Bjk\rad\x03"),
-            [
-                Key::Up,
-                Key::Down,
-                Key::Down,
-                Key::Up,
-                Key::Enter,
-                Key::Char('a'),
-                Key::Char('d'),
-                Key::Quit
-            ]
-        );
     }
 }

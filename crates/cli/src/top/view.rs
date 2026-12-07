@@ -1,4 +1,4 @@
-//! What `fleetos top` shows, from what fleetosd answers: one row per worker in a tree of who
+//! What `fleetos console` shows, from what fleetosd answers: one row per worker in a tree of who
 //! supervises whom, each saying whether it works, is stuck, or needs the person. Pure, so a
 //! test can draw it without a terminal.
 
@@ -19,6 +19,8 @@ pub struct Fleet {
     pub asks_open: usize,
     /// Hosts that could not be read, and why.
     pub unreachable: Vec<(String, String)>,
+    /// Schedules as `schedule list` gives them, each with its last run.
+    pub schedules: Vec<Value>,
 }
 
 /// What the event stream told about each worker and task, beyond the snapshot.
@@ -76,6 +78,11 @@ pub enum Standing {
     Failed,
     Cancelled,
     Idle,
+    /// A schedule an agent proposed: it runs only once the person approves it.
+    Proposed,
+    /// A schedule that runs on its timetable.
+    ScheduleOn,
+    ScheduleOff,
 }
 
 impl Standing {
@@ -90,6 +97,9 @@ impl Standing {
             Standing::Failed => "✗ failed",
             Standing::Cancelled => "◼ cancelled",
             Standing::Idle => "○ idle",
+            Standing::Proposed => "⏸ proposed",
+            Standing::ScheduleOn => "⏱ on",
+            Standing::ScheduleOff => "○ off",
         }
     }
 
@@ -97,7 +107,8 @@ impl Standing {
     pub fn color(self) -> &'static str {
         match self {
             Standing::Working => "\x1b[32m",
-            Standing::NeedsYou => "\x1b[1;33m",
+            Standing::NeedsYou | Standing::Proposed => "\x1b[1;33m",
+            Standing::ScheduleOn => "\x1b[36m",
             Standing::Stalled | Standing::Failed => "\x1b[1;31m",
             Standing::Checking => "\x1b[36m",
             Standing::Done => "\x1b[2;32m",
@@ -135,6 +146,8 @@ pub struct WorkerRow {
     pub task: Option<String>,
     /// Its oldest open approval, to answer.
     pub approval: Option<String>,
+    /// The row is a schedule, not a worker: a and d approve or reject a proposed one.
+    pub schedule: bool,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -302,6 +315,14 @@ pub fn rows(fleet: &Fleet, act: &Activity, now: i64, focus: Option<&str>) -> Vec
             }
         }
     }
+    if focus.is_none() && !fleet.schedules.is_empty() {
+        out.push(Row::Root("schedules".into(), None));
+        let n = fleet.schedules.len();
+        for (i, s) in fleet.schedules.iter().enumerate() {
+            let prefix = if i + 1 == n { "└─ " } else { "├─ " };
+            out.push(Row::Worker(schedule_row(s, prefix, now)));
+        }
+    }
     out
 }
 
@@ -408,6 +429,57 @@ fn worker_row(
         terminal: w["terminal"] == Value::Bool(true),
         task: current,
         approval: ask.map(|a| text(a, "request_id")),
+        schedule: false,
+    }
+}
+
+/// One schedule as a row: what it runs, when next, how its last run went, and for a
+/// proposed one who proposed it and why.
+fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
+    let what = &s["what"];
+    let model = text(what, "model");
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&model)
+        .trim_start_matches("claude-");
+    let standing = match text(s, "state").as_str() {
+        "proposed" => Standing::Proposed,
+        "on" => Standing::ScheduleOn,
+        _ => Standing::ScheduleOff,
+    };
+    let when = text(&s["when"], "words");
+    let next = s["when"]["next"]
+        .as_array()
+        .and_then(|n| n.first())
+        .map(|t| ms(t.as_str()))
+        .filter(|t| *t > 0)
+        .map(|t| format!(" · next in {}", rough_age(t - now)))
+        .unwrap_or_default();
+    let last = s["runs"]
+        .as_array()
+        .and_then(|r| r.first())
+        .map(|r| format!(" · last: {}", text(r, "outcome")))
+        .unwrap_or_default();
+    let note = match standing {
+        Standing::Proposed => format!("by {} · why: {}", text(s, "by"), text(s, "why")),
+        _ => format!("{when}{next}{last}"),
+    };
+    WorkerRow {
+        name: text(s, "name"),
+        tokens: 0,
+        prefix: prefix.to_owned(),
+        what: format!("{} {model}", text(what, "kind"))
+            .trim_end()
+            .to_owned(),
+        standing,
+        since: None,
+        title: first_line(&text(what, "prompt")),
+        note,
+        terminal: false,
+        task: None,
+        approval: None,
+        schedule: true,
     }
 }
 
@@ -446,10 +518,14 @@ pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
     let workers: Vec<&WorkerRow> = rows
         .iter()
         .filter_map(|r| match r {
-            Row::Worker(w) => Some(w),
-            Row::Root(..) => None,
+            Row::Worker(w) if !w.schedule => Some(w),
+            _ => None,
         })
         .collect();
+    let proposed = rows
+        .iter()
+        .filter(|r| matches!(r, Row::Worker(w) if w.standing == Standing::Proposed))
+        .count();
     let count = |s: Standing| workers.iter().filter(|w| w.standing == s).count();
     let mut parts = vec![
         format!("FleetOS · {host}"),
@@ -466,6 +542,9 @@ pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
     let stalled = count(Standing::Stalled);
     if stalled > 0 {
         parts.push(format!("{stalled} stalled"));
+    }
+    if proposed > 0 {
+        parts.push(format!("{proposed} schedule proposed"));
     }
     if fleet.asks_open > 0 {
         parts.push(format!("{} asks open", fleet.asks_open));
@@ -607,6 +686,16 @@ mod tests {
             models: HashMap::from([("claude.site".into(), "claude-opus-5-5".into())]),
             asks_open: 0,
             unreachable: Vec::new(),
+            schedules: vec![
+                json!({ "name": "nightly-build", "state": "on",
+                    "what": { "kind": "claude", "model": "claude-haiku-5-5", "prompt": "Run the build" },
+                    "when": { "words": "at 02:00 on Mon-Fri", "next": [at(-3_600_000)] },
+                    "runs": [{ "outcome": "done" }] }),
+                json!({ "name": "tidy-logs", "state": "proposed", "by": "claude.app.w1",
+                    "why": "logs fill the disk",
+                    "what": { "kind": "pi", "model": "opencode-go/claude-haiku-5-5", "prompt": "Delete old logs" },
+                    "when": { "words": "every day at 00:00", "next": [] }, "runs": [] }),
+            ],
         }
     }
 
@@ -676,11 +765,27 @@ mod tests {
         assert!(!frame.contains("pi.old.w2"), "exited workers are not shown");
         assert_eq!(
             header("mac", &rows, &fleet),
-            "FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled"
+            "FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled · 1 schedule proposed"
         );
         let Row::Worker(w3) = &rows[2] else { panic!() };
         assert_eq!(w3.approval.as_deref(), Some("r1"));
         assert_eq!(w3.task.as_deref(), Some("t3"));
+        // Schedules come last, under their own heading.
+        assert_eq!(lines[7], "▾ schedules");
+        assert!(
+            lines[8].contains("├─   nightly-build")
+                && lines[8].contains("⏱ on")
+                && lines[8].contains("at 02:00 on Mon-Fri · next in 1h00m · last: done"),
+            "{}",
+            lines[8]
+        );
+        assert!(
+            lines[9].contains("└─   tidy-logs")
+                && lines[9].contains("⏸ proposed")
+                && lines[9].contains("by claude.app.w1 · why: logs fill the disk"),
+            "{}",
+            lines[9]
+        );
     }
 
     #[test]

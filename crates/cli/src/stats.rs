@@ -1,5 +1,5 @@
 //! `fleetos stats`: the daemon's `stats` report (DESIGN.md section 16.4) as lines to read. The
-//! same lines fill the cards of the `fleetos top` stats view.
+//! same lines fill the cards of the `fleetos console` stats view.
 
 use std::process::ExitCode;
 

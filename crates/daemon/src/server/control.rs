@@ -249,7 +249,7 @@ pub(super) struct WorkerInfo {
     mcp_notes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
-    /// Stopped by `kill`, itself or as one under what was killed: `fleetos top` does not show it.
+    /// Stopped by `kill`, itself or as one under what was killed: `fleetos console` does not show it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     killed: bool,
     /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.
@@ -420,7 +420,7 @@ const NAME_WORDS: usize = 4;
 
 /// `add receipt function` as a worker name's part: lowercase words of letters and digits,
 /// joined by dashes. Refused when it has none, or more than [`NAME_WORDS`].
-fn name_part(name: &str) -> Result<String, RpcError> {
+pub(super) fn name_part(name: &str) -> Result<String, RpcError> {
     let words: Vec<String> = name
         .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
         .map(|w| {
@@ -660,6 +660,15 @@ pub(super) struct KillParams {
     #[serde(rename = "as")]
     caller: String,
     worker: String,
+}
+
+impl KillParams {
+    pub(super) fn by_human(worker: &str) -> KillParams {
+        KillParams {
+            caller: HUMAN.to_owned(),
+            worker: worker.to_owned(),
+        }
+    }
 }
 
 /// The body of the supervisor mail for a worker event (DESIGN.md section 9.6): one line of
@@ -1124,7 +1133,7 @@ impl Daemon {
         self.workers().values().any(|w| w.info.state != "exited")
     }
 
-    fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
+    pub(super) fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
         // The model of this moment: the name may later be another worker's.
         let model = self.workers().get(worker).map(|w| w.info.stamp());
         self.event_of(task, worker, model.as_deref(), kind, data);
@@ -2377,6 +2386,7 @@ impl Daemon {
             data["usage_limit"] = json!({ "resets": resets });
         }
         self.event(Some(task), name, "turn_ended", data);
+        self.scheduled_task_ended(name, state);
         self.start_next(name);
     }
 
@@ -3370,6 +3380,7 @@ impl Daemon {
         self.actor(&p.caller)?;
         self.controlled(&p.worker, &p.caller)?;
         self.store().delete_worker(&p.worker).map_err(store_err)?;
+        self.scheduled_worker_killed(&p.worker, &p.caller);
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         // Also for one that has exited, which stops whatever is still under it.
         let stopped = self.stop_tree(&p.worker, &p.caller);
@@ -3644,6 +3655,7 @@ mod tests {
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
             clock: Box::new(OffsetDateTime::now_utc),
+            schedules: schedule::SchedState::default(),
         })
     }
 

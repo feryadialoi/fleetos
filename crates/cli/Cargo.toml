@@ -20,7 +20,7 @@ rustix = { version = "1", features = ["system", "event", "pipe", "stdio"] }
 serde.workspace = true
 serde_json.workspace = true
 terminal_size.workspace = true
-time = { workspace = true, features = ["local-offset"] }
+time = { workspace = true, features = ["local-offset", "macros"] }
 tokio = { workspace = true }
 unicode-width.workspace = true
 vt100 = "0.16"

@@ -1,0 +1,313 @@
+//! `fleetos schedule`: work on a timetable, shown with what, how, when and why
+//! (DESIGN.md section 16.20).
+
+use std::process::ExitCode;
+
+use clap::Subcommand;
+use fleetos_daemon::{Client, Paths};
+use fleetos_proto::AgentKind;
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
+use time::{OffsetDateTime, UtcOffset};
+
+#[derive(Subcommand)]
+pub enum ScheduleCmd {
+    /// Add a schedule. Each run spawns a new worker named after it, dispatches the prompt and
+    /// ends the worker when the task ends. In an agent's shell it is only proposed.
+    Add {
+        /// What it is for, at most 4 words: also its workers' name.
+        name: String,
+        /// When, as cron: minute hour day-of-month month day-of-week ("0 2 * * 1-5" is 02:00
+        /// on weekdays), or @hourly, @daily, @weekly, @monthly.
+        #[arg(long)]
+        cron: String,
+        /// Why it exists. Required: it is shown with every run.
+        #[arg(long)]
+        why: String,
+        #[arg(long)]
+        kind: AgentKind,
+        /// The task each run gets.
+        #[arg(long)]
+        prompt: String,
+        /// Where its workers run; this directory without it.
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// A shell command that must exit 0 for a run to count as done.
+        #[arg(long)]
+        check: Option<String>,
+        /// ask, auto, worktree or bypass; [policy] default without it.
+        #[arg(long)]
+        permissions: Option<String>,
+    },
+    /// Every schedule: what, how, when, why, who made it, and its last runs.
+    List {
+        /// Runs shown for each.
+        #[arg(long, default_value_t = 5)]
+        runs: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let an agent's proposed schedule run.
+    Approve { name: String },
+    /// Run it again on its timetable.
+    On { name: String },
+    /// Stop running it; it stays listed.
+    Off { name: String },
+    /// Delete it. Its runs stay in history.
+    Remove { name: String },
+    /// Start one run now, whatever its state.
+    Run { name: String },
+}
+
+pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset) -> ExitCode {
+    let client = Client::new(paths);
+    let (p, list) = match cmd {
+        ScheduleCmd::Add {
+            name,
+            cron,
+            why,
+            kind,
+            prompt,
+            cwd,
+            tier,
+            model,
+            check,
+            permissions,
+        } => {
+            let cwd = cwd.or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|c| c.display().to_string())
+            });
+            (
+                json!({ "as": caller, "op": "add", "name": name, "cron": cron, "why": why,
+                        "kind": kind, "prompt": prompt, "cwd": cwd, "tier": tier,
+                        "model": model, "check": check, "permissions": permissions }),
+                None,
+            )
+        }
+        ScheduleCmd::List { runs, json } => (
+            json!({ "as": caller, "op": "list", "runs": runs }),
+            Some(json),
+        ),
+        ScheduleCmd::Approve { name } => {
+            (json!({ "as": caller, "op": "approve", "name": name }), None)
+        }
+        ScheduleCmd::On { name } => (json!({ "as": caller, "op": "on", "name": name }), None),
+        ScheduleCmd::Off { name } => (json!({ "as": caller, "op": "off", "name": name }), None),
+        ScheduleCmd::Remove { name } => {
+            (json!({ "as": caller, "op": "remove", "name": name }), None)
+        }
+        ScheduleCmd::Run { name } => (json!({ "as": caller, "op": "run", "name": name }), None),
+    };
+    match client.call("schedule", p).await {
+        Ok(v) if list == Some(true) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Ok(v) if list == Some(false) => {
+            let all = v.as_array().cloned().unwrap_or_default();
+            if all.is_empty() {
+                println!("no schedules (fleetos schedule add)");
+            }
+            let now = OffsetDateTime::now_utc().to_offset(zone);
+            for (i, s) in all.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print!("{}", render(s, now));
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(v) if v.get("what").is_some() => {
+            let now = OffsetDateTime::now_utc().to_offset(zone);
+            print!("{}", render(&v, now));
+            ExitCode::SUCCESS
+        }
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("fleetos: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn parse(v: &Value) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(v.as_str()?, &Rfc3339).ok()
+}
+
+/// "Tue 08 Dec 02:00", in the zone of `now`.
+fn day_time(t: OffsetDateTime, now: OffsetDateTime) -> String {
+    t.to_offset(now.offset())
+        .format(format_description!(
+            "[weekday repr:short] [day] [month repr:short] [hour]:[minute]"
+        ))
+        .unwrap_or_default()
+}
+
+/// "in 16h", "in 25m", "3d ago".
+fn relative(t: OffsetDateTime, now: OffsetDateTime) -> String {
+    let d = t - now;
+    let secs = d.whole_seconds().abs();
+    let amount = if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 2 * 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    };
+    if d.is_negative() {
+        format!("{amount} ago")
+    } else {
+        format!("in {amount}")
+    }
+}
+
+/// One schedule, as `list` prints it.
+pub fn render(v: &Value, now: OffsetDateTime) -> String {
+    let mut out = String::new();
+    let state = s(&v["state"]);
+    let mark = match state {
+        "on" => "● on",
+        "off" => "○ off",
+        "proposed" => "◌ proposed: it runs only once you approve it (fleetos schedule approve)",
+        other => other,
+    };
+    out.push_str(&format!("{}   {mark}\n", s(&v["name"])));
+    let what = &v["what"];
+    let model = [&what["model"], &what["tier"]]
+        .into_iter()
+        .find_map(|m| m.as_str())
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cwd = s(&what["cwd"]);
+    let cwd = match cwd.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => cwd.to_owned(),
+    };
+    out.push_str(&format!(
+        "  what   {}{model} in {cwd}: {:?}\n",
+        s(&what["kind"]),
+        s(&what["prompt"])
+    ));
+    let how = &v["how"];
+    let check = match how["check"].as_str() {
+        Some(c) => format!("check: {c}"),
+        None => "no check".to_owned(),
+    };
+    out.push_str(&format!(
+        "  how    a new worker each run ({}), ended when its task ends · permissions {} · {check} · approvals: you\n",
+        s(&how["worker_name"]),
+        s(&how["permissions"])
+    ));
+    let when = &v["when"];
+    let next = when["next"]
+        .as_array()
+        .and_then(|n| n.first())
+        .and_then(parse)
+        // In the schedule's own zone, which the line names, not the viewer's.
+        .map(|t| format!(" · next {} ({})", day_time(t, t), relative(t, now)))
+        .unwrap_or_else(|| match state {
+            "on" => " · never due again".to_owned(),
+            _ => format!(" · not running while {state}"),
+        });
+    out.push_str(&format!(
+        "  when   {}, UTC{} (cron {}){next}\n",
+        when["words"].as_str().unwrap_or("?"),
+        s(&when["zone"]),
+        s(&when["cron"])
+    ));
+    out.push_str(&format!("  why    {}\n", s(&v["why"])));
+    let by = match parse(&v["created_at"]) {
+        Some(t) => format!("{}, {}", s(&v["by"]), day_time(t, now)),
+        None => s(&v["by"]).to_owned(),
+    };
+    let approved = parse(&v["approved_at"])
+        .map(|t| format!(" · approved {}", day_time(t, now)))
+        .unwrap_or_default();
+    out.push_str(&format!("  by     {by}{approved}\n"));
+    let runs = v["runs"].as_array().cloned().unwrap_or_default();
+    if runs.is_empty() {
+        out.push_str("  runs   none yet\n");
+    }
+    for (i, r) in runs.iter().enumerate() {
+        let label = if i == 0 { "  runs  " } else { "        " };
+        let due = parse(&r["due_at"])
+            .map(|t| day_time(t, now))
+            .unwrap_or_default();
+        let worker = r["worker"]
+            .as_str()
+            .map(|w| format!(" · {w}"))
+            .unwrap_or_default();
+        let note = r["note"]
+            .as_str()
+            .map(|n| format!(" · {n}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{label} {due} → {}{worker}{note}\n",
+            s(&r["outcome"])
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn shows_what_how_when_and_why() {
+        let v = json!({
+            "name": "nightly-deps-check", "state": "on",
+            "what": { "kind": "claude", "tier": "fast", "model": null, "cwd": "/srv/app", "prompt": "Run the tests." },
+            "how": { "worker_name": "claude.nightly-deps-check", "permissions": "ask", "check": "cargo test -q" },
+            "when": { "cron": "0 2 * * 1-5", "words": "at 02:00 on Mon-Fri", "zone": "+07:00",
+                      "next": ["2026-12-08T02:00:00+07:00"] },
+            "why": "Catch broken dependency updates before I start work",
+            "by": "human", "created_at": "2026-12-07T09:40:00+07:00", "approved_at": null,
+            "runs": [{ "due_at": "2026-12-07T02:00:00+07:00", "outcome": "missed",
+                       "note": "fleetosd was not running" }],
+        });
+        let text = render(&v, datetime!(2026-12-07 10:00 +7));
+        assert!(text.starts_with("nightly-deps-check   ● on\n"), "{text}");
+        assert!(
+            text.contains("  what   claude (fast) in /srv/app: \"Run the tests.\""),
+            "{text}"
+        );
+        assert!(text.contains("check: cargo test -q"), "{text}");
+        assert!(
+            text.contains(
+                "at 02:00 on Mon-Fri, UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)"
+            ),
+            "{text}"
+        );
+        // A viewer in another zone sees the same time the line names.
+        let elsewhere = render(&v, datetime!(2026-12-07 03:00 UTC));
+        assert!(
+            elsewhere.contains("UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)"),
+            "{elsewhere}"
+        );
+        assert!(
+            text.contains("  why    Catch broken dependency updates"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Mon 07 Dec 02:00 → missed · fleetosd was not running"),
+            "{text}"
+        );
+    }
+}

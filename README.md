@@ -168,7 +168,7 @@ to it skips the cold start: in a test with the fast tier, about 2 s instead of 6
 
 A hook finds its session through the fleetos MCP server its agent started, so register
 `fleetos mcp` as a direct command, not through a wrapper shell. Each hook nudge also reports the
-session's current model, so `fleetos peers` and `fleetos top` show which model each supervisor runs.
+session's current model, so `fleetos peers` and `fleetos console` show which model each supervisor runs.
 
 ### Pick the thinking
 
@@ -281,7 +281,7 @@ fleetos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in it
 fleetos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
 fleetos run -- cargo test                                  # pass or fail and the failing lines
 fleetos events --follow                                    # every worker's tasks, tool calls and replies, live
-fleetos top                                                # who works, who is stuck, who needs you
+fleetos console                                            # who works, who is stuck, who needs you; act on it
 fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
 fleetos approve <request_id> --allow                       # or --deny --note "why"
@@ -344,13 +344,16 @@ What a terminal worker does not report: the cost in dollars (claude's tokens are
 are not), and a command it leaves running in the background. The other kinds still run
 headless.
 
-### fleetos top
+### fleetos console
 
-`fleetos top` shows every worker as a tree of who supervises whom, one row each, saying whether it
-is working, stuck, or needs you, and what it is doing or wants:
+`fleetos console` (also `fleetos top`) controls all of FleetOS: a tab for each part, and a form for each thing
+you would otherwise type a command for. Its first tab shows every worker as a tree of who
+supervises whom, one row each, saying whether it is working, stuck, or needs you, and what it is
+doing or wants:
 
 ```
 FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
+ 1 Workers   2 Schedules (1)   3 Approvals (1)   4 Events   5 Hosts   6 Stats
 
 ▾ human
 › ├─ ▣ claude.app.w1     claude sonnet-5-5  ● working 4m      "Add NMS retry"   Edit api.ts · 12s ago
@@ -360,8 +363,21 @@ FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
 ▾ claude.site · claude-opus-5-5
   └─   pi.site.w9        pi                 ○ idle
 
-↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit
+n new · t task · s steer · enter attach · a allow · d deny · D deny+note · c cancel · K kill
+1-6 or Tab: tabs · ↑↓ select · r reload · q quit
 ```
+
+| Tab | Shows | Keys |
+|---|---|---|
+| Workers | the supervision tree | `n` new worker (kind, tier, name, directory, permissions), `t` give a task (prompt, check), `s` steer its task, `enter` attach, `a`/`d` answer what it waits on, `D` deny with a note, `c` cancel, `K` twice kills |
+| Schedules | each schedule, then the selected one's what, how, when, why and last runs | `n` new schedule, `a` approve a proposed one, `d` reject it (twice to remove one that runs), `o` off or on, `x` run now |
+| Approvals | every open request with all of what it would do | `a` allow, `d` deny, `D` deny with a note |
+| Events | the `fleetos events` feed, live | `↑↓` scroll, `G` newest |
+| Hosts | this machine's fingerprint and each paired host | |
+| Stats | `fleetos stats` for the last day | `r` reloads |
+
+A form takes Tab or ↓ to the next field, ← → to change a choice, Enter to go on and, on the last
+field, to send; it says what is missing, and Esc drops it. The tab bar counts what waits on you.
 
 `▣` marks a terminal worker: `enter` joins its screen as `fleetos attach` does, and Ctrl-] comes
 back. `a` and `d` answer what the selected worker waits on, `c` cancels its task. `stalled` is a
@@ -369,8 +385,8 @@ worker that made many tool calls without changing a file (`[workers] max_steps_w
 `done` says whether its check passed. A root that is an agent session shows the model it runs.
 
 It redraws when fleetosd records an event, not on a timer: it waits on the `events` feed. Workers
-on paired hosts are read again on each local change and on `r`. `fleetos top --focus <name>` keeps
-one supervisor's workers, by supervisor, worker or project; `fleetos top --once` prints one frame
+on paired hosts are read again on each local change and on `r`. `fleetos console --focus <name>` keeps
+one supervisor's workers, by supervisor, worker or project; `fleetos console --once` prints one frame
 without color (at `COLUMNS`, else 100) and fails when no daemon answers or `--focus` names
 nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and the numbers are
 `fleetos stats`.
@@ -448,6 +464,36 @@ end run' "$(field text)" "$(field worker)"
 The daemon reads `config.toml` when it starts, so restart it after a change.
 
 </details>
+
+### Schedules
+
+Recurring work, open about what it runs, how, when and why:
+
+```sh
+fleetos schedule add "nightly deps check" --kind claude --tier fast \
+  --cron "0 2 * * 1-5" --why "Catch broken dependency updates before I start work" \
+  --prompt "Run cargo update --dry-run and cargo test; report what breaks." \
+  --check "cargo test -q"
+
+fleetos schedules
+nightly-deps-check   ● on
+  what   claude (claude-haiku-5-5) in ~/Project/app: "Run cargo update --dry-run and cargo test; report what breaks."
+  how    a new worker each run (claude.nightly-deps-check), ended when its task ends · permissions ask · check: cargo test -q · approvals: you
+  when   at 02:00 on Mon-Fri, UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)
+  why    Catch broken dependency updates before I start work
+  by     human, Mon 07 Dec 09:40
+  runs   Mon 07 Dec 02:00 → done · claude.nightly-deps-check
+```
+
+- Each run spawns a new worker named after the schedule and ends it with the task. Its
+  approvals come to you, and `fleetos console` lists schedules under their own heading.
+- `--why` is required and is shown with every run (`fleetos events` shows `scheduled`).
+- An agent's schedule (`fleetos_schedule`) is only proposed: it runs once you approve it with
+  `a` in top or `fleetos schedule approve <name>`; `d` rejects it.
+- Every due time is kept: `done`, `failed`, `skipped` (the last run was still going), and
+  `missed` while fleetosd was down or the machine slept. After such a gap the latest one runs
+  once, late, and says how late.
+- `fleetos schedule run <name>` starts one now; `off`, `on` and `remove` change it.
 
 ## Across machines
 
