@@ -29,7 +29,7 @@ use view::{Activity, Fleet, Row};
 pub use view::{age, tokens};
 
 /// The event kinds that change what top shows.
-const KINDS: [&str; 18] = [
+pub(crate) const KINDS: [&str; 18] = [
     "spawned",
     "ready",
     "dispatched",
@@ -60,7 +60,7 @@ fn now() -> i64 {
 }
 
 /// This machine's name, without the `.local` macOS adds.
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let name = rustix::system::uname()
         .nodename()
         .to_string_lossy()
@@ -78,7 +78,7 @@ fn list(v: Value) -> Vec<Value> {
 }
 
 /// Read the workers, their tasks and open approvals, here and on each paired host.
-async fn read(client: &Client) -> Result<Fleet, String> {
+pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
     let mut fleet = Fleet {
         workers: list(
             client

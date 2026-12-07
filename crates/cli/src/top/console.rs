@@ -275,6 +275,40 @@ impl Form {
             .filter(|v| !v.is_empty() && v != "default")
     }
 
+    /// The first required field left empty.
+    pub fn missing(&self) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|f| f.required && f.value.trim().is_empty())
+    }
+
+    /// Fill the field `label`; a choice takes only one of its choices.
+    pub fn set(&mut self, label: &str, value: &str) -> Result<(), String> {
+        let field = self
+            .fields
+            .iter_mut()
+            .find(|f| f.label == label)
+            .ok_or_else(|| format!("no field {label}"))?;
+        if !field.choices.is_empty() && !field.choices.contains(&value) {
+            return Err(format!("{label} is one of {}", field.choices.join(", ")));
+        }
+        field.value = value.to_owned();
+        Ok(())
+    }
+
+    /// The form as the web console draws it: title and fields.
+    pub fn json(&self) -> Value {
+        let fields: Vec<Value> = self
+            .fields
+            .iter()
+            .map(|f| {
+                json!({ "label": f.label, "value": f.value, "hint": f.hint,
+                        "choices": f.choices, "required": f.required })
+            })
+            .collect();
+        json!({ "title": self.title, "fields": fields })
+    }
+
     /// Take one key. `Some(true)` sends the form, `Some(false)` drops it.
     pub fn key(&mut self, input: &Input) -> Option<bool> {
         let last = self.fields.len().saturating_sub(1);
@@ -282,19 +316,13 @@ impl Form {
         match input {
             Input::Esc | Input::Interrupt => return Some(false),
             Input::Enter if self.at < last => self.at += 1,
-            Input::Enter => {
-                let missing = self
-                    .fields
-                    .iter()
-                    .position(|f| f.required && f.value.trim().is_empty());
-                match missing {
-                    Some(i) => {
-                        self.error = Some(format!("{} is required", self.fields[i].label));
-                        self.at = i;
-                    }
-                    None => return Some(true),
+            Input::Enter => match self.missing() {
+                Some(i) => {
+                    self.error = Some(format!("{} is required", self.fields[i].label));
+                    self.at = i;
                 }
-            }
+                None => return Some(true),
+            },
             Input::Tab | Input::Down => self.at = (self.at + 1).min(last),
             Input::BackTab | Input::Up => self.at = self.at.saturating_sub(1),
             Input::Left | Input::Right if !field.choices.is_empty() => {

@@ -11,6 +11,7 @@ name = "fleetos"
 path = "src/main.rs"
 
 [dependencies]
+axum = { version = "0.8", features = ["ws"] }
 clap.workspace = true
 fleetos-daemon.workspace = true
 fleetos-mcp.workspace = true
@@ -22,6 +23,7 @@ serde_json.workspace = true
 terminal_size.workspace = true
 time = { workspace = true, features = ["local-offset", "macros"] }
 tokio = { workspace = true }
+tokio-stream = { version = "0.1", features = ["sync"] }
 unicode-width.workspace = true
 vt100 = "0.16"
 
