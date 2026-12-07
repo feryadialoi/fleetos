@@ -33,7 +33,8 @@ fn detach_at(bytes: &[u8]) -> Option<usize> {
 /// keypad, a hidden cursor and colors.
 const RESET: &str = "\x1b[=0u\x1b[<99u\x1b[>4m\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1l\x1b>\x1b[?25h\x1b[0m";
 
-fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
+/// One frame to fleetosd: kind, a 2-byte length, the data. `data` must be under 64 KiB.
+pub(crate) fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
     let mut f = vec![kind];
     f.extend((data.len() as u16).to_be_bytes());
     f.extend(data);
@@ -200,6 +201,28 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
     Ok(ended)
 }
 
+/// The whole frames fleetosd sent so far (kind, a 4-byte length, the data), taken out of
+/// `pending`; a frame not yet whole stays there.
+pub(crate) fn take_frames(pending: &mut Vec<u8>) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while pending.len() - at >= 5 {
+        let len = u32::from_be_bytes([
+            pending[at + 1],
+            pending[at + 2],
+            pending[at + 3],
+            pending[at + 4],
+        ]) as usize;
+        if pending.len() - at - 5 < len {
+            break;
+        }
+        out.push((pending[at], pending[at + 5..at + 5 + len].to_vec()));
+        at += 5 + len;
+    }
+    pending.drain(..at);
+    out
+}
+
 async fn carry(
     mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut write: tokio::net::unix::OwnedWriteHalf,
@@ -217,25 +240,18 @@ async fn carry(
                 Ok(0) | Err(_) => return Ended::WorkerGone,
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
-                    let mut at = 0;
-                    while pending.len() - at >= 5 {
-                        let len = u32::from_be_bytes([pending[at + 1], pending[at + 2], pending[at + 3], pending[at + 4]]) as usize;
-                        if pending.len() - at - 5 < len {
-                            break;
-                        }
-                        let data = &pending[at + 5..at + 5 + len];
-                        match pending[at] {
+                    let got = take_frames(&mut pending);
+                    for (kind, data) in &got {
+                        match kind {
                             0 => view.play(data),
-                            1 if len == 4 => view.sized(
+                            1 if data.len() == 4 => view.sized(
                                 u16::from_be_bytes([data[0], data[1]]),
                                 u16::from_be_bytes([data[2], data[3]]),
                             ),
                             _ => {}
                         }
-                        at += 5 + len;
                     }
-                    pending.drain(..at);
-                    if at > 0 {
+                    if !got.is_empty() {
                         let _ = out.write_all(&view.draw());
                         let _ = out.flush();
                     }

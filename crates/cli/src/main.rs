@@ -9,6 +9,7 @@ mod schedule;
 mod stats;
 mod top;
 mod update;
+mod web;
 
 use std::process::ExitCode;
 
@@ -255,6 +256,16 @@ enum Cmd {
         /// Show one supervisor's workers: its name, one of its workers, or their project.
         #[arg(long)]
         focus: Option<String>,
+        /// Open the console in the browser instead: served on 127.0.0.1 with a token new each
+        /// start, until Ctrl-C.
+        #[arg(long, conflicts_with_all = ["once", "focus"])]
+        web: bool,
+        /// With --web: the port to serve on (default 7480, or a free one when it is taken).
+        #[arg(long, requires = "web")]
+        port: Option<u16>,
+        /// With --web: print the URL without opening a browser (as over ssh).
+        #[arg(long, requires = "web")]
+        no_open: bool,
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
@@ -399,7 +410,13 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Console { once, focus } => top::run(once, focus),
+        Cmd::Console {
+            web: true,
+            port,
+            no_open,
+            ..
+        } => web::run(port, !no_open),
+        Cmd::Console { once, focus, .. } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
             command,

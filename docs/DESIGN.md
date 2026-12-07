@@ -1583,3 +1583,28 @@ ssh on the VPS; a page served by fleetosd can come later on the same daemon call
   because `j`/`k` still move the selection.
 - It is named `fleetos console`, since it is no longer only a view; `fleetos top` stays as an
   alias so the old name still opens it.
+
+### 16.22 The console in a browser (2026-12-07)
+
+`fleetos console --web` serves the console to a browser. It runs in the CLI, not in fleetosd:
+nothing listens unless someone started it, and the daemon keeps its one unix socket.
+
+- Bound to 127.0.0.1 only. A random 32-byte token per start, in the URL's fragment, must come
+  with every call (a header, or the query for the event stream and the terminal, which cannot
+  set headers), compared in constant time. The `Host` header must name 127.0.0.1 or localhost
+  on the server's port, which stops DNS rebinding; the terminal's websocket also checks
+  `Origin`. A content security policy allows only the server's own scripts and connections.
+  Styles may be inline because xterm.js writes its own.
+- `/api/call` takes only approve, cancel, kill and schedule, always as `human`. Spawn, dispatch
+  and steer go through `/api/form`, which fills and checks the same `console::Form` the terminal
+  uses, so both send the same calls.
+- The server reads the event feed and pushes each batch to the page over server-sent events; the
+  page reads the fleet again on each one, with at most one read in flight. Ages tick in the page.
+- Rows, header, schedule text and event lines come from the same functions the terminal console
+  draws with (`view::rows`, `console::worker_rows`, `schedule::render`, `events::line_pieces`),
+  so the two cannot disagree.
+- A worker's terminal opens in xterm.js (vendored, MIT) over a websocket that carries the attach
+  frames unchanged; the screen follows the last viewer that typed or resized, as with
+  `fleetos attach`.
+- The page uses the MemoryOS and PlanOS look: the same colors, rail, stat cards, lists and
+  drawer, light and dark.

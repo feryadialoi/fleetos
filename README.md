@@ -391,6 +391,26 @@ without color (at `COLUMNS`, else 100) and fails when no daemon answers or `--fo
 nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and the numbers are
 `fleetos stats`.
 
+### fleetos console --web
+
+`fleetos console --web` is the same console in a browser: workers, schedules (with their what,
+how, when and why), approvals, events, hosts and stats, the same forms, and a worker's live
+terminal joined in the page. It starts a small server on `127.0.0.1` (port 7480, or a free one
+when 7480 is taken; `--port` picks one), prints its URL and opens the browser (`--no-open` only
+prints). fleetosd is unchanged, and nothing listens while the command is not running; Ctrl-C
+stops it.
+
+The URL carries a token made new at each start, after `#` so it never reaches a server log or
+another site. Every call must carry it, the server answers only a `Host` of `127.0.0.1` or
+`localhost` on its own port (so a web page that points a name at 127.0.0.1 is refused), and a
+terminal opens only from the console's own page. The page loads nothing from the internet.
+
+It shows changes as fleetosd records them, from the same event feed as the terminal console, not
+by polling. Spawn, give task, steer and deny with a note go through the same forms as the
+terminal console; allow, deny, cancel, kill and the schedule actions are buttons, and kill and
+remove ask for a second press. It acts as `human`. Light and dark follow the system, and the
+moon button switches them.
+
 ### fleetos stats
 
 `fleetos stats [--since 1h|24h|7d] [--json]` answers "how fast and how costly is my mesh" from
