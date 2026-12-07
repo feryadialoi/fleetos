@@ -12,7 +12,14 @@ use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
 /// Notes stay in `fleetos watch`.
-pub(crate) const KINDS: [&str; 13] = [
+pub(crate) const KINDS: [&str; 20] = [
+    "scheduled",
+    "schedule_added",
+    "schedule_proposed",
+    "schedule_approved",
+    "schedule_on",
+    "schedule_off",
+    "schedule_removed",
     "dispatched",
     "tool",
     "said",
@@ -286,6 +293,25 @@ pub(crate) fn one_line(text: &str) -> String {
 pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     match kind {
+        // A run of a schedule starts: which one, and why it exists.
+        "scheduled" => {
+            let late = match field("note") {
+                "" => String::new(),
+                note => format!(" ({note})"),
+            };
+            let detail = format!("{}: {}{late}", field("schedule"), field("why"));
+            ("scheduled", Color::Plain, detail)
+        }
+        "schedule_added" | "schedule_proposed" => {
+            let badge = if kind == "schedule_added" { "schedule" } else { "proposed" };
+            let color = if kind == "schedule_added" { Color::Plain } else { Color::Amber };
+            let detail = format!("by {}, cron {}: {}", field("by"), field("cron"), field("why"));
+            (badge, color, detail)
+        }
+        "schedule_approved" => ("approved", Color::Green, format!("by {}", field("by"))),
+        "schedule_on" => ("on", Color::Green, format!("by {}", field("by"))),
+        "schedule_off" => ("off", Color::Amber, format!("by {}", field("by"))),
+        "schedule_removed" => ("removed", Color::Amber, format!("by {}", field("by"))),
         "dispatched" => {
             let first = field("prompt").trim().lines().next().unwrap_or("");
             ("task", Color::Plain, first.to_owned())

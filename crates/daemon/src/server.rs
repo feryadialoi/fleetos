@@ -25,6 +25,7 @@ mod mesh;
 mod nudge;
 mod policy;
 mod result;
+mod schedule;
 mod stats;
 mod steps;
 mod terminal;
@@ -87,6 +88,8 @@ struct Daemon {
     /// The time in the local zone, which decides where a day of the token budget starts. A
     /// field, so a test sets it.
     clock: Clock,
+    /// Schedules' loop and the runs going now (DESIGN.md section 16.20).
+    schedules: schedule::SchedState,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -223,12 +226,14 @@ pub async fn serve_in(
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
         clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
+        schedules: schedule::SchedState::default(),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.rearm_deadlines();
     daemon.restore_queued(queued_tasks);
     daemon.spawn_metrics_pruning();
+    daemon.start_schedules();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -555,6 +560,7 @@ impl Daemon {
             "events" => self.events(params(req.params)?).await,
             "terminal_hook" => self.terminal_hook(req.params).await,
             "screen" => self.screen(req.params),
+            "schedule" => self.schedule(params(req.params)?),
             other => Err(RpcError::method_not_found(other)),
         }
     }

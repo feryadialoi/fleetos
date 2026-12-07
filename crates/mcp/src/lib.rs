@@ -317,6 +317,11 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             state.call_as("wait", p).await
         }
         "fleetos_inbox" => state.call_as("inbox", json!({})).await,
+        // DESIGN.md 16.20: an agent's schedule is only proposed; the human approves it.
+        "fleetos_schedule" => {
+            let p = if args.is_object() { args } else { json!({}) };
+            state.call_as("schedule", p).await
+        }
         // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
         "fleetos_spawn" | "fleetos_dispatch" | "fleetos_steer" | "fleetos_approve" | "fleetos_cancel"
         | "fleetos_kill" | "fleetos_status" | "fleetos_watch" | "fleetos_handover" | "fleetos_result"
@@ -710,6 +715,22 @@ fn tools() -> Value {
             "Stop a worker and all under it; tasks fail.",
             json!({ "worker": s() }),
             &["worker"],
+        ),
+        tool(
+            "fleetos_schedule",
+            "Propose recurring work (runs only once your user approves), list, or remove yours.",
+            json!({
+                "op": { "type": "string", "enum": ["add", "list", "remove"] },
+                "name": text("Max 4 words"),
+                "cron": text("5 fields: 0 2 * * 1-5"),
+                "why": text("Shown to your user"),
+                "kind": kind(),
+                "prompt": s(),
+                "cwd": s(),
+                "tier": tier(""),
+                "check": s(),
+            }),
+            &["op"],
         ),
         tool(
             "fleetos_prune",

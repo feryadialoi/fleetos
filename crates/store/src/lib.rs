@@ -304,6 +304,49 @@ pub struct NewEndpoint<'a> {
     pub name: Option<&'a str>,
 }
 
+/// Work that runs on a timetable (DESIGN.md section 16.20). `spec` holds what a run spawns
+/// and dispatches: kind, tier or model, cwd, prompt, check, permissions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub name: String,
+    /// Five cron fields: minute hour day-of-month month day-of-week.
+    pub cron: String,
+    /// Why it exists, in the words of whoever made it.
+    pub why: String,
+    pub spec: serde_json::Value,
+    /// `proposed` (an agent made it; it never runs until approved), `on` or `off`.
+    pub state: String,
+    pub created_by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub approved_at: Option<OffsetDateTime>,
+    /// Due times up to and including this one have been run or recorded as missed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub handled_until: OffsetDateTime,
+}
+
+/// One due time of a schedule: run, missed, or why it could not start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    pub id: i64,
+    pub schedule: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub due_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub ran_at: Option<OffsetDateTime>,
+    /// `running`, then the task's end (`done`, `failed`, `cancelled`); `missed` for a due time
+    /// passed while the daemon was down, `error` for a run that could not start, `lost` for one
+    /// whose daemon ended under it.
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// A paired host of the mesh. DESIGN.md section 12.1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
@@ -411,6 +454,28 @@ CREATE TABLE IF NOT EXISTS outbox (
     host     TEXT NOT NULL,
     envelope TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS schedules (
+    name          TEXT PRIMARY KEY,
+    cron          TEXT NOT NULL,
+    why           TEXT NOT NULL,
+    spec          TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    created_by    TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    approved_at   TEXT,
+    handled_until TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule TEXT NOT NULL,
+    due_at   TEXT NOT NULL,
+    ran_at   TEXT,
+    outcome  TEXT NOT NULL,
+    worker   TEXT,
+    task     TEXT,
+    note     TEXT
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_of ON schedule_runs (schedule, id);
 ";
 
 /// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
@@ -1587,6 +1652,185 @@ fn decode(r: MessageRow) -> Result<StoredMessage> {
             .map_err(|e: fleetos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
         progress: r.progress,
     })
+}
+
+const SCHEDULE_COLUMNS: &str =
+    "name, cron, why, spec, state, created_by, created_at, approved_at, handled_until";
+
+fn schedule_from_row(r: &Row<'_>) -> rusqlite::Result<Schedule> {
+    let spec: String = r.get(3)?;
+    Ok(Schedule {
+        name: r.get(0)?,
+        cron: r.get(1)?,
+        why: r.get(2)?,
+        spec: serde_json::from_str(&spec).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        state: r.get(4)?,
+        created_by: r.get(5)?,
+        created_at: parse_ts(&r.get::<_, String>(6)?)?,
+        approved_at: r
+            .get::<_, Option<String>>(7)?
+            .map(|s| parse_ts(&s))
+            .transpose()?,
+        handled_until: parse_ts(&r.get::<_, String>(8)?)?,
+    })
+}
+
+const RUN_COLUMNS: &str = "id, schedule, due_at, ran_at, outcome, worker, task, note";
+
+fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
+    Ok(ScheduleRun {
+        id: r.get(0)?,
+        schedule: r.get(1)?,
+        due_at: parse_ts(&r.get::<_, String>(2)?)?,
+        ran_at: r
+            .get::<_, Option<String>>(3)?
+            .map(|s| parse_ts(&s))
+            .transpose()?,
+        outcome: r.get(4)?,
+        worker: r.get(5)?,
+        task: r.get(6)?,
+        note: r.get(7)?,
+    })
+}
+
+/// Schedules and their runs (DESIGN.md section 16.20).
+impl Store {
+    /// Add a schedule. Refused when the name is taken.
+    pub fn add_schedule(&self, s: &Schedule) -> Result<()> {
+        let taken: bool = self.conn.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE name = ?1",
+            params![s.name],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Invalid(format!(
+                "a schedule named {} exists",
+                s.name
+            )));
+        }
+        self.conn.execute(
+            &format!(
+                "INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            ),
+            params![
+                s.name,
+                s.cron,
+                s.why,
+                serde_json::to_string(&s.spec)?,
+                s.state,
+                s.created_by,
+                ts(s.created_at)?,
+                s.approved_at.map(ts).transpose()?,
+                ts(s.handled_until)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn schedule(&self, name: &str) -> Result<Option<Schedule>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE name = ?1"),
+                params![name],
+                schedule_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn schedules(&self) -> Result<Vec<Schedule>> {
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY name"))?;
+        let rows = st.query_map([], schedule_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set a schedule's state; `approved_at` is set when it is given. `handled_until` moves
+    /// with it, so turning a schedule on never counts the time it was off as missed.
+    pub fn set_schedule_state(
+        &self,
+        name: &str,
+        state: &str,
+        approved_at: Option<OffsetDateTime>,
+        handled_until: OffsetDateTime,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE schedules SET state = ?2, approved_at = COALESCE(?3, approved_at),
+             handled_until = ?4 WHERE name = ?1",
+            params![name, state, approved_at.map(ts).transpose()?, ts(handled_until)?],
+        )? == 1)
+    }
+
+    pub fn set_handled_until(&self, name: &str, until: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedules SET handled_until = ?2 WHERE name = ?1",
+            params![name, ts(until)?],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a schedule. Its runs stay, as history.
+    pub fn remove_schedule(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM schedules WHERE name = ?1", params![name])?
+            == 1)
+    }
+
+    /// Record a due time. Returns the run's id.
+    pub fn add_run(
+        &self,
+        schedule: &str,
+        due_at: OffsetDateTime,
+        ran_at: Option<OffsetDateTime>,
+        outcome: &str,
+        note: Option<&str>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO schedule_runs (schedule, due_at, ran_at, outcome, note)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![schedule, ts(due_at)?, ran_at.map(ts).transpose()?, outcome, note],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Set what a run became; `worker` and `task` are kept when not given.
+    pub fn set_run(
+        &self,
+        id: i64,
+        outcome: &str,
+        worker: Option<&str>,
+        task: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_runs SET outcome = ?2, worker = COALESCE(?3, worker),
+             task = COALESCE(?4, task), note = COALESCE(?5, note) WHERE id = ?1",
+            params![id, outcome, worker, task, note],
+        )?;
+        Ok(())
+    }
+
+    /// The last `limit` runs of a schedule, newest first.
+    pub fn runs(&self, schedule: &str, limit: u32) -> Result<Vec<ScheduleRun>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM schedule_runs WHERE schedule = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![schedule, limit], run_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs still `running`: on a daemon's start, those of the daemon that ended.
+    pub fn running_runs(&self) -> Result<Vec<ScheduleRun>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM schedule_runs WHERE outcome = 'running' ORDER BY id"
+        ))?;
+        let rows = st.query_map([], run_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]

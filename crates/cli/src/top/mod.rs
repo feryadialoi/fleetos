@@ -98,6 +98,12 @@ async fn read(client: &Client) -> Result<Fleet, String> {
         models: HashMap::new(),
         asks_open: 0,
         unreachable: Vec::new(),
+        schedules: list(
+            client
+                .call("schedule", json!({ "as": "human", "op": "list", "runs": 1 }))
+                .await
+                .unwrap_or(Value::Null),
+        ),
     };
     let peers = client.call("peers", json!({})).await.unwrap_or(Value::Null);
     for p in peers.as_array().into_iter().flatten() {
@@ -301,8 +307,35 @@ fn follow(
     });
 }
 
+/// The keys' effect on a schedule's row: a approves a proposed one, d rejects it.
+async fn act_on_schedule(client: &Client, key: char, w: &view::WorkerRow) -> String {
+    let proposed = w.standing == view::Standing::Proposed;
+    let op = match key {
+        'a' if proposed => "approve",
+        'd' if proposed => "remove",
+        'a' | 'd' | 'c' => {
+            return format!(
+                "{} is a schedule: fleetos schedule off|on|remove {} changes it",
+                w.name, w.name
+            );
+        }
+        _ => return String::new(),
+    };
+    match client
+        .call("schedule", json!({ "as": "human", "op": op, "name": w.name }))
+        .await
+    {
+        Ok(_) if op == "approve" => format!("approved {}: it runs on its timetable now", w.name),
+        Ok(_) => format!("rejected {}: removed", w.name),
+        Err(e) => format!("could not {op} {}: {e}", w.name),
+    }
+}
+
 /// The keys' effect on the selected worker, said on the message line.
 async fn act_on(client: &Client, key: char, w: &view::WorkerRow) -> String {
+    if w.schedule {
+        return act_on_schedule(client, key, w).await;
+    }
     match key {
         'a' | 'd' => {
             let Some(request) = &w.approval else {
@@ -462,7 +495,12 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
                         Key::Char('r') => fleet = read(&client).await,
                         Key::Enter => {
                             let Some(w) = &current else { continue };
-                            if w.name.contains('@') {
+                            if w.schedule {
+                                message = format!(
+                                    "{}: fleetos schedule list shows what, how, when, why and its runs",
+                                    w.name
+                                );
+                            } else if w.name.contains('@') {
                                 message = format!("{} is on another host: attach there", w.name);
                             } else if !w.terminal {
                                 let kind = w.what.split(' ').next().unwrap_or("claude");
@@ -490,6 +528,7 @@ async fn live(paths: Paths, focus: Option<String>) -> ExitCode {
                         Key::Char(c) => {
                             if let Some(w) = &current {
                                 message = act_on(&client, c, w).await;
+                                fleet = read(&client).await;
                             }
                         }
                     }

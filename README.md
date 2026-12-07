@@ -449,6 +449,36 @@ The daemon reads `config.toml` when it starts, so restart it after a change.
 
 </details>
 
+### Schedules
+
+Recurring work, open about what it runs, how, when and why:
+
+```sh
+fleetos schedule add "nightly deps check" --kind claude --tier fast \
+  --cron "0 2 * * 1-5" --why "Catch broken dependency updates before I start work" \
+  --prompt "Run cargo update --dry-run and cargo test; report what breaks." \
+  --check "cargo test -q"
+
+fleetos schedules
+nightly-deps-check   ● on
+  what   claude (claude-haiku-5-5) in ~/Project/app: "Run cargo update --dry-run and cargo test; report what breaks."
+  how    a new worker each run (claude.nightly-deps-check), ended when its task ends · permissions ask · check: cargo test -q · approvals: you
+  when   at 02:00 on Mon-Fri, UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)
+  why    Catch broken dependency updates before I start work
+  by     human, Mon 07 Dec 09:40
+  runs   Mon 07 Dec 02:00 → done · claude.nightly-deps-check
+```
+
+- Each run spawns a new worker named after the schedule and ends it with the task. Its
+  approvals come to you, and `fleetos top` lists schedules under their own heading.
+- `--why` is required and is shown with every run (`fleetos events` shows `scheduled`).
+- An agent's schedule (`fleetos_schedule`) is only proposed: it runs once you approve it with
+  `a` in top or `fleetos schedule approve <name>`; `d` rejects it.
+- Every due time is kept: `done`, `failed`, `skipped` (the last run was still going), and
+  `missed` while fleetosd was down or the machine slept. After such a gap the latest one runs
+  once, late, and says how late.
+- `fleetos schedule run <name>` starts one now; `off`, `on` and `remove` change it.
+
 ## Across machines
 
 Pair two daemons once, each with the other's fingerprint. The machine that can be reached
