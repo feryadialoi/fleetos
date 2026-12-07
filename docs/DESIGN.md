@@ -1563,3 +1563,21 @@ is a comparison of times; the store is read only when something is due.
 Times use the UTC offset fleetosd read when it started (as the token budget's day does), so
 a change to or from daylight saving needs a daemon restart to move due times with it.
 
+### 16.21 One console for all of FleetOS (2026-12-07)
+
+`fleetos top` answered "who needs me" but most control still meant typing commands beside it:
+spawn, dispatch, steer, kill, schedules, a denial with a note, hosts, stats. It is now the
+console for all of them, chosen over a web page first because it works in any terminal and over
+ssh on the VPS; a page served by fleetosd can come later on the same daemon calls.
+
+- Six tabs (Workers, Schedules, Approvals, Events, Hosts, Stats), each drawn by a pure function
+  in `top/console.rs` so tests read frames without a terminal.
+- Forms for spawn, dispatch, steer, deny with a note and a new schedule: each field typed or
+  picked, required fields checked before sending, the daemon's own error shown in the form.
+  A form makes exactly the call the CLI makes, as `human`.
+- Killing a worker and removing a running schedule take the key twice; a proposed schedule is
+  rejected with one `d`, since it never ran.
+- The Events tab keeps the last 500 events from the same long poll that redraws the tree, so it
+  costs no further requests. Hosts and Stats are read when their tab opens and on `r`.
+- Keys are read as text, not single bytes, so a form takes any character; `K` (not `k`) kills
+  because `j`/`k` still move the selection.

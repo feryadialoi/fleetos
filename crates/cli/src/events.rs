@@ -68,7 +68,7 @@ pub(crate) enum Color {
 }
 
 impl Color {
-    fn paint(self, text: &str, on: bool) -> String {
+    pub(crate) fn paint(self, text: &str, on: bool) -> String {
         let code = match self {
             Color::Plain => return text.to_owned(),
             Color::Green => "32".to_owned(),

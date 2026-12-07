@@ -1,0 +1,675 @@
+//! The control side of `fleetos top`: tabs for every part of FleetOS, forms that type a
+//! worker, a task, a steer, a note or a schedule, and the calls they make. The drawing is
+//! pure, as in `view`, so a test reads a frame without a terminal.
+
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use super::view::{self, Activity, Fleet, Row};
+use crate::events;
+
+/// The parts of FleetOS, one tab each, picked with 1 to 6 or Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Workers,
+    Schedules,
+    Approvals,
+    Events,
+    Hosts,
+    Stats,
+}
+
+pub const TABS: [Tab; 6] = [
+    Tab::Workers,
+    Tab::Schedules,
+    Tab::Approvals,
+    Tab::Events,
+    Tab::Hosts,
+    Tab::Stats,
+];
+
+impl Tab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Workers => "Workers",
+            Tab::Schedules => "Schedules",
+            Tab::Approvals => "Approvals",
+            Tab::Events => "Events",
+            Tab::Hosts => "Hosts",
+            Tab::Stats => "Stats",
+        }
+    }
+
+    /// The keys of this tab, for the bottom line.
+    pub fn keys(self) -> &'static str {
+        match self {
+            Tab::Workers => {
+                "n new · t task · s steer · enter attach · a allow · d deny · D deny+note · c cancel · K kill"
+            }
+            Tab::Schedules => "n new · a approve · d remove · o on/off · x run now",
+            Tab::Approvals => "a allow · d deny · D deny+note",
+            Tab::Events => "↑↓ scroll · G newest",
+            Tab::Hosts | Tab::Stats => "",
+        }
+    }
+
+    /// The tab `by` places on, wrapping around.
+    pub fn step(self, by: isize) -> Tab {
+        let i = TABS.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        TABS[(i + by).rem_euclid(TABS.len() as isize) as usize]
+    }
+}
+
+/// One key, read for both browsing and typing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Enter,
+    Esc,
+    Backspace,
+    /// Ctrl-U: clear the field.
+    Clear,
+    /// Ctrl-C.
+    Interrupt,
+    Char(char),
+}
+
+/// The keys in what the terminal sent. A lone Esc is Esc; an escape sequence is an arrow.
+pub fn inputs(bytes: &[u8]) -> Vec<Input> {
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\x1b' if matches!(chars.get(i + 1), Some('[' | 'O')) => {
+                match chars.get(i + 2) {
+                    Some('A') => out.push(Input::Up),
+                    Some('B') => out.push(Input::Down),
+                    Some('C') => out.push(Input::Right),
+                    Some('D') => out.push(Input::Left),
+                    Some('Z') => out.push(Input::BackTab),
+                    _ => {}
+                }
+                // Skip the rest of a longer sequence, up to its final letter or ~.
+                i += 2;
+                while i < chars.len() && !(chars[i].is_ascii_alphabetic() || chars[i] == '~') {
+                    i += 1;
+                }
+            }
+            '\x1b' => out.push(Input::Esc),
+            '\r' | '\n' => out.push(Input::Enter),
+            '\t' => out.push(Input::Tab),
+            '\x7f' | '\x08' => out.push(Input::Backspace),
+            '\x15' => out.push(Input::Clear),
+            '\x03' => out.push(Input::Interrupt),
+            c if !c.is_control() => out.push(Input::Char(c)),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One field of a form: typed text, or one of a few choices picked with ← →.
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub label: &'static str,
+    pub value: String,
+    pub hint: &'static str,
+    pub choices: &'static [&'static str],
+    pub required: bool,
+}
+
+fn typed(label: &'static str, value: &str, hint: &'static str, required: bool) -> Field {
+    Field {
+        label,
+        value: value.to_owned(),
+        hint,
+        choices: &[],
+        required,
+    }
+}
+
+fn pick(label: &'static str, choices: &'static [&'static str], value: &str) -> Field {
+    Field {
+        label,
+        value: value.to_owned(),
+        hint: "← → to change",
+        choices,
+        required: true,
+    }
+}
+
+/// What a form does when sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Send {
+    Spawn,
+    Dispatch { worker: String },
+    Steer { worker: String, task: String },
+    Deny { request: String, what: String },
+    AddSchedule,
+}
+
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub title: String,
+    pub fields: Vec<Field>,
+    pub at: usize,
+    pub send: Send,
+    pub error: Option<String>,
+}
+
+const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi"];
+const TIERS: &[&str] = &["standard", "fast", "deep"];
+const MODES: &[&str] = &["default", "ask", "auto", "worktree", "bypass"];
+
+impl Form {
+    pub fn spawn(cwd: &str) -> Form {
+        Form {
+            title: "New worker".into(),
+            fields: vec![
+                pick("kind", KINDS, "claude"),
+                pick("tier", TIERS, "standard"),
+                typed("name", "", "its job, at most 4 words (optional)", false),
+                typed("cwd", cwd, "where it works", true),
+                pick("permissions", MODES, "default"),
+            ],
+            at: 0,
+            send: Send::Spawn,
+            error: None,
+        }
+    }
+
+    pub fn dispatch(worker: &str) -> Form {
+        Form {
+            title: format!("Task for {worker}"),
+            fields: vec![
+                typed("prompt", "", "what to do", true),
+                typed(
+                    "check",
+                    "",
+                    "a shell command that must pass (optional)",
+                    false,
+                ),
+            ],
+            at: 0,
+            send: Send::Dispatch {
+                worker: worker.to_owned(),
+            },
+            error: None,
+        }
+    }
+
+    pub fn steer(worker: &str, task: &str) -> Form {
+        Form {
+            title: format!("Steer {worker}"),
+            fields: vec![typed("text", "", "what to change in what it does", true)],
+            at: 0,
+            send: Send::Steer {
+                worker: worker.to_owned(),
+                task: task.to_owned(),
+            },
+            error: None,
+        }
+    }
+
+    pub fn deny(request: &str, what: &str) -> Form {
+        Form {
+            title: format!("Deny {what}"),
+            fields: vec![typed(
+                "note",
+                "",
+                "told to the worker: what to do instead",
+                true,
+            )],
+            at: 0,
+            send: Send::Deny {
+                request: request.to_owned(),
+                what: what.to_owned(),
+            },
+            error: None,
+        }
+    }
+
+    pub fn schedule(cwd: &str) -> Form {
+        Form {
+            title: "New schedule".into(),
+            fields: vec![
+                typed("name", "", "what it is for, at most 4 words", true),
+                typed(
+                    "cron",
+                    "0 2 * * 1-5",
+                    "minute hour day month weekday, or @daily",
+                    true,
+                ),
+                typed("why", "", "why it exists: shown with every run", true),
+                pick("kind", KINDS, "claude"),
+                pick("tier", TIERS, "fast"),
+                typed("prompt", "", "the task each run gets", true),
+                typed("cwd", cwd, "where its workers run", true),
+                typed(
+                    "check",
+                    "",
+                    "a shell command that must pass (optional)",
+                    false,
+                ),
+                pick("permissions", MODES, "default"),
+            ],
+            at: 0,
+            send: Send::AddSchedule,
+            error: None,
+        }
+    }
+
+    fn value(&self, label: &str) -> Option<String> {
+        self.fields
+            .iter()
+            .find(|f| f.label == label)
+            .map(|f| f.value.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "default")
+    }
+
+    /// Take one key. `Some(true)` sends the form, `Some(false)` drops it.
+    pub fn key(&mut self, input: &Input) -> Option<bool> {
+        let last = self.fields.len().saturating_sub(1);
+        let field = &mut self.fields[self.at];
+        match input {
+            Input::Esc | Input::Interrupt => return Some(false),
+            Input::Enter if self.at < last => self.at += 1,
+            Input::Enter => {
+                let missing = self
+                    .fields
+                    .iter()
+                    .position(|f| f.required && f.value.trim().is_empty());
+                match missing {
+                    Some(i) => {
+                        self.error = Some(format!("{} is required", self.fields[i].label));
+                        self.at = i;
+                    }
+                    None => return Some(true),
+                }
+            }
+            Input::Tab | Input::Down => self.at = (self.at + 1).min(last),
+            Input::BackTab | Input::Up => self.at = self.at.saturating_sub(1),
+            Input::Left | Input::Right if !field.choices.is_empty() => {
+                let i = field
+                    .choices
+                    .iter()
+                    .position(|c| *c == field.value)
+                    .unwrap_or(0) as isize;
+                let by = if *input == Input::Left { -1 } else { 1 };
+                let n = field.choices.len() as isize;
+                field.value = field.choices[(i + by).rem_euclid(n) as usize].to_owned();
+            }
+            Input::Backspace if field.choices.is_empty() => {
+                field.value.pop();
+            }
+            Input::Clear if field.choices.is_empty() => field.value.clear(),
+            Input::Char(c) if field.choices.is_empty() => field.value.push(*c),
+            _ => {}
+        }
+        None
+    }
+
+    /// The daemon call this form makes: method and params.
+    pub fn call(&self) -> (&'static str, Value) {
+        let v = |l: &str| self.value(l);
+        match &self.send {
+            Send::Spawn => (
+                "spawn",
+                json!({ "as": "human", "kind": v("kind"), "tier": v("tier"), "name": v("name"),
+                        "cwd": v("cwd"), "permissions": v("permissions") }),
+            ),
+            Send::Dispatch { worker } => (
+                "dispatch",
+                json!({ "as": "human", "worker": worker, "prompt": v("prompt"), "check": v("check") }),
+            ),
+            Send::Steer { task, .. } => (
+                "steer",
+                json!({ "as": "human", "task": task, "text": v("text") }),
+            ),
+            Send::Deny { request, .. } => (
+                "approve",
+                json!({ "as": "human", "request_id": request, "allow": false, "note": v("note") }),
+            ),
+            Send::AddSchedule => (
+                "schedule",
+                json!({ "as": "human", "op": "add", "name": v("name"), "cron": v("cron"),
+                        "why": v("why"), "kind": v("kind"), "tier": v("tier"),
+                        "prompt": v("prompt"), "cwd": v("cwd"), "check": v("check"),
+                        "permissions": v("permissions") }),
+            ),
+        }
+    }
+
+    /// What to say once the call answered `v`.
+    pub fn done(&self, v: &Value) -> String {
+        match &self.send {
+            Send::Spawn => format!("started {}", v["name"].as_str().unwrap_or("a worker")),
+            Send::Dispatch { worker } => format!("task given to {worker}"),
+            Send::Steer { worker, .. } => format!("steered {worker}"),
+            Send::Deny { what, .. } => format!("denied {what}, with your note"),
+            Send::AddSchedule => format!(
+                "schedule {} added: {}",
+                v["name"].as_str().unwrap_or("?"),
+                v["when"]["words"].as_str().unwrap_or("")
+            ),
+        }
+    }
+
+    /// The form as lines, the field being typed marked.
+    pub fn lines(&self, width: usize) -> Vec<String> {
+        let mut out = vec![format!("\x1b[1m{}\x1b[0m", self.title), String::new()];
+        for (i, f) in self.fields.iter().enumerate() {
+            let here = i == self.at;
+            let value = if f.choices.is_empty() {
+                let cursor = if here { "▏" } else { "" };
+                format!("{}{cursor}", f.value)
+            } else {
+                format!("‹ {} ›", f.value)
+            };
+            let line = format!("{} {:<12} {}", if here { "›" } else { " " }, f.label, value);
+            let line = view::fit(&line, width);
+            out.push(if here {
+                format!("\x1b[7m{line}\x1b[0m")
+            } else {
+                line
+            });
+            if here {
+                out.push(format!("\x1b[2m               {}\x1b[0m", f.hint));
+            }
+        }
+        out.push(String::new());
+        if let Some(e) = &self.error {
+            out.push(format!("\x1b[1;31m{e}\x1b[0m"));
+        }
+        out.push("\x1b[2mTab/↓ next · ↑ back · Enter next or send · Esc cancel\x1b[0m".into());
+        out
+    }
+}
+
+/// The tab bar: `[1 Workers]  2 Schedules (1)  3 Approvals (2) ...`, counts where they wait on
+/// the person.
+pub fn tab_bar(tab: Tab, fleet: Option<&Fleet>) -> String {
+    let waiting = |t: Tab| -> usize {
+        let Some(f) = fleet else { return 0 };
+        match t {
+            Tab::Approvals => f.approvals.len(),
+            Tab::Schedules => f
+                .schedules
+                .iter()
+                .filter(|s| s["state"] == "proposed")
+                .count(),
+            _ => 0,
+        }
+    };
+    TABS.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let count = match waiting(*t) {
+                0 => String::new(),
+                n => format!(" ({n})"),
+            };
+            let label = format!("{} {}{count}", i + 1, t.title());
+            if *t == tab {
+                format!("\x1b[7m {label} \x1b[0m")
+            } else {
+                format!(" {label} ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The Workers tab: the supervision tree, without the schedules, which have their own tab.
+pub fn worker_rows(rows: Vec<Row>) -> Vec<Row> {
+    let mut out = Vec::new();
+    let mut in_schedules = false;
+    for r in rows {
+        match &r {
+            Row::Root(name, _) => in_schedules = name == "schedules",
+            Row::Worker(w) if w.schedule => continue,
+            _ => {}
+        }
+        if !in_schedules {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// The Schedules tab: one line each, then everything about the selected one.
+pub fn schedule_lines(
+    fleet: &Fleet,
+    selected: Option<&str>,
+    now: OffsetDateTime,
+    width: usize,
+) -> Vec<String> {
+    if fleet.schedules.is_empty() {
+        return vec!["no schedules: n adds one".into()];
+    }
+    let rows: Vec<Row> = view::rows(fleet, &Activity::default(), unix_ms(now), None)
+        .into_iter()
+        .filter(|r| matches!(r, Row::Worker(w) if w.schedule))
+        .collect();
+    let mut out = view::lines(&rows, selected, width, true);
+    if let Some(s) = fleet
+        .schedules
+        .iter()
+        .find(|s| s["name"].as_str() == selected)
+    {
+        out.push(String::new());
+        out.extend(
+            crate::schedule::render(s, now)
+                .lines()
+                .map(|l| view::fit(l, width)),
+        );
+    }
+    out
+}
+
+/// The Approvals tab: each open request with the whole of what it would do.
+pub fn approval_lines(fleet: &Fleet, selected: Option<&str>, width: usize) -> Vec<String> {
+    if fleet.approvals.is_empty() {
+        return vec!["nothing waits on you".into()];
+    }
+    let mut out = Vec::new();
+    for a in &fleet.approvals {
+        let id = a["request_id"].as_str().unwrap_or("");
+        let here = Some(id) == selected;
+        let head = format!(
+            "{} {}  {}  {}",
+            if here { "›" } else { " " },
+            a["worker"].as_str().unwrap_or("?"),
+            a["tool"].as_str().unwrap_or("?"),
+            events::call_text(a),
+        );
+        let head = view::fit(&head, width);
+        out.push(if here {
+            format!("\x1b[7m{head}\x1b[0m")
+        } else {
+            head
+        });
+        if here {
+            let full = a["full"].as_str().or(a["detail"].as_str()).unwrap_or("");
+            let pretty = serde_json::from_str::<Value>(full)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| full.to_owned());
+            for line in pretty.lines().take(20) {
+                out.push(view::fit(&format!("     {line}"), width));
+            }
+        }
+    }
+    out
+}
+
+/// One event as the feed draws it, colored.
+pub fn event_line(e: &Value, time: &str, width: usize) -> String {
+    let mut left = width;
+    let mut line = String::new();
+    let pieces = events::line_pieces(
+        time,
+        e["kind"].as_str().unwrap_or(""),
+        &e["data"],
+        e["worker"].as_str().unwrap_or(""),
+        e["model"].as_str(),
+    );
+    for (text, color) in pieces {
+        let (text, used, whole) = events::fit(&text, left);
+        line.push_str(&color.paint(&text, true));
+        if !whole {
+            break;
+        }
+        left -= used;
+    }
+    line.trim_end().to_owned()
+}
+
+/// The Hosts tab, from `hosts`.
+pub fn host_lines(hosts: &Value, width: usize) -> Vec<String> {
+    let mut out = vec![view::fit(
+        &format!(
+            "this machine · fingerprint {}",
+            hosts["fingerprint"].as_str().unwrap_or("?")
+        ),
+        width,
+    )];
+    let list = hosts["hosts"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        out.push("no paired hosts: fleetos pair <label> <fingerprint> --addr ip:port".into());
+    }
+    for h in list {
+        let up = if h["connected"] == json!(true) {
+            "\x1b[32m● connected\x1b[0m"
+        } else {
+            "\x1b[2m○ offline\x1b[0m"
+        };
+        let control = if h["control"] == json!(true) {
+            "may control workers here"
+        } else {
+            "may not control workers here"
+        };
+        out.push(view::fit(
+            &format!(
+                "  {:<10} {up}  {}  {control}",
+                h["label"].as_str().unwrap_or("?"),
+                h["addr"].as_str().unwrap_or("dials in"),
+            ),
+            width + 9,
+        ));
+    }
+    out
+}
+
+pub fn unix_ms(t: OffsetDateTime) -> i64 {
+    i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+}
+
+/// The selected row's name after a move of `by` among `names`.
+pub fn moved(names: &[String], selected: Option<&str>, by: isize) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let i = names
+        .iter()
+        .position(|n| Some(n.as_str()) == selected)
+        .unwrap_or(0) as isize;
+    let j = (i + by).clamp(0, names.len() as isize - 1) as usize;
+    Some(names[j].clone())
+}
+
+impl Tab {
+    pub fn by_digit(c: char) -> Option<Tab> {
+        c.to_digit(10)
+            .and_then(|d| TABS.get((d as usize).checked_sub(1)?))
+            .copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_typing_and_browsing_keys() {
+        assert_eq!(
+            inputs("ab\x7f\t\x1b[Z\x1b[A\x1b[C\r\x1b\x15é".as_bytes()),
+            [
+                Input::Char('a'),
+                Input::Char('b'),
+                Input::Backspace,
+                Input::Tab,
+                Input::BackTab,
+                Input::Up,
+                Input::Right,
+                Input::Enter,
+                Input::Esc,
+                Input::Clear,
+                Input::Char('é'),
+            ]
+        );
+        // A longer sequence, such as a function key, is skipped whole.
+        assert_eq!(inputs(b"\x1b[15~x"), [Input::Char('x')]);
+    }
+
+    #[test]
+    fn a_form_is_typed_picked_and_sent() {
+        let mut f = Form::spawn("/srv/app");
+        // kind: claude -> codex -> claude
+        f.key(&Input::Right);
+        assert_eq!(f.fields[0].value, "codex");
+        f.key(&Input::Left);
+        f.key(&Input::Tab);
+        f.key(&Input::Left); // tier: standard -> deep
+        f.key(&Input::Enter);
+        for c in "fix login".chars() {
+            f.key(&Input::Char(c));
+        }
+        f.key(&Input::Enter);
+        f.key(&Input::Enter); // cwd kept
+        assert_eq!(f.key(&Input::Enter), Some(true));
+        let (method, p) = f.call();
+        assert_eq!(method, "spawn");
+        assert_eq!(p["kind"], "claude");
+        assert_eq!(p["tier"], "deep");
+        assert_eq!(p["name"], "fix login");
+        assert_eq!(p["cwd"], "/srv/app");
+        assert_eq!(
+            p["permissions"],
+            Value::Null,
+            "default leaves it to the config"
+        );
+    }
+
+    #[test]
+    fn a_form_will_not_send_without_what_it_needs() {
+        let mut f = Form::schedule("/srv/app");
+        f.at = f.fields.len() - 1;
+        assert_eq!(f.key(&Input::Enter), None);
+        assert_eq!(f.error.as_deref(), Some("name is required"));
+        assert_eq!(f.at, 0, "it goes to the missing field");
+        assert_eq!(f.key(&Input::Esc), Some(false));
+    }
+
+    #[test]
+    fn tabs_say_what_waits_on_you() {
+        let fleet = Fleet {
+            approvals: vec![json!({}), json!({})],
+            schedules: vec![json!({ "state": "proposed" }), json!({ "state": "on" })],
+            ..Fleet::default()
+        };
+        let bar = tab_bar(Tab::Workers, Some(&fleet));
+        assert!(bar.starts_with("\x1b[7m 1 Workers \x1b[0m"), "{bar}");
+        assert!(bar.contains(" 2 Schedules (1) "), "{bar}");
+        assert!(bar.contains(" 3 Approvals (2) "), "{bar}");
+        assert_eq!(Tab::by_digit('4'), Some(Tab::Events));
+        assert_eq!(Tab::Stats.step(1), Tab::Workers);
+    }
+}

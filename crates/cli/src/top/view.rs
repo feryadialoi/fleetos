@@ -438,7 +438,11 @@ fn worker_row(
 fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
     let what = &s["what"];
     let model = text(what, "model");
-    let model = model.rsplit('/').next().unwrap_or(&model).trim_start_matches("claude-");
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&model)
+        .trim_start_matches("claude-");
     let standing = match text(s, "state").as_str() {
         "proposed" => Standing::Proposed,
         "on" => Standing::ScheduleOn,
@@ -465,7 +469,9 @@ fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
         name: text(s, "name"),
         tokens: 0,
         prefix: prefix.to_owned(),
-        what: format!("{} {model}", text(what, "kind")).trim_end().to_owned(),
+        what: format!("{} {model}", text(what, "kind"))
+            .trim_end()
+            .to_owned(),
         standing,
         since: None,
         title: first_line(&text(what, "prompt")),
@@ -767,13 +773,15 @@ mod tests {
         // Schedules come last, under their own heading.
         assert_eq!(lines[7], "▾ schedules");
         assert!(
-            lines[8].contains("├─   nightly-build") && lines[8].contains("⏱ on")
+            lines[8].contains("├─   nightly-build")
+                && lines[8].contains("⏱ on")
                 && lines[8].contains("at 02:00 on Mon-Fri · next in 1h00m · last: done"),
             "{}",
             lines[8]
         );
         assert!(
-            lines[9].contains("└─   tidy-logs") && lines[9].contains("⏸ proposed")
+            lines[9].contains("└─   tidy-logs")
+                && lines[9].contains("⏸ proposed")
                 && lines[9].contains("by claude.app.w1 · why: logs fill the disk"),
             "{}",
             lines[9]

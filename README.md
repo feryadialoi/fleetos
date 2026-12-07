@@ -346,11 +346,14 @@ headless.
 
 ### fleetos top
 
-`fleetos top` shows every worker as a tree of who supervises whom, one row each, saying whether it
-is working, stuck, or needs you, and what it is doing or wants:
+`fleetos top` is the console for all of FleetOS: a tab for each part, and a form for each thing
+you would otherwise type a command for. Its first tab shows every worker as a tree of who
+supervises whom, one row each, saying whether it is working, stuck, or needs you, and what it is
+doing or wants:
 
 ```
 FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
+ 1 Workers   2 Schedules (1)   3 Approvals (1)   4 Events   5 Hosts   6 Stats
 
 ▾ human
 › ├─ ▣ claude.app.w1     claude sonnet-5-5  ● working 4m      "Add NMS retry"   Edit api.ts · 12s ago
@@ -360,8 +363,21 @@ FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
 ▾ claude.site · claude-opus-5-5
   └─   pi.site.w9        pi                 ○ idle
 
-↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit
+n new · t task · s steer · enter attach · a allow · d deny · D deny+note · c cancel · K kill
+1-6 or Tab: tabs · ↑↓ select · r reload · q quit
 ```
+
+| Tab | Shows | Keys |
+|---|---|---|
+| Workers | the supervision tree | `n` new worker (kind, tier, name, directory, permissions), `t` give a task (prompt, check), `s` steer its task, `enter` attach, `a`/`d` answer what it waits on, `D` deny with a note, `c` cancel, `K` twice kills |
+| Schedules | each schedule, then the selected one's what, how, when, why and last runs | `n` new schedule, `a` approve a proposed one, `d` reject it (twice to remove one that runs), `o` off or on, `x` run now |
+| Approvals | every open request with all of what it would do | `a` allow, `d` deny, `D` deny with a note |
+| Events | the `fleetos events` feed, live | `↑↓` scroll, `G` newest |
+| Hosts | this machine's fingerprint and each paired host | |
+| Stats | `fleetos stats` for the last day | `r` reloads |
+
+A form takes Tab or ↓ to the next field, ← → to change a choice, Enter to go on and, on the last
+field, to send; it says what is missing, and Esc drops it. The tab bar counts what waits on you.
 
 `▣` marks a terminal worker: `enter` joins its screen as `fleetos attach` does, and Ctrl-] comes
 back. `a` and `d` answer what the selected worker waits on, `c` cancels its task. `stalled` is a
