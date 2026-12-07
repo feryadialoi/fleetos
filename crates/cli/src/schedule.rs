@@ -218,7 +218,8 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
         .as_array()
         .and_then(|n| n.first())
         .and_then(parse)
-        .map(|t| format!(" · next {} ({})", day_time(t, now), relative(t, now)))
+        // In the schedule's own zone, which the line names, not the viewer's.
+        .map(|t| format!(" · next {} ({})", day_time(t, t), relative(t, now)))
         .unwrap_or_else(|| match state {
             "on" => " · never due again".to_owned(),
             _ => format!(" · not running while {state}"),
@@ -293,6 +294,12 @@ mod tests {
                 "at 02:00 on Mon-Fri, UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)"
             ),
             "{text}"
+        );
+        // A viewer in another zone sees the same time the line names.
+        let elsewhere = render(&v, datetime!(2026-12-07 03:00 UTC));
+        assert!(
+            elsewhere.contains("UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)"),
+            "{elsewhere}"
         );
         assert!(
             text.contains("  why    Catch broken dependency updates"),
