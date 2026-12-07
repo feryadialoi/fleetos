@@ -7,6 +7,10 @@
 # Versions work as in MemoryOS: every merge to main is a release, the next patch version after
 # the newest v* tag, or the crate's version when there is none. The release creates the tag;
 # nobody tags by hand.
+#
+# Hosted macOS runners are scarce and a job can wait many minutes for one, or never get one. So
+# the release is published once the Linux builds are done, and the Mac binaries are added to it
+# when the Mac job finishes (or are built on a Mac and added with `gh release upload`).
 name: release
 
 on:
@@ -15,10 +19,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push makes an older run pointless.
+# A newer push makes an older pull request run pointless. On main every run is a release of its
+# own (its own group): none is cancelled, and none waits for another's Mac build. Two runs at the
+# same time cannot take the same version: the version job reserves its tag first.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,6 +32,8 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.next.outputs.tag }}
     steps:
@@ -33,15 +41,32 @@ jobs:
         with:
           fetch-depth: 0
       - id: next
+        env:
+          RELEASE: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         run: |
-          last=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
-          if [ -z "$last" ]; then
-            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-            tag="v$version"
-          else
-            IFS=. read -r major minor patch <<< "${last#v}"
-            tag="v$major.$minor.$((patch + 1))"
-          fi
+          # On main the tag is pushed at once, before anything is built: a push fails when the
+          # tag exists (another run took it), and then the next number is tried.
+          for try in 1 2 3 4 5; do
+            git fetch --quiet --tags --force
+            last=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+            if [ -z "$last" ]; then
+              version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+              tag="v$version"
+            else
+              IFS=. read -r major minor patch <<< "${last#v}"
+              tag="v$major.$minor.$((patch + 1))"
+            fi
+            if [ "$RELEASE" != true ]; then
+              break
+            fi
+            git tag "$tag" "$GITHUB_SHA"
+            if git push --quiet origin "refs/tags/$tag"; then
+              break
+            fi
+            git tag -d "$tag" >/dev/null
+            tag=""
+          done
+          [ -n "$tag" ] || { echo "could not reserve a version tag"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Releasing $tag"
 
@@ -51,10 +76,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15
           # musl: one static binary for any Linux, whatever its glibc.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
@@ -92,6 +113,44 @@ jobs:
           path: fleetos-${{ matrix.target }}.tar.gz*
           retention-days: 7
 
+  # Both Mac targets on one Apple Silicon runner (Intel is cross-compiled). The release does not
+  # wait for this job; release-mac adds its binaries afterwards.
+  build-mac:
+    needs: version
+    runs-on: macos-15
+    env:
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add $TARGETS
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-15
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        env:
+          CARGO_INCREMENTAL: "0"
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          for t in $TARGETS; do
+            FLEETOS_VERSION="${TAG#v}" cargo build --locked --release --bin fleetos --target "$t"
+          done
+      - name: Package
+        run: |
+          for t in $TARGETS; do
+            tar -czf fleetos-$t.tar.gz -C "target/$t/release" fleetos
+            shasum -a 256 fleetos-$t.tar.gz > fleetos-$t.tar.gz.sha256
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleetos-macos
+          path: fleetos-*.tar.gz*
+          retention-days: 7
+
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [version, build]
@@ -101,6 +160,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: fleetos-*-linux-musl
           path: dist
           merge-multiple: true
       - name: Publish
@@ -109,4 +169,22 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
         run: >-
           gh release create "$TAG" dist/*
-          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
+          --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes --latest
+
+  # The Mac binaries, added to the release published above once the Mac build is done.
+  release-mac:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [version, build-mac, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleetos-macos
+          path: dist
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
