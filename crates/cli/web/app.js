@@ -316,7 +316,7 @@ function openTerminal(worker) {
     cursorBlink: true,
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
     fontSize: 13,
-    theme: { background: '#0b0d0c', foreground: '#e8eeeb' },
+    theme: { background: '#0a0d13', foreground: '#e6eaf2' },
   });
   const fit = new window.FitAddon.FitAddon();
   term.loadAddon(fit);

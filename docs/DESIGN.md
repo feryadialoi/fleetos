@@ -1606,5 +1606,6 @@ nothing listens unless someone started it, and the daemon keeps its one unix soc
 - A worker's terminal opens in xterm.js (vendored, MIT) over a websocket that carries the attach
   frames unchanged; the screen follows the last viewer that typed or resized, as with
   `fleetos attach`.
-- The page uses the MemoryOS and PlanOS look: the same colors, rail, stat cards, lists and
-  drawer, light and dark.
+- The page follows the MemoryOS and PlanOS layout (rail, stat cards, lists, drawer, light and
+  dark) with its own colors: a harbor blue accent on cool slate grays. Amber still means it
+  waits on you, red that something failed.
