@@ -202,7 +202,10 @@ tell your user.
 your own shell acts as you: a `fleetos spawn` there is your worker, mails you and counts
 against your limits, and you cannot act as `human` or as another endpoint from it. Only your
 user, from their own terminal or the console, acts as `human`, and only they may
-`fleetos spawn --supervisor <name>` to put a worker under someone else. So when your user
+`fleetos spawn --supervisor <name>` to put a worker under someone else, or
+`fleetos adopt <worker> --to <name>` to move a running one, task and pane included. Ask your
+user for that when workers you should supervise sit under `human`: a mail says when one
+becomes yours, and its open approvals come to you again. So when your user
 approves something through you, it is still your approval: say so to whoever asked.
 
 ## If you are a worker

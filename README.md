@@ -271,6 +271,10 @@ A supervisor controls every worker below it, not only the ones it spawned itself
 worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
 control its siblings or anyone above it.
 
+fleetosd knows who calls by the calling process, not by what it claims: `fleetos` run in a
+worker's shell is that worker, and in an agent session's shell that session (a spawn there is
+the agent's worker). Only your own terminal acts as the human.
+
 From the terminal, as the human supervisor:
 
 ```sh
@@ -286,6 +290,8 @@ fleetos attach claude.myproject.w1                         # join a terminal wor
 fleetos approvals                                          # open permission requests
 fleetos approve <request_id> --allow                       # or --deny --note "why"
 fleetos handover <task> --to claude --kill-old
+fleetos spawn --kind claude --supervisor claude.myproject.1   # put it under an agent session
+fleetos adopt pi.myproject.w1 --to claude.myproject.1      # move a running worker under another supervisor
 fleetos status
 fleetos stats --since 24h                                  # how fast and how costly: see below
 fleetos prune --older-than 1d                              # forget exited workers; stats stay

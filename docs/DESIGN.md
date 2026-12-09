@@ -1665,3 +1665,24 @@ Limits: everything runs as one user, so this stops acting as someone else by acc
 environment variable. It is no sandbox: a process that leaves its tree on purpose (`setsid` and
 a double fork) is seen as the person. An agent session may still register an endpoint under a
 worker's name; it is attended, and the guarantee is for workers.
+
+### 16.25 Moving a running worker to another supervisor (2026-12-09)
+
+An agent spawned 3 of 9 workers from the CLI as `human`, and could not bring them under itself
+without killing them mid-task (feedback of 2026-12-08). `handover` moves a task, not a worker.
+
+`fleetos adopt <worker> --to <supervisor>` (RPC `adopt`) moves a running worker, with every
+worker below it, under a local worker, a live agent session, or `human`:
+
+- Only the human may (identity of section 16.24), and only on this machine.
+- Refused when the target is the worker or below it (`adopt_cycle`), would put the deepest
+  worker of the moved tree over `max_depth`, or already has `max_workers_per_supervisor` live
+  workers. The machine total does not change.
+- In one step under the workers lock: each moved worker's lineage, depth and root, and the
+  supervisor of the adopted one. The stored rows follow, the adopted worker's unfinished tasks
+  get the new supervisor and root, and those of the workers below it the new root.
+- The process, its session, its pane and the running task are untouched. The `adopted` event
+  mails the new supervisor ("now supervised by you"), and each open approval is raised again as
+  `approval_needed`, so it reaches the new supervisor's `fleetos_wait`.
+- Live peers that FleetOS did not start cannot be adopted: FleetOS holds no process or PTY for
+  them. Start interactive work as a terminal worker instead (section 16.19).

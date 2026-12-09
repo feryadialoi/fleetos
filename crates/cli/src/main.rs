@@ -334,6 +334,16 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Move a running worker, with the workers below it, under another supervisor: a worker,
+    /// a live agent session (see `fleetos peers`) or `human`. Its process, session, pane and
+    /// running task go on; its unfinished tasks and open approvals go to the new supervisor.
+    /// Only from your own terminal.
+    Adopt {
+        worker: String,
+        /// The new supervisor.
+        #[arg(long)]
+        to: String,
+    },
     /// Work on a timetable: each schedule says what it runs, how, when and why, and keeps
     /// every run, missed ones too.
     Schedule {
@@ -645,6 +655,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
+        Cmd::Adopt { worker, to } => print(
+            Client::new(paths)
+                .call("adopt", json!({ "as": caller(), "worker": worker, "to": to }))
+                .await,
+        ),
         Cmd::Status { host } => {
             let client = Client::new(paths);
             if host.is_none()

@@ -203,6 +203,7 @@ struct Exiting {
     orphans: Vec<Uuid>,
 }
 
+#[derive(Clone)]
 struct Approval {
     /// The driver's own request id.
     request: String,
@@ -674,6 +675,15 @@ pub(super) struct PruneParams {
 }
 
 #[derive(Deserialize)]
+pub(super) struct AdoptParams {
+    #[serde(rename = "as")]
+    caller: String,
+    worker: String,
+    /// The new supervisor: a local worker, a live agent session, or `human`.
+    to: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct KillParams {
     #[serde(rename = "as")]
     caller: String,
@@ -760,6 +770,13 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
                 format!("\nrequest_id: {id}\n{held}{answer}"),
             )
         }
+        // Sent after the worker's supervisor changed, so it reaches the new one.
+        "adopted" => format!(
+            "{subject}: now supervised by you, moved from {} by {}. Its unfinished tasks and \
+             open approvals come to you; fleetos_status shows it.",
+            field("from"),
+            field("by")
+        ),
         "exited" => fit(
             format!("{subject}: exited\nexit code {}: ", data["code"]),
             field("stderr"),
@@ -3226,6 +3243,151 @@ impl Daemon {
                 d.escalate_cancel(&worker, id);
             }
         });
+    }
+
+    /// Move a running worker, with the workers below it, under another supervisor (DESIGN.md
+    /// section 16.25). Its process, session, pane and running task stay as they are; its
+    /// unfinished tasks and open approvals now go to the new supervisor. Only the human may.
+    pub(super) fn adopt(self: &Arc<Self>, p: AdoptParams) -> RpcResult {
+        if p.caller != HUMAN {
+            return Err(refused(
+                "adopt_human_only",
+                format!(
+                    "only the human, from their own terminal, moves a worker to another \
+                     supervisor; this caller is {}",
+                    p.caller
+                ),
+            ));
+        }
+        if p.to != HUMAN {
+            self.check_local_caller(&p.to)?;
+        }
+        let limits = self.live.get().limits;
+        // Everything checked and changed in one step under the lock.
+        let (old, moved, root, approvals) = {
+            let mut workers = self.workers();
+            let Some(slot) = workers.get(&p.worker) else {
+                return Err(RpcError::app("unknown_worker", format!("no worker {}", p.worker)));
+            };
+            if slot.info.state == "exited" || slot.stopping {
+                return Err(refused(
+                    "worker_exited",
+                    format!("{} has exited or is stopping", p.worker),
+                ));
+            }
+            let old = slot.info.supervisor.clone();
+            if old == p.to {
+                return Err(RpcError::invalid_params(format!(
+                    "{} is already supervised by {}",
+                    p.worker, p.to
+                )));
+            }
+            if p.to == p.worker || workers.get(&p.to).is_some_and(|t| t.lineage.contains(&p.worker))
+            {
+                return Err(refused(
+                    "adopt_cycle",
+                    format!("{} is {} or below it", p.to, p.worker),
+                ));
+            }
+            let new_lineage = workers.lineage_under(&p.to);
+            if workers.orphaned(&new_lineage) {
+                return Err(refused(
+                    "supervisor_stopping",
+                    format!("{} or a worker above it is stopping or has exited", p.to),
+                ));
+            }
+            let old_len = slot.lineage.len();
+            // The worker and each worker below it, with its lineage below the moved one.
+            let mut subtree: Vec<(String, Vec<String>)> = workers
+                .iter()
+                .filter(|(n, w)| *n == &p.worker || w.lineage.contains(&p.worker))
+                .map(|(n, w)| (n.clone(), w.lineage.get(old_len..).unwrap_or_default().to_vec()))
+                .collect();
+            subtree.sort_by_key(|(_, below)| below.len());
+            let deepest = new_lineage.len() + subtree.last().map_or(0, |(_, b)| b.len());
+            if deepest > usize::from(limits.max_depth) {
+                return Err(refused(
+                    "depth_limit",
+                    format!(
+                        "under {} the workers of {} would reach depth {deepest}, over max_depth \
+                         {}",
+                        p.to, p.worker, limits.max_depth
+                    ),
+                ));
+            }
+            let own = workers
+                .values()
+                .filter(|w| w.info.state != "exited" && w.info.supervisor == p.to)
+                .count();
+            if own >= usize::from(limits.max_workers_per_supervisor) {
+                return Err(refused(
+                    "supervisor_limit",
+                    format!(
+                        "{} has {own} live workers, and max_workers_per_supervisor is {}; raise \
+                         [limits] max_workers_per_supervisor in config.toml (no restart)",
+                        p.to, limits.max_workers_per_supervisor
+                    ),
+                ));
+            }
+            let root = new_lineage.first().cloned().unwrap_or_else(|| p.to.clone());
+            let mut moved = Vec::with_capacity(subtree.len());
+            for (name, below) in subtree {
+                let Some(w) = workers.get_mut(&name) else { continue };
+                let mut lineage = new_lineage.clone();
+                lineage.extend(below);
+                w.info.supervisor = lineage.last().cloned().unwrap_or_default();
+                w.info.depth = lineage.len();
+                w.info.root = root.clone();
+                w.lineage = lineage.clone();
+                moved.push((name, w.info.supervisor.clone(), lineage));
+            }
+            // Its open requests, and the mode and directory they were asked under.
+            let approvals = workers
+                .get(&p.worker)
+                .map(|w| {
+                    let open: Vec<(String, Approval)> =
+                        w.approvals.iter().map(|(id, a)| (id.clone(), a.clone())).collect();
+                    (open, w.info.mode(), w.info.cwd.clone())
+                })
+                .unwrap_or_default();
+            (old, moved, root, approvals)
+        };
+        let tasks = {
+            let store = self.store();
+            for (name, supervisor, lineage) in &moved {
+                store
+                    .set_worker_supervisor(name, supervisor, lineage)
+                    .map_err(store_err)?;
+            }
+            let tasks = store
+                .set_open_tasks_supervisor(&p.worker, &p.to, &root)
+                .map_err(store_err)?;
+            // The workers below keep their supervisors; their open tasks count under the new root.
+            for (name, ..) in moved.iter().filter(|(n, ..)| *n != p.worker) {
+                store.set_open_tasks_root(name, &root).map_err(store_err)?;
+            }
+            tasks
+        };
+        eprintln!("fleetosd: {} adopted by {} from {old}", p.worker, p.to);
+        self.event(
+            None,
+            &p.worker,
+            "adopted",
+            json!({ "from": old, "to": p.to, "by": p.caller, "tasks": tasks, "moved": moved.iter().map(|(n, ..)| n).collect::<Vec<_>>() }),
+        );
+        // What waits on an answer is asked of the new supervisor.
+        let (open, mode, cwd) = approvals;
+        for (request_id, a) in open {
+            let approvals = self.store().task(a.task).ok().flatten().map(|t| t.approvals);
+            self.event(
+                Some(a.task),
+                &p.worker,
+                "approval_needed",
+                json!({ "request_id": request_id, "tool": a.tool, "detail": a.detail, "approvals": approvals, "supervisor": p.to, "held_by_policy": a.held, "policy": mode.permissions.as_str(), "cwd": cwd }),
+            );
+        }
+        let status = self.workers().get(&p.worker).map(|w| w.info.clone());
+        Ok(json!({ "worker": p.worker, "from": old, "to": p.to, "tasks": tasks, "status": status }))
     }
 
     /// Move an unfinished task to another worker: cancel it with wrap-up, then give the new
