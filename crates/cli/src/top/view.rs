@@ -335,7 +335,7 @@ pub fn rows(fleet: &Fleet, act: &Activity, now: i64, focus: Option<&str>) -> Vec
         out.push(Row::Root("peers".into(), None));
         for (i, p) in peers.iter().enumerate() {
             let prefix = if i + 1 == peers.len() { "└─ " } else { "├─ " };
-            out.push(Row::Worker(peer_row(p, prefix)));
+            out.push(Row::Worker(peer_row(p, prefix, now)));
         }
     }
     if focus.is_none() && !fleet.schedules.is_empty() {
@@ -459,7 +459,7 @@ fn worker_row(
 /// One schedule as a row: what it runs, when next, how its last run went, and for a
 /// proposed one who proposed it and why.
 /// A live agent session FleetOS did not start: what it is and where, and how to reach it.
-fn peer_row(p: &Value, prefix: &str) -> WorkerRow {
+fn peer_row(p: &Value, prefix: &str, now: i64) -> WorkerRow {
     let model = text(p, "model");
     let model = model
         .rsplit('/')
@@ -476,7 +476,9 @@ fn peer_row(p: &Value, prefix: &str) -> WorkerRow {
         prefix: prefix.to_owned(),
         what: format!("{} {model}", text(p, "kind")).trim_end().to_owned(),
         standing: Standing::Peer,
-        since: Some(ms(p["last_seen"].as_str())).filter(|t| *t > 0),
+        since: Some(ms(p["last_seen"].as_str()))
+            .filter(|t| *t > 0)
+            .map(|t| now - t),
         title: String::new(),
         note: format!("{place} · not a worker: fleetos_ask reaches it"),
         terminal: false,
@@ -872,7 +874,7 @@ mod tests {
         assert_eq!(peers[0].name, "claude.notes");
         assert_eq!(peers[0].what, "claude opus-5-5");
         assert!(peers[0].note.starts_with("/home/me/notes · not a worker"), "{}", peers[0].note);
-        assert_eq!(peers[0].since, Some(NOW - 40_000));
+        assert_eq!(peers[0].since, Some(40_000), "last seen 40 s ago");
         // Peers are not counted as workers.
         assert!(header("mac", &rows, &fleet).contains("5 workers"), "{}", header("mac", &rows, &fleet));
         // A focus shows one supervisor's tree, without peers.
