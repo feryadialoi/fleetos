@@ -1744,3 +1744,17 @@ wants "weekdays", "Monday only", "every weekend".
 - The console form (TUI and web) has Repeat (every day, weekdays, weekends, a day's name,
   1st of the month, every hour, custom cron), At, and a Custom cron field used only with
   custom cron. The CLI `--cron` and MCP `cron` take the same words.
+
+### 16.29 What a schedule's run did (2026-12-09)
+
+A run said only when it was due and how it ended. What the worker did, its report and the
+check were in its task, which a person could reach only by copying its id into
+`fleetos result`.
+
+- `schedule list` gives each run with a task the task's `result`, `task_state`, `check`
+  (`passed`, `code`), `tools` (tool calls), `tokens`, and `took_s` once it ended.
+- `fleetos schedules` and the console's Schedules tab print under each run the first 3 lines of
+  its result, then the check, time, tool calls, tokens, and `fleetos result <task>` and
+  `fleetos watch <task>`. The console reads the last 10 runs.
+- In the web console a run opens to its whole report, the check's output, and every event of
+  its task drawn as the Events tab draws them (`GET /api/task?id=`: `result` and `watch`).

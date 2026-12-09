@@ -148,6 +148,23 @@ fn a_run_spawns_a_worker_for_the_task_and_ends_it_with_the_task() {
     wait_for("the run ending done", || {
         d.list()[0]["runs"][0]["outcome"] == "done"
     });
+    // The run says what its task did (DESIGN.md section 16.29).
+    let listed = d.list()[0]["runs"][0].clone();
+    assert_eq!(listed["task"], task.as_str(), "{listed}");
+    assert_eq!(listed["result"], "checked", "{listed}");
+    assert_eq!(listed["check"]["passed"], true, "{listed}");
+    assert_eq!(listed["tokens"], 12, "{listed}");
+    assert_eq!(listed["tools"], 0, "{listed}");
+    assert!(listed["took_s"].is_i64(), "{listed}");
+    let text = std::process::Command::new(env!("CARGO_BIN_EXE_fleetos"))
+        .arg("schedules")
+        .env("FLEETOS_HOME", &d.home)
+        .output()
+        .expect("fleetos schedules");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("│ checked"), "{text}");
+    assert!(text.contains("check passed") && text.contains("12 tokens"), "{text}");
+    assert!(text.contains(&format!("fleetos result {task}")), "{text}");
     wait_for("the worker ending with its run", || {
         !d.workers()
             .iter()
