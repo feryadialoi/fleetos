@@ -297,7 +297,7 @@ impl Daemon {
                 "spawns": "a new worker for each run, ended when its task ends",
                 "worker_name": format!("{}.{}", spec["kind"].as_str().unwrap_or("?"), s.name),
                 "permissions": spec["permissions"].as_str().map_or_else(
-                    || self.cfg.policy.default.unwrap_or_default().as_str().to_owned(),
+                    || self.live.get().default.unwrap_or_default().as_str().to_owned(),
                     str::to_owned,
                 ),
                 "check": spec["check"],

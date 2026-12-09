@@ -56,11 +56,16 @@
 //! # Permission mode of a spawn that names none: "ask" (the default), "worktree" or "auto".
 //! # "bypass" is only ever an explicit choice of a spawn, so it is refused here.
 //! default = "ask"
-//! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
-//! # supervisor instead of allowing automatically.
-//! hold = ["\\bgit\\s+push\\b"]
-//! # Tool names allowed without asking under `policy: "worktree"`, matched exactly. Default none.
-//! allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"]
+//! # Requests held for the supervisor under "worktree" and "auto". Three kinds of rule:
+//! #   "cmd:<glob>"                    a shell command, words joined by spaces: "cmd:git push * main"
+//! #   "mcp:<server-glob>:<tool-glob>" an MCP tool call: "mcp:*:*merge_pull_request*"
+//! #   anything else                   a REGEX over the shell commands: "\\bsudo\\b"
+//! # In a glob `*` is any text. A rule that does not compile holds every request until fixed.
+//! # Setting hold replaces the built-in rules. [limits] and [policy] are read again on each
+//! # spawn and approval request, so edits apply without a daemon restart.
+//! hold = ["\\bgit\\s+push\\b", "cmd:kubectl *", "mcp:*:*merge_pull_request*"]
+//! # Tool names allowed without asking, exactly or by a `*` glob. Default none.
+//! allow_tools = ["mcp__memoryos__*", "mcp__plan__plan_read"]
 //! ```
 
 use std::collections::HashMap;
@@ -137,7 +142,7 @@ pub struct PolicyConfig {
     /// over each command's argv, or `mcp:<server>:<tool-glob>`. Any match holds the request
     /// for the supervisor.
     pub hold: Vec<String>,
-    /// Tool names the policy allows without asking, matched exactly.
+    /// Tool names the policy allows without asking, exactly or by a `*` glob.
     pub allow_tools: Vec<String>,
 }
 

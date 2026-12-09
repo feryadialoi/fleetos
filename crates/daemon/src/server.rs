@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod check;
 mod control;
 mod exchange;
+mod live;
 mod mesh;
 mod nudge;
 mod policy;
@@ -77,8 +78,9 @@ struct Daemon {
     expired: exchange::Expired,
     /// What each woken turn is doing, by the ask it answers.
     answering: exchange::Answering,
-    /// Compiled `[policy] hold` rules: regexes, `cmd:` and `mcp:` globs (DESIGN.md section 9.7).
-    policy_hold: policy::Hold,
+    /// `[limits]` and `[policy]`, read again when config.toml changes (DESIGN.md section 16.23).
+    /// Read them here, not from `cfg`.
+    live: live::LiveConfig,
     /// Open client connections on the unix socket.
     connections: AtomicUsize,
     /// Incremented whenever new activity starts so short bursts still reset the idle timer.
@@ -183,8 +185,7 @@ pub async fn serve_in(
     }
 
     let cfg = Config::load(&paths.config()).map_err(ServeError::Config)?;
-    let policy_hold = policy::compile_hold(&cfg.policy.hold)
-        .map_err(|e| ServeError::Config(format!("policy.hold: {e}")))?;
+    let live = live::LiveConfig::new(paths.config(), live::Live::from_config(&cfg));
     let exe = std::env::current_exe()?;
     let store = Store::open(&paths.db())?;
     let stale = store.mark_all_idle()?;
@@ -221,7 +222,7 @@ pub async fn serve_in(
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
         answering: exchange::Answering::default(),
-        policy_hold,
+        live,
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
@@ -748,7 +749,8 @@ impl Daemon {
         };
         // A warm answerer's fleetos server outlives one ask: its hops come from the ask it answers.
         env.hops = p.hops.unwrap_or(0).max(self.warm.hops(&p.caller));
-        self.cfg
+        self.live
+            .get()
             .limits
             .check_hops(&env)
             .map_err(|e| RpcError::app("hop_limit", e.to_string()))?;
@@ -856,7 +858,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let n = counts.entry(thread).or_insert(0);
-        if *n >= self.cfg.limits.max_wakes_per_thread {
+        if *n >= self.live.get().limits.max_wakes_per_thread {
             return Err(RpcError::app(
                 "wake_limit",
                 format!("thread {thread} already woke {n} agents"),
@@ -1098,7 +1100,7 @@ impl Daemon {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.cfg.program(job.kind)))?;
-        let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
+        let wall = Duration::from_secs(u64::from(self.live.get().limits.wake_wall_s));
         let (out, first_output) = tokio::time::timeout(wall, stats::output_timed(child))
             .await
             .map_err(|_| format!("timed out after {}s", wall.as_secs()))?
@@ -1178,7 +1180,8 @@ impl Daemon {
             env.body.refs = exchange::checked_refs(p.refs, cwd.as_deref())?;
             env.data = exchange::data_arg(p.data);
             exchange::settle(&orig.envelope, &mut env);
-            self.cfg
+            self.live
+                .get()
                 .limits
                 .check_hops(&env)
                 .map_err(|e| RpcError::app("hop_limit", e.to_string()))?;

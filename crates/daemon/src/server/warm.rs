@@ -347,7 +347,7 @@ impl Daemon {
             .commands
             .send(Command::Prompt(wake_prompt(ask)))
             .map_err(|_| Failed::Warm("the process is gone".into()))?;
-        let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
+        let wall = Duration::from_secs(u64::from(self.live.get().limits.wake_wall_s));
         let deadline = Instant::now() + wall;
         loop {
             let next = tokio::select! {

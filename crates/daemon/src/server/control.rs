@@ -143,7 +143,8 @@ impl Workers {
                 "supervisor_limit",
                 format!(
                     "{supervisor} has {own} live workers, and max_workers_per_supervisor is \
-                     {}; kill one first",
+                     {}; kill one first, or raise [limits] max_workers_per_supervisor in \
+                     config.toml (it applies to the next spawn, no restart)",
                     limits.max_workers_per_supervisor
                 ),
             ));
@@ -152,7 +153,9 @@ impl Workers {
             return Err(refused(
                 "machine_limit",
                 format!(
-                    "this machine has {} live workers, and max_workers is {}; one must end first",
+                    "this machine has {} live workers, and max_workers is {}; one must end first, \
+                     or raise [limits] max_workers in config.toml (it applies to the next spawn, \
+                     no restart)",
                     supervisors.len(),
                     limits.max_workers
                 ),
@@ -335,7 +338,7 @@ fn approval_verdict(
             {
                 return Verdict::Ask(Some(why));
             }
-            if allow_tools.iter().any(|t| t == tool) {
+            if policy::tool_allowed(allow_tools, tool) {
                 return Verdict::Allow("allowed_tool".into());
             }
             Verdict::Allow("auto".into())
@@ -419,15 +422,24 @@ pub(super) struct SpawnParams {
 const NAME_WORDS: usize = 4;
 
 /// `add receipt function` as a worker name's part: lowercase words of letters and digits,
-/// joined by dashes. Refused when it has none, or more than [`NAME_WORDS`].
+/// joined by dashes. Words are what spaces split, so a ticket key or a name with dashes
+/// (`CPL-2579 drop ngmis-admin`) is one word each and keeps its dashes inside. Refused when it
+/// has no letters or digits, or more than [`NAME_WORDS`] words.
 pub(super) fn name_part(name: &str) -> Result<String, RpcError> {
     let words: Vec<String> = name
-        .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        .split_whitespace()
         .map(|w| {
-            w.chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect::<String>()
-                .to_ascii_lowercase()
+            // `-`, `_` and `.` inside a word become one dash; other characters are dropped.
+            let mut part = String::new();
+            for c in w.chars() {
+                if c.is_ascii_alphanumeric() {
+                    part.push(c.to_ascii_lowercase());
+                } else if matches!(c, '-' | '_' | '.') && !part.is_empty() && !part.ends_with('-')
+                {
+                    part.push('-');
+                }
+            }
+            part.trim_end_matches('-').to_owned()
         })
         .filter(|w| !w.is_empty())
         .collect();
@@ -438,7 +450,8 @@ pub(super) fn name_part(name: &str) -> Result<String, RpcError> {
     }
     if words.len() > NAME_WORDS {
         return Err(RpcError::invalid_params(format!(
-            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS}",
+            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS} (words are \
+             split by spaces)",
             words.len()
         )));
     }
@@ -1441,7 +1454,7 @@ impl Daemon {
         let mode = Mode {
             permissions: p
                 .permissions
-                .unwrap_or_else(|| self.cfg.policy.default.unwrap_or_default()),
+                .unwrap_or_else(|| self.live.get().default.unwrap_or_default()),
             hold: p.hold.unwrap_or(true),
         };
         let under = Under::Supervisor(p.caller);
@@ -1495,6 +1508,10 @@ impl Daemon {
             if !mcp.is_empty() {
                 notes.push(format!("[workers] mcp: {}", mcp.join("; ")));
             }
+        }
+        // A broken hold rule holds everything; the supervisor should know why, and tell its user.
+        for w in &self.live.get().warnings {
+            notes.push(format!("config.toml: {w}; tell your user"));
         }
         if !notes.is_empty() {
             out["note"] = json!(notes.join(" "));
@@ -1570,7 +1587,8 @@ impl Daemon {
         lineage: &[String],
         root: Option<&str>,
     ) -> Result<bool, RpcError> {
-        if !self.workers().reserve(name, lineage, &self.cfg.limits)? {
+        let limits = self.live.get().limits;
+        if !self.workers().reserve(name, lineage, &limits)? {
             return Ok(false);
         }
         // git runs outside the workers lock; the reservation keeps the name meanwhile.
@@ -1584,7 +1602,7 @@ impl Daemon {
     /// Where the budget's window starts and when it starts anew: the local midnights before
     /// and after now for a daily budget, neither for one of all time.
     fn budget_window(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
-        match self.cfg.limits.budget_window {
+        match self.live.get().limits.budget_window {
             BudgetWindow::Day => {
                 let start = (self.clock)().replace_time(time::Time::MIDNIGHT);
                 Some((start, start + time::Duration::days(1)))
@@ -1596,7 +1614,7 @@ impl Daemon {
     /// Refuse more work under `root` once its subtree is over `subtree_token_budget`. The
     /// subtrees below it are parts of its own, so none of them can be over while it is not.
     fn check_budget(&self, root: &str) -> Result<(), RpcError> {
-        let Some(budget) = self.cfg.limits.subtree_token_budget else {
+        let Some(budget) = self.live.get().limits.subtree_token_budget else {
             return Ok(());
         };
         let window = self.budget_window();
@@ -1627,7 +1645,8 @@ impl Daemon {
 
     /// The limits as enforced, and with a budget what each root supervisor's subtree has used.
     pub(super) fn limits(&self) -> RpcResult {
-        let limits = &self.cfg.limits;
+        let live = self.live.get();
+        let limits = &live.limits;
         let mut used = HashMap::new();
         let window = self.budget_window();
         let since = window.map(|(start, _)| start);
@@ -1653,6 +1672,7 @@ impl Daemon {
                 resets.format(&time::format_description::well_known::Rfc3339).ok()
             }),
             "subtree_tokens": used,
+            "config_warnings": live.warnings,
         }))
     }
 
@@ -2017,13 +2037,14 @@ impl Daemon {
                         read: allow.map_or(&[][..], |a| &a.read),
                         write: allow.map_or(&[][..], |a| &a.write),
                     };
+                    let live = self.live.get();
                     match approval_verdict(
                         mode,
                         std::path::Path::new(&cwd),
                         &tool,
                         &full,
-                        &self.policy_hold,
-                        &self.cfg.policy.allow_tools,
+                        &live.hold,
+                        &live.allow_tools,
                         extra,
                     ) {
                         Verdict::Allow(rule) => {
@@ -3529,6 +3550,12 @@ mod tests {
         assert_eq!(name_part("fix  the_login-bug!").ok().as_deref(), Some("fix-the-login-bug"));
         assert!(name_part("one two three four five").is_err());
         assert!(name_part(" -- ").is_err());
+        // Spaces split words; dashes inside a ticket key or a name do not.
+        assert_eq!(
+            name_part("CPL-2579 drop ngmis-admin").ok().as_deref(),
+            Some("cpl-2579-drop-ngmis-admin")
+        );
+        assert!(name_part("a b c d e-f").is_err());
     }
 
 
@@ -3635,6 +3662,13 @@ mod tests {
         let paths = Paths::new(home);
         let cfg = Config::load(&paths.config()).expect("default config");
         let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
+        let live = live::LiveConfig::new(
+            paths.config(),
+            live::Live {
+                hold: policy::Hold::default(),
+                ..live::Live::from_config(&cfg)
+            },
+        );
         Arc::new(Daemon {
             store: Mutex::new(Store::open_in_memory().expect("store")),
             notify: Notify::new(),
@@ -3650,7 +3684,7 @@ mod tests {
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),
-            policy_hold: policy::Hold::default(),
+            live,
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
@@ -4088,8 +4122,8 @@ mod tests {
         let runtime = idle_runtime();
         let _inside = runtime.enter();
         let home = tempfile::tempdir().expect("tempdir");
-        let (mut d, cwd) = spawning_daemon(home.path(), "true");
-        Arc::get_mut(&mut d).expect("sole owner").cfg.limits.max_workers = 1;
+        let (d, cwd) = spawning_daemon(home.path(), "true");
+        d.live.edit(|l| l.limits.max_workers = 1);
         // The first spawn is held in its worktree's hook: it has a name and no worker yet.
         let (reached, go) = (home.path().join("reached"), home.path().join("go"));
         let hook = format!(

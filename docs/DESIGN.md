@@ -1609,3 +1609,27 @@ nothing listens unless someone started it, and the daemon keeps its one unix soc
 - The page follows the MemoryOS and PlanOS layout (rail, stat cards, lists, drawer, light and
   dark) with its own colors: a harbor blue accent on cool slate grays. Amber still means it
   waits on you, red that something failed.
+
+### 16.23 Config a running daemon follows, and rules that fail closed (2026-12-09)
+
+Found by an agent running 9 workers on tickets (feedback of 2026-12-08).
+
+- **`[limits]` and `[policy]` are read again** on each spawn, approval request, wake and limits
+  read, whenever config.toml's modification time or size changed (`server/live.rs`). A raised
+  `max_workers_per_supervisor` applies to the next spawn without a restart that would end the
+  live workers. `max_concurrent_wakes` is the one limit read only at start. A file that no longer
+  parses keeps the last good settings, with a warning.
+- **A hold rule that does not compile holds every request** instead of stopping the daemon. A
+  daemon that would not start left agents with only "connection refused", which is worse than a
+  supervisor asked too often. The warning goes to the log and to `config_warnings` in the limits
+  read. The regex error says how to write the rule as `cmd:` or `mcp:`, since `*merge_pull_request*`
+  (an MCP tool) and `git push * main` (a command) were meant as globs. A bare regex with ` *` in
+  it compiles but repeats the space; it gets a warning that names the `cmd:` form.
+- **Why a daemon would not start reaches the caller.** `ensure_running` loads config.toml first
+  and returns its parse error, and when the daemon still does not answer, the lines it wrote to
+  the log while starting.
+- `[policy] allow_tools` takes globs (`mcp__memoryos__*`), so a brief that has every worker read
+  a MemoryOS page does not raise one approval per worker.
+- A worker's name counts words split by spaces only: `CPL-2579 drop ngmis-admin` is 3 words and
+  names `claude.cpl-2579-drop-ngmis-admin`.
+- The limit refusals name the config key to raise.

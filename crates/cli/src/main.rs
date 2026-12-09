@@ -114,6 +114,12 @@ enum Cmd {
         limit: u32,
     },
     /// Start a worker you supervise from the CLI (as `human`, or in a worker's shell as it).
+    ///
+    /// Kinds listed in config.toml `[workers] terminal` (for example claude) run as terminal
+    /// workers: the agent's real interactive TUI, in a terminal fleetosd holds. A pane showing it
+    /// opens beside yours in Rex or tmux, and `fleetos attach <worker>` joins it from any
+    /// terminal (Ctrl-] detaches). It is still supervised: its tasks, approvals and end reach
+    /// its supervisor. Other kinds run headless and show only in `fleetos console`.
     Spawn {
         #[arg(long)]
         kind: AgentKind,
@@ -150,8 +156,8 @@ enum Cmd {
         /// Do not open a pane that shows a terminal worker (one opens in Rex or tmux).
         #[arg(long)]
         no_pane: bool,
-        /// What it is for, in at most 4 words: "add receipt function" names it
-        /// claude.add-receipt-function.
+        /// What it is for, in at most 4 words split by spaces: "add receipt function" names it
+        /// claude.add-receipt-function, "CPL-2579 drop ngmis-admin" claude.cpl-2579-drop-ngmis-admin.
         #[arg(long)]
         name: Option<String>,
     },
@@ -630,11 +636,17 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
-        Cmd::Status { host } => print(
-            Client::new(paths)
-                .call("status", json!({ "host": host }))
-                .await,
-        ),
+        Cmd::Status { host } => {
+            let client = Client::new(paths);
+            if host.is_none()
+                && let Ok(limits) = client.call("limits", json!({})).await
+            {
+                for w in limits["config_warnings"].as_array().into_iter().flatten() {
+                    eprintln!("fleetos: warning: {}", w.as_str().unwrap_or_default());
+                }
+            }
+            print(client.call("status", json!({ "host": host })).await)
+        }
         Cmd::Tasks { limit, host } => print(
             Client::new(paths)
                 .call("tasks", json!({ "limit": limit, "host": host }))

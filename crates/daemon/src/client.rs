@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::config::{Config, DaemonConfig};
+use crate::config::Config;
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 
@@ -25,6 +25,9 @@ pub enum ClientError {
     Rpc(#[from] RpcError),
     #[error("bad response from fleetosd: {0}")]
     Protocol(String),
+    /// fleetosd is not running and would not start; carries why, from the config or its log.
+    #[error("fleetosd cannot start: {0}")]
+    Start(String),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -153,13 +156,16 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
         return Ok(());
     }
     paths.ensure_home()?;
+    // A config the daemon cannot read stops it at once; say so here, where the caller (an
+    // agent's MCP call) sees it, instead of a refused connection with the reason in the log.
     let idle_exit_s = Config::load(&paths.config())
         .map(|c| c.daemon.idle_exit_s)
-        .unwrap_or_else(|_| DaemonConfig::default().idle_exit_s);
+        .map_err(ClientError::Start)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(paths.log())?;
+    let log_from = log.metadata().map(|m| m.len()).unwrap_or(0);
     {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(exe);
@@ -190,5 +196,15 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| ClientError::Protocol("fleetosd did not start".into())))
+    // What the daemon wrote while it tried tells more than the refused connection.
+    let said = std::fs::read(paths.log())
+        .ok()
+        .and_then(|b| b.get(usize::try_from(log_from).ok()?..).map(<[u8]>::to_vec))
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Err(match (said, last) {
+        (Some(said), _) => ClientError::Start(format!("{said} (from {})", paths.log().display())),
+        (None, Some(e)) => e,
+        (None, None) => ClientError::Protocol("fleetosd did not start".into()),
+    })
 }
