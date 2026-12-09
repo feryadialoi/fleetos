@@ -38,8 +38,9 @@ pub(super) async fn run(
     cwd: &str,
     limit: Duration,
     log: &Path,
+    delegated: &super::identity::Delegated,
 ) -> Report {
-    match start_and_wait(worker, command, cwd, limit, log).await {
+    match start_and_wait(worker, command, cwd, limit, log, delegated).await {
         Ok(report) => report,
         Err(e) => Report {
             passed: false,
@@ -55,6 +56,7 @@ async fn start_and_wait(
     cwd: &str,
     limit: Duration,
     log: &Path,
+    delegated: &super::identity::Delegated,
 ) -> std::io::Result<Report> {
     let write = File::options().create(true).append(true).open(log)?;
     let mut read = File::open(log)?;
@@ -75,6 +77,8 @@ async fn start_and_wait(
         .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
+    // fleetosd runs it, but for the worker: the `fleetos` CLI in it is the worker.
+    let _as_worker = delegated.hold(child.id(), worker);
     let group = child.id().map(Group);
     let status = tokio::time::timeout(limit, child.wait()).await;
     drop(group);
@@ -120,7 +124,7 @@ mod tests {
         let cwd = dir.path().display().to_string();
         let log = dir.path().join("log");
         let limit = Duration::from_secs(limit_s);
-        let report = run("claude.p.w1", command, &cwd, limit, &log).await;
+        let report = run("claude.p.w1", command, &cwd, limit, &log, &Default::default()).await;
         assert!(!log.exists(), "the scratch file is gone");
         (report, dir)
     }
@@ -179,12 +183,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cwd = dir.path().display().to_string();
         let log = dir.path().join("log");
+        let delegated = Default::default();
         let running = run(
             "claude.p.w1",
             "(sleep 2; touch late) & sleep 30",
             &cwd,
             Duration::from_secs(60),
             &log,
+            &delegated,
         );
         let _ = tokio::time::timeout(Duration::from_millis(500), running).await;
         tokio::time::sleep(Duration::from_secs(2)).await;

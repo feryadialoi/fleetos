@@ -53,6 +53,8 @@ pub(super) struct WorkerSlot {
     background_waits: u64,
     /// A terminal worker's PTY, which `fleetos attach` joins.
     pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
+    /// Its process, which leads its own process group: what runs under it acts as it.
+    pub(super) pid: Option<u32>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -416,6 +418,9 @@ pub(super) struct SpawnParams {
     /// What it is for, in at most 4 words: it is named `<kind>.<words-joined-by-dashes>`
     /// instead of `<kind>.<project>.w<n>`.
     name: Option<String>,
+    /// Spawn it under this local worker or live agent session instead of the caller. Only the
+    /// human may (DESIGN.md section 16.24).
+    supervisor: Option<String>,
 }
 
 /// The longest name a spawn may give, in words.
@@ -1078,6 +1083,7 @@ fn create_worktree(
     worker: &str,
     spawner: Option<&str>,
     base: Option<&str>,
+    delegated: &identity::Delegated,
 ) -> Result<(String, String), RpcError> {
     let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
@@ -1100,14 +1106,21 @@ fn create_worktree(
     if let Some(spawner) = spawner {
         git.env("FLEETOS_WORKER", spawner).env("FLEETOS_MANAGED", "1");
     }
-    let output = git
-        .output()
-        .map_err(|e| {
-            RpcError::app(
-                "worktree_failed",
-                format!("cannot run git worktree add: {e}"),
-            )
-        })?;
+    let cannot = |e: std::io::Error| {
+        RpcError::app(
+            "worktree_failed",
+            format!("cannot run git worktree add: {e}"),
+        )
+    };
+    let child = git
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(cannot)?;
+    // Its hooks run for the spawner: the `fleetos` CLI in them is that worker.
+    let _as_spawner = spawner.map(|s| delegated.hold(Some(child.id()), s));
+    let output = child.wait_with_output().map_err(cannot)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let message = if stderr.is_empty() {
@@ -1121,6 +1134,13 @@ fn create_worktree(
 }
 
 impl Daemon {
+    /// Whether `name` supervises `worker`, directly or from higher up.
+    pub(super) fn is_above(&self, name: &str, worker: &str) -> bool {
+        self.workers()
+            .get(worker)
+            .is_some_and(|w| w.lineage.iter().any(|a| a == name))
+    }
+
     pub(super) fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1419,6 +1439,23 @@ impl Daemon {
 
     pub(super) fn spawn_worker(self: &Arc<Self>, p: SpawnParams) -> RpcResult {
         let me = self.actor(&p.caller)?;
+        let supervisor = match p.supervisor.as_deref().filter(|s| *s != p.caller) {
+            None => p.caller.clone(),
+            Some(_) if p.caller != HUMAN => {
+                return Err(refused(
+                    "supervisor_not_yours",
+                    format!(
+                        "{} may spawn only under itself; only the human, from their own \
+                         terminal, spawns under another supervisor",
+                        p.caller
+                    ),
+                ));
+            }
+            Some(s) => {
+                self.check_local_caller(s)?;
+                s.to_owned()
+            }
+        };
         let cwd = p
             .cwd
             .clone()
@@ -1457,7 +1494,7 @@ impl Daemon {
                 .unwrap_or_else(|| self.live.get().default.unwrap_or_default()),
             hold: p.hold.unwrap_or(true),
         };
-        let under = Under::Supervisor(p.caller);
+        let under = Under::Supervisor(supervisor);
         let base = p.base.filter(|b| !b.trim().is_empty());
         if base.is_some() && !p.worktree {
             return Err(RpcError::invalid_params("base goes with worktree: true"));
@@ -1689,7 +1726,7 @@ impl Daemon {
             // git can fail after making both, as when the repository's checkout hook does.
             // Neither was there when the name was reserved, so what is there now is ours.
             let spawner = Some(row.supervisor.as_str()).filter(|s| self.is_worker(s));
-            let (path, branch) = create_worktree(root, &row.name, spawner, base).inspect_err(|_| {
+            let (path, branch) = create_worktree(root, &row.name, spawner, base, &self.delegated).inspect_err(|_| {
                 if !worktree_free(root, &row.name) {
                     remove_worktree(root, &row.name);
                 }
@@ -1908,6 +1945,7 @@ impl Daemon {
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
                 terminal: handle.terminal,
+                pid: handle.pgid,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2336,7 +2374,7 @@ impl Daemon {
         let log = self.home.join(format!("check-{task}.log"));
         tokio::spawn(async move {
             let report = tokio::select! {
-                report = check::run(&worker, &command, &cwd, limit, &log) => Some(report),
+                report = check::run(&worker, &command, &cwd, limit, &log, &d.delegated) => Some(report),
                 signal = cancelled => match signal {
                     Ok(()) => None,
                     // The worker exited, which has already failed the task.
@@ -3685,6 +3723,7 @@ mod tests {
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),
             live,
+            delegated: identity::Delegated::default(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
@@ -3808,6 +3847,7 @@ mod tests {
             steps: steps::StepGuard::default(),
             background_waits: 0,
             terminal: None,
+            pid: None,
         }
     }
 

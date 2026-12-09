@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod check;
 mod control;
 mod exchange;
+mod identity;
 mod live;
 mod mesh;
 mod nudge;
@@ -81,6 +82,8 @@ struct Daemon {
     /// `[limits]` and `[policy]`, read again when config.toml changes (DESIGN.md section 16.23).
     /// Read them here, not from `cfg`.
     live: live::LiveConfig,
+    /// Processes run on a worker's behalf, which act as it (DESIGN.md section 16.24).
+    delegated: identity::Delegated,
     /// Open client connections on the unix socket.
     connections: AtomicUsize,
     /// Incremented whenever new activity starts so short bursts still reset the idle timer.
@@ -223,6 +226,7 @@ pub async fn serve_in(
         expired: exchange::Expired::default(),
         answering: exchange::Answering::default(),
         live,
+        delegated: identity::Delegated::default(),
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
@@ -473,16 +477,28 @@ impl Daemon {
     }
 
     async fn connection(self: Arc<Self>, stream: UnixStream) -> std::io::Result<()> {
+        let peer = stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok());
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
         let mut registered: Option<String> = None;
+        // Who the peer process is, worked out on its first request that needs it.
+        let mut caller: Option<identity::Caller> = None;
         while let Some(line) = lines.next_line().await? {
             if line.trim().is_empty() {
                 continue;
             }
-            let resp = match serde_json::from_str::<Request>(&line) {
+            let parsed = serde_json::from_str::<Request>(&line).map(|mut req| {
+                let checked = self.check_identity(&mut caller, peer, &mut req);
+                (req, checked)
+            });
+            let resp = match parsed {
+                Ok((req, Err(e))) => response(req.id, Err(e)),
                 // From a good answer on, the connection carries a terminal worker's PTY.
-                Ok(req) if req.method == "attach" => {
+                Ok((req, Ok(()))) if req.method == "attach" => {
                     let id = req.id.clone();
                     match self.attach_target(req.params) {
                         Ok((term, p)) => {
@@ -495,7 +511,7 @@ impl Daemon {
                         Err(e) => response(id, Err(e)),
                     }
                 }
-                Ok(req) => {
+                Ok((req, Ok(()))) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
                     if let Err(refusal) = &out {

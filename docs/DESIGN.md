@@ -1633,3 +1633,35 @@ Found by an agent running 9 workers on tickets (feedback of 2026-12-08).
 - A worker's name counts words split by spaces only: `CPL-2579 drop ngmis-admin` is 3 words and
   names `claude.cpl-2579-drop-ngmis-admin`.
 - The limit refusals name the config key to raise.
+
+### 16.24 A caller is known by its process (2026-12-09)
+
+The `fleetos` CLI named its caller from `FLEETOS_WORKER`, so any process could act as any
+endpoint: `env -u FLEETOS_WORKER fleetos approve ...` in a worker's shell acted as `human`, and
+the variable set to an agent's name spawned workers under that agent (feedback of 2026-12-08).
+
+fleetosd now reads the peer's pid from the socket (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID` on
+macOS) and walks its ancestry once per connection, for a request that carries `as` or is
+`register`, `attach`, `pair` or `unpair` (`server/identity.rs`):
+
+- Under a worker's process, or in its process group, the caller is that worker, whatever it
+  claims. So is a process fleetosd runs for a worker: a task's check, and `git worktree add`
+  with its hooks for a worker's spawn.
+- Else, under an agent session whose `fleetos mcp` registered (its parent is the agent), the
+  caller is that session. It may claim another endpoint registered under the same agent, never
+  `human`. A plain `fleetos spawn` in an agent's shell so puts the worker under the agent, which
+  is what the agent in the feedback wanted.
+- Else (a terminal, a script, `[notify]`) the claim stands: that is the person.
+
+The walk stops at fleetosd, whose own parents (the session that started it) say nothing of its
+children. A refused claim is `not_this_caller`. A worker also cannot register another name or
+pair hosts, and a worker or agent session cannot join a terminal it is not above. `register` keeps the sent ancestry only when it
+starts with the peer's pid.
+
+`fleetos spawn --supervisor <name>` (human only, local) puts a new worker under a worker or a
+live agent session, so a CLI spawn can join an agent's tree.
+
+Limits: everything runs as one user, so this stops acting as someone else by accident or by an
+environment variable. It is no sandbox: a process that leaves its tree on purpose (`setsid` and
+a double fork) is seen as the person. An agent session may still register an endpoint under a
+worker's name; it is attended, and the guarantee is for workers.

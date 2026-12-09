@@ -198,6 +198,13 @@ workers `<worker>@<host>`, and pass `host` to `fleetos_watch`, `fleetos_result`,
 `fleetos_cancel` and `fleetos_status`. `control_not_allowed` means that machine has not opted in:
 tell your user.
 
+**Who the `fleetos` CLI acts as.** fleetosd knows a caller by its process. `fleetos` run from
+your own shell acts as you: a `fleetos spawn` there is your worker, mails you and counts
+against your limits, and you cannot act as `human` or as another endpoint from it. Only your
+user, from their own terminal or the console, acts as `human`, and only they may
+`fleetos spawn --supervisor <name>` to put a worker under someone else. So when your user
+approves something through you, it is still your approval: say so to whoever asked.
+
 ## If you are a worker
 
 Your provider and model are in `FLEETOS_PROVIDER` and `FLEETOS_MODEL`. `fleetos remark` prints

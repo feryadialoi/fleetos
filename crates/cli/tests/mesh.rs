@@ -481,7 +481,9 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
     std::fs::create_dir_all(&own).expect("cwd");
     std::fs::create_dir_all(&theirs).expect("cwd");
     let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
-    let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
+    // Under a shell of its own, so this test's process is no agent session on vps: its
+    // `fleetos spawn` below is the human's, not pi.q.1's.
+    let mut b = Mcp::start_under_shell(&b_home, "pi", "q", dir.path());
     let local = fleetos(
         &b_home,
         &[

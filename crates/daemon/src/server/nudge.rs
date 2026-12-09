@@ -175,6 +175,21 @@ impl NudgeState {
         lock(&self.lineage).insert(name.to_owned(), (n, pids));
     }
 
+    /// Each registered agent's pid (the parent of its `fleetos mcp`) with the endpoints under
+    /// it, the latest registration first.
+    pub(super) fn agents(&self) -> std::collections::HashMap<u32, Vec<String>> {
+        let map = lock(&self.lineage);
+        let mut eps: Vec<_> = map.iter().collect();
+        eps.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        let mut out: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+        for (name, (_, pids)) in eps {
+            if let Some(agent) = pids.get(lineage::MCP_LEVEL) {
+                out.entry(*agent).or_default().push(name.clone());
+            }
+        }
+        out
+    }
+
     /// The endpoint went away: forget it and end its watch.
     pub(super) fn disconnected(&self, name: &str) {
         lock(&self.lineage).remove(name);

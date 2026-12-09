@@ -683,6 +683,51 @@ fn top_nests_workers_under_their_supervisors_and_counts_their_tokens() {
     assert!(at(&format!("   ├─   {helper}")) < at(&format!("   └─   {second}")), "{frame}");
 }
 
+/// fleetosd knows a caller by its process, not by `FLEETOS_WORKER` (DESIGN.md section 16.24).
+#[test]
+fn a_caller_is_the_worker_or_agent_session_its_process_runs_in() {
+    let d = Daemon::start("max_depth = 2\n");
+    let fleetos = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &d.home)
+            .env_remove("FLEETOS_WORKER")
+            .current_dir(&d.cwd)
+            .output()
+            .expect("run fleetos");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let lead = d.spawn("human");
+    let other = d.spawn("human");
+
+    // From the person's terminal, a spawn may go under another supervisor.
+    let (ok, out) = fleetos(&["spawn", "--kind", "pi", "--no-pane", "--supervisor", &lead]);
+    assert!(ok, "{out}");
+    let placed = name_of(&serde_json::from_str::<Value>(&out).expect("json")["name"]);
+    assert_eq!(d.status(&placed)["supervisor"], json!(lead));
+
+    // In a worker's shell, unsetting the variable does not make it the human: the spawn is
+    // its own child, and another worker's name is refused.
+    let spawned = d.shell_json(&lead, "env -u FLEETOS_WORKER fleetos spawn --kind pi --no-pane");
+    let child = name_of(&spawned["name"]);
+    assert_eq!(d.status(&child)["supervisor"], json!(lead));
+    let said = d.shell_refused(&lead, &format!("FLEETOS_WORKER={other} fleetos kill {other}"));
+    assert!(said.contains(&format!("inside worker {lead}")), "{said}");
+    let said = d.shell_refused(&lead, &format!("fleetos spawn --kind pi --supervisor {other}"));
+    assert!(said.contains("supervisor_not_yours"), "{said}");
+    assert_eq!(d.status(&other)["state"], json!("idle"));
+
+    // Under an agent session, a plain `fleetos spawn` is that session's.
+    let mut session = Mcp::start(&d.home, "claude", "home", &d.cwd);
+    let me = name_of(&session.tool("fleetos_whoami", json!({}))["name"]);
+    let (ok, out) = fleetos(&["spawn", "--kind", "pi", "--no-pane"]);
+    assert!(ok, "{out}");
+    let theirs = name_of(&serde_json::from_str::<Value>(&out).expect("json")["name"]);
+    assert_eq!(d.status(&theirs)["supervisor"], json!(me));
+}
+
 #[test]
 fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let d = Daemon::start("max_depth = 2\n");
