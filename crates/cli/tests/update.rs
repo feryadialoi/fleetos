@@ -281,3 +281,135 @@ fn update_exits_nonzero_and_keeps_daemon_when_install_fails() {
     rt.block_on(client.call("ping", json!(null)))
         .expect("daemon should still answer ping");
 }
+
+/// A claude-protocol worker whose first turn ends only once `@RELEASE@` exists.
+const HELD_WORKER: &str = r#"#!/bin/sh
+read -r init || exit 0
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
+read -r prompt || exit 0
+while [ ! -f "@RELEASE@" ]; do sleep 0.1; done
+printf '%s\n' '{"type":"result","is_error":false,"result":"done"}'
+while read -r _line; do
+    :
+done
+"#;
+
+/// `fleetos restart` refuses while a worker is busy, and with `--when-idle` restarts at the
+/// moment its task ends (DESIGN.md section 16.27).
+#[test]
+fn restart_waits_for_a_busy_worker_with_when_idle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    let cwd = dir.path().join("proj");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let _guard = DaemonGuard::new(&home);
+    let release = dir.path().join("release");
+    let worker_script = dir.path().join("worker.sh");
+    write_script(
+        &worker_script,
+        &HELD_WORKER.replace("@RELEASE@", &release.display().to_string()),
+    );
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n\n[programs]\nclaude = \"{}\"\n",
+            worker_script.display()
+        ),
+    )
+    .expect("write config");
+
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    rt.block_on(fleetos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths);
+    let pid_before = read_pid(&home);
+    let spawned = rt
+        .block_on(client.call(
+            "spawn",
+            json!({ "as": "human", "kind": "claude", "cwd": cwd }),
+        ))
+        .expect("spawn worker");
+    let worker = spawned["name"].as_str().expect("worker name").to_owned();
+    rt.block_on(client.call(
+        "dispatch",
+        json!({ "as": "human", "worker": worker, "prompt": "hold on" }),
+    ))
+    .expect("dispatch task");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rt
+        .block_on(client.call("status", json!({ "worker": worker })))
+        .expect("status")[0]["state"]
+        != json!("busy")
+    {
+        assert!(Instant::now() < deadline, "worker did not get busy");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let restart = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .arg("restart")
+            .args(args)
+            .env("FLEETOS_HOME", &home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run fleetos restart")
+    };
+    let refused = restart(&[]).wait_with_output().expect("restart output");
+    assert!(!refused.status.success(), "a busy worker must refuse a restart");
+    let text = String::from_utf8_lossy(&refused.stdout);
+    assert!(text.contains(&worker) && text.contains("--when-idle"), "{text}");
+    assert_eq!(read_pid(&home), pid_before);
+
+    let mut waiting = restart(&["--when-idle"]);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(waiting.try_wait().expect("try_wait").is_none(), "it restarted while busy");
+    assert_eq!(read_pid(&home), pid_before);
+
+    std::fs::write(&release, "").expect("release the worker");
+    let out = waiting.wait_with_output().expect("restart output");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text} {}", String::from_utf8_lossy(&out.stderr));
+    let pid_after = read_pid(&home);
+    assert_ne!(pid_before, pid_after);
+    assert!(text.contains("waiting until no worker is busy"), "{text}");
+    assert!(
+        text.contains(&format!("fleetos restarted; daemon restarted (pid {pid_before} -> {pid_after})")),
+        "{text}"
+    );
+    rt.block_on(client.call("kill", json!({ "as": "human", "worker": worker })))
+        .expect("kill worker");
+}
+
+/// `fleetos config check` names a parse error and a hold rule that holds everything, and
+/// passes a good file (DESIGN.md section 16.27).
+#[test]
+fn config_check_reports_what_fleetosd_would() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let check = |body: &str| {
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, body).expect("write config");
+        Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(["config", "check"])
+            .arg(&file)
+            .env("FLEETOS_HOME", dir.path())
+            .output()
+            .expect("run fleetos config check")
+    };
+    let good = check("[policy]\nhold = [\"cmd:git push*\"]\n");
+    assert!(good.status.success(), "{}", String::from_utf8_lossy(&good.stderr));
+    assert!(String::from_utf8_lossy(&good.stdout).starts_with("ok: "));
+
+    let glob = check("[policy]\nhold = [\"*rm -rf*\"]\n");
+    assert!(!glob.status.success());
+    let text = String::from_utf8_lossy(&glob.stderr);
+    assert!(text.contains("warning:") && text.contains("cmd:"), "{text}");
+
+    let broken = check("[limits]\nmax_workers_per_supervisor = \"many\"\n");
+    assert!(!broken.status.success());
+    let text = String::from_utf8_lossy(&broken.stderr);
+    assert!(text.contains("max_workers_per_supervisor"), "{text}");
+}

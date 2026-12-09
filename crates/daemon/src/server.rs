@@ -151,6 +151,13 @@ fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
 /// Run fleetosd until the process ends. Holds an exclusive lock so only one daemon serves a home.
 /// When `idle_exit` is `Some` and non-zero, exits cleanly after that duration with no client
 /// connections, no live workers, and no running wakes.
+/// `fleetos config check`: the error fleetosd would refuse `path` with, or the warnings it
+/// would give, such as a hold rule that does not compile and so holds everything.
+pub fn check_config(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let cfg = Config::load(path)?;
+    Ok(live::Live::from_config(&cfg).warnings)
+}
+
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
     serve_in(time::UtcOffset::UTC, paths, idle_exit).await
 }

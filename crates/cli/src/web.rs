@@ -223,6 +223,7 @@ fn row_json(r: &Row) -> Value {
             "class": format!("{:?}", w.standing).to_lowercase(),
             "since": w.since, "title": w.title, "note": w.note, "terminal": w.terminal,
             "task": w.task, "approval": w.approval, "tokens": w.tokens,
+            "peer": w.standing == view::Standing::Peer,
         }),
     }
 }

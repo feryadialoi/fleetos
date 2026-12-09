@@ -108,10 +108,10 @@ you spawn anything. A plan that puts every worker on the top model is the mistak
 
 A worker is a persistent agent you drive across several tasks.
 
-**When your user wants a real interactive session**, spawn a worker anyway: a kind listed in
-config.toml `[workers] terminal` (claude, usually) runs its real interactive TUI, in a pane
-beside yours in Rex or tmux, and `fleetos attach <worker>` joins it from any terminal. Tell
-your user that. It stays supervised: its approvals and end mail you. A session you start
+**When your user wants a real interactive session**, spawn a worker anyway, with
+`interactive: true` (claude or agy): it runs its real interactive TUI whatever config.toml
+`[workers] terminal` says, in a pane beside yours in Rex or tmux, and `fleetos attach <worker>`
+joins it from any terminal. Tell your user that. It stays supervised: its approvals and end mail you. A session you start
 yourself outside FleetOS (`claude "<brief>"` in a new tab) is only a peer: you cannot watch,
 steer, cancel or kill it, and nothing tells you when it ends.
 
@@ -159,7 +159,9 @@ always applies the hold rules. A hold rule is `cmd:<glob>` for a shell command
 (`cmd:git push * main`), `mcp:<server-glob>:<tool-glob>` for an MCP tool
 (`mcp:*:*merge_pull_request*`), or else a regex. `[policy] allow_tools` takes exact names or
 globs (`mcp__memoryos__*`). fleetosd reads `[limits]` and `[policy]` again on each spawn and
-approval request, so a raised limit needs no restart. `bypass` runs the worker unattended, so
+approval request, so a raised limit needs no restart. Other sections apply after
+`fleetos restart --when-idle`, which waits until no worker is busy; `fleetos config check`
+shows what fleetosd would refuse or warn about first. `bypass` runs the worker unattended, so
 use it only when your user asked for it; never pick it to save approvals. `fleetos_dispatch` takes
 `policy` (`worktree`, `auto` or `ask`) and `hold` for one task, over the worker's own.
 

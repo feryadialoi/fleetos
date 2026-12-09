@@ -844,6 +844,30 @@ fn an_agent_asks_the_human_and_only_the_human_answers() {
     assert!(!open.to_string().contains(&request), "{open}");
 }
 
+/// `interactive` runs a claude worker's real TUI without config `[workers] terminal`
+/// (DESIGN.md section 16.27).
+#[test]
+fn an_interactive_spawn_runs_in_a_terminal_whatever_the_config_says() {
+    let d = Daemon::start("");
+    let (reason, message) = d.refused(
+        "spawn",
+        json!({ "as": "human", "kind": "pi", "cwd": d.cwd, "interactive": true }),
+    );
+    assert_eq!(reason, "", "{message}");
+    assert!(message.contains("only claude and agy"), "{message}");
+
+    let headless = d.spawn_kind("human", "claude");
+    assert_ne!(d.status(&headless)["terminal"], json!(true));
+    let spawned = d.call(
+        "spawn",
+        json!({ "as": "human", "kind": "claude", "cwd": d.cwd, "interactive": true }),
+    );
+    let tui = name_of(&spawned["name"]);
+    assert_eq!(spawned["terminal"], json!(true), "{spawned}");
+    assert_eq!(d.status(&tui)["terminal"], json!(true));
+    d.kill(&tui);
+}
+
 #[test]
 fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let d = Daemon::start("max_depth = 2\n");

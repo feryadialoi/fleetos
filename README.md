@@ -292,6 +292,9 @@ fleetos approve <request_id> --allow                       # or --deny --note "w
 fleetos handover <task> --to claude --kill-old
 fleetos spawn --kind claude --supervisor claude.myproject.1   # put it under an agent session
 fleetos adopt pi.myproject.w1 --to claude.myproject.1      # move a running worker under another supervisor
+fleetos spawn --kind claude --interactive                  # its real TUI this once, whatever [workers] terminal says
+fleetos config check                                       # what fleetosd would refuse or warn about in config.toml
+fleetos restart --when-idle                                # reread all of config.toml once no worker is busy
 fleetos status
 fleetos stats --since 24h                                  # how fast and how costly: see below
 fleetos prune --older-than 1d                              # forget exited workers; stats stay
@@ -327,6 +330,9 @@ fleetos spawn --kind claude          # in Rex or tmux, a pane opens beside you s
 fleetos attach claude.myproject.w1   # join it from any terminal; Ctrl-] leaves, it goes on
 fleetos screen claude.myproject.w1   # the screen as text, for a script or an agent
 ```
+
+`--interactive` (MCP `interactive: true`) runs one claude or agy worker this way without the
+config, and `--headless` runs one headless when the config lists its kind.
 
 A spawn from Rex or tmux opens a pane running `fleetos attach` (`--no-pane`, or `pane: false`
 for the MCP tool, skips it). The pane is only a view: closing it leaves the worker running,

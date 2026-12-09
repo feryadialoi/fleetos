@@ -110,9 +110,10 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
                 .await
                 .unwrap_or(Value::Null),
         ),
+        peers: Vec::new(),
     };
-    let peers = client.call("peers", json!({})).await.unwrap_or(Value::Null);
-    for p in peers.as_array().into_iter().flatten() {
+    fleet.peers = list(client.call("peers", json!({})).await.unwrap_or(Value::Null));
+    for p in &fleet.peers {
         if let (Some(name), Some(model)) = (p["name"].as_str(), p["model"].as_str()) {
             fleet.models.insert(name.to_owned(), model.to_owned());
         }
@@ -138,6 +139,11 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
         }
     }
     Ok(fleet)
+}
+
+/// What the console says when a live peer is picked: it is no worker to act on.
+fn peer_note(name: &str) -> String {
+    format!("{name} is an agent session FleetOS did not start: no actions here; an agent reaches it with fleetos_ask")
 }
 
 /// Run top, or with `once` print one frame without color and exit. `focus` keeps one
@@ -636,7 +642,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                 .find(|w| Some(&w.name) == sel_worker.as_ref())
                                 .cloned();
                             let Some(w) = current else { continue };
-                            if w.name.contains('@') {
+                            if w.standing == view::Standing::Peer {
+                                message = peer_note(&w.name);
+                            } else if w.name.contains('@') {
                                 message = format!("{} is on another host: attach there", w.name);
                             } else if !w.terminal {
                                 let kind = w.what.split(' ').next().unwrap_or("claude");
@@ -670,6 +678,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                 match (c, current) {
                                     ('n', _) => form = Some(Form::spawn(&cwd)),
                                     (_, None) => message = "no worker here: n starts one".into(),
+                                    (_, Some(w)) if w.standing == view::Standing::Peer => {
+                                        message = peer_note(&w.name)
+                                    }
                                     ('t', Some(w)) => form = Some(Form::dispatch(&w.name)),
                                     ('s', Some(w)) => match &w.task {
                                         Some(task) => form = Some(Form::steer(&w.name, task)),

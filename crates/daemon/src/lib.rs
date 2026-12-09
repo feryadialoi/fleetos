@@ -17,4 +17,4 @@ pub use client::{Client, Presence, ensure_running};
 pub use config::Config;
 pub use paths::Paths;
 pub use rpc::RpcError;
-pub use server::{Subject, serve, serve_in, subject};
+pub use server::{Subject, check_config, serve, serve_in, subject};

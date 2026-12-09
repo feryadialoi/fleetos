@@ -422,6 +422,9 @@ pub(super) struct SpawnParams {
     /// Spawn it under this local worker or live agent session instead of the caller. Only the
     /// human may (DESIGN.md section 16.24).
     supervisor: Option<String>,
+    /// Run its real TUI in a terminal (true) or headless (false), whatever config
+    /// `[workers] terminal` says. claude and agy only (DESIGN.md section 16.27).
+    interactive: Option<bool>,
 }
 
 /// The longest name a spawn may give, in words.
@@ -1484,6 +1487,12 @@ impl Daemon {
             )));
         }
         let named = p.name.as_deref().map(name_part).transpose()?;
+        if p.interactive == Some(true) && !matches!(p.kind, AgentKind::Claude | AgentKind::Agy) {
+            return Err(RpcError::invalid_params(format!(
+                "interactive: only claude and agy run their real TUI as a worker, not {}",
+                p.kind
+            )));
+        }
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model,
@@ -1521,7 +1530,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
@@ -1585,6 +1594,7 @@ impl Daemon {
         base: Option<String>,
         mode: Mode,
         named: Option<String>,
+        terminal: Option<bool>,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1620,6 +1630,7 @@ impl Daemon {
             effort: model.effort.clone(),
             permissions: mode.permissions,
             hold: mode.hold,
+            terminal,
             supervisor,
             lineage,
             session: None,
@@ -1900,7 +1911,9 @@ impl Daemon {
             }),
         };
         let in_terminal = matches!(row.kind, AgentKind::Claude | AgentKind::Agy)
-            && self.cfg.workers.terminal.contains(&row.kind);
+            && row
+                .terminal
+                .unwrap_or_else(|| self.cfg.workers.terminal.contains(&row.kind));
         let started = if in_terminal {
             fleetos_workers::terminal::spawn(&spec, &self.exe, &self.home)
         } else {
@@ -2470,7 +2483,7 @@ impl Daemon {
     /// under its supervisor, so the next task starts a new session there. Returns the new
     /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
     fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
-        let (kind, cwd, choice, lineage, mode) = {
+        let (kind, cwd, choice, lineage, mode, terminal) = {
             let workers = self.workers();
             let w = workers
                 .get(old)
@@ -2494,8 +2507,10 @@ impl Daemon {
                 w.choice.clone(),
                 w.lineage.clone(),
                 w.info.mode(),
+                w.info.terminal,
             )
         };
+        // A fresh session runs as the old one did: in a terminal or headless.
         let info = self.start_worker(
             kind,
             cwd,
@@ -2505,6 +2520,7 @@ impl Daemon {
             None,
             mode,
             None,
+            Some(terminal),
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -3442,7 +3458,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -3962,6 +3978,7 @@ mod tests {
             None,
             Mode::default(),
             None,
+            None,
         )
             .map(|w| w.name)
     }
@@ -4448,6 +4465,7 @@ mod tests {
             effort: None,
             permissions: Permissions::default(),
             hold: true,
+            terminal: None,
             supervisor: supervisor.into(),
             lineage: lineage.iter().map(|s| s.to_string()).collect(),
             session: None,

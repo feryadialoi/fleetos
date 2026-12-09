@@ -1704,3 +1704,26 @@ user (feedback of 2026-12-08). It was right, and FleetOS had no channel it could
   `{ "mail": "human_answer", "request_id", "allow" }` and the note. Events
   `approval_requested` and `approval_answered` record both ends under the asker's name.
 - Open requests are kept in memory: a daemon restart drops them, and the agent asks again.
+
+### 16.27 The rest of the feedback of 2026-12-08 (2026-12-09)
+
+Four gaps the same report named, after sections 16.23 to 16.26.
+
+- **An interactive worker without the config.** An agent asked for "a real interactive
+  Claude" on a machine whose `[workers] terminal` was empty, so it opened `claude "<brief>"` in
+  a tab: a peer it could not supervise. `spawn` takes `interactive` (`true` the real TUI,
+  `false` headless, absent the config), for claude and agy only. It is kept on the worker row
+  (`workers.terminal`), so a resume after a restart and `fresh` run it the same way.
+- **`fleetos config check [file]`** parses config.toml and compiles the hold rules, as fleetosd
+  would (`fleetos_daemon::check_config`). It prints `ok: <path>`, or the error or warnings and
+  exits non-zero: a warning is a rule that holds everything.
+- **`fleetos restart`** restarts fleetosd so it reads every section again, the way
+  `fleetos update` does but without installing. With a worker busy, awaiting approval or
+  checking it refuses; `--when-idle` waits for the first moment none is, and `--force`
+  restarts at once. The wait reads the events long poll, which wakes on any worker's change,
+  and checks `status` again each time: no timer.
+- **Peers in the console.** A live endpoint that is no worker, not `human`, and supervises no
+  worker shows in a `peers` group under the tree, in the TUI and the web console, with its
+  kind, model, cwd and last seen. It is not counted as a worker and has no actions: FleetOS did
+  not start it, so it cannot be steered, killed or adopted (section 16.25). An agent reaches it
+  with `fleetos_ask`.

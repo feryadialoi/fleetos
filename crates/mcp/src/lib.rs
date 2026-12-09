@@ -633,6 +633,7 @@ fn tools() -> Value {
                 "allow_default_model": flag("Tier maps no model."),
                 "pane": { "type": "boolean" },
                 "name": text("Its job: max 4 words"),
+                "interactive": flag("Real TUI your user can join (claude, agy)."),
             }),
             &["kind"],
         ),

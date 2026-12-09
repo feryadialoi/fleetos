@@ -175,14 +175,7 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
         }
         RestartAction::Busy(busy) => {
             println!("fleetos update: not restarting the daemon; busy workers:");
-            for name in &busy {
-                let state = workers
-                    .iter()
-                    .find(|w| &w.name == name)
-                    .map(|w| w.state.as_str())
-                    .unwrap_or("busy");
-                println!("  {name} ({state})");
-            }
+            print_busy(&busy, &workers);
             println!(
                 "fleetos update: `fleetos update --force` restarts anyway; a running task then fails, while idle workers resume after the restart"
             );
@@ -193,7 +186,7 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        RestartAction::Systemd => restart_systemd(&paths, &client).await,
+        RestartAction::Systemd => restart_systemd(&paths, &client, UPDATE).await,
         RestartAction::Manual => {
             let exe = match exe {
                 Ok(e) => e,
@@ -202,8 +195,95 @@ pub async fn run(paths: Paths, opts: UpdateOpts) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            restart_manual(&paths, &client, &exe).await
+            restart_manual(&paths, &client, &exe, UPDATE).await
         }
+    }
+}
+
+/// Run `fleetos restart`: restart fleetosd so it reads all of config.toml again. Like
+/// `fleetos update`, never while a worker is busy, awaiting approval or checking: without
+/// `when_idle` it refuses, with it it waits for the first moment none is, woken by the
+/// daemon's events rather than a timer. `force` restarts at once.
+pub async fn restart(paths: Paths, when_idle: bool, force: bool) -> ExitCode {
+    let exe = std::env::current_exe();
+    let client = Client::new(paths.clone());
+    if client.call("ping", Value::Null).await.is_err() {
+        println!("fleetos restart: no daemon running; `fleetos mcp` starts it with the config as it is");
+        return ExitCode::SUCCESS;
+    }
+    let mut cursor = None;
+    let mut shown: Vec<String> = Vec::new();
+    let action = loop {
+        // The cursor comes first, so an event between it and the status wakes the wait below.
+        if when_idle && cursor.is_none() {
+            match client.call("events", json!({ "kinds": [] })).await {
+                Ok(v) => cursor = v["cursor"].as_i64(),
+                Err(e) => {
+                    eprintln!("fleetos restart: cannot read events: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let workers = match worker_states(&client).await {
+            Ok(w) => w,
+            Err(e) if force => {
+                eprintln!("fleetos restart: warning: could not read worker status ({e}); continuing with --force");
+                Vec::new()
+            }
+            Err(e) => {
+                eprintln!("fleetos restart: could not read worker status ({e}); not restarting");
+                return ExitCode::FAILURE;
+            }
+        };
+        let busy = match restart_action(&workers, true, force, systemd_managed()) {
+            RestartAction::Busy(busy) => busy,
+            action => break action,
+        };
+        if !when_idle {
+            println!("fleetos restart: not restarting the daemon; busy workers:");
+            print_busy(&busy, &workers);
+            println!(
+                "fleetos restart: --when-idle waits until none is busy; --force restarts now, and a running task then fails"
+            );
+            return ExitCode::FAILURE;
+        }
+        if busy != shown {
+            println!("fleetos restart: waiting until no worker is busy:");
+            print_busy(&busy, &workers);
+            shown = busy;
+        }
+        match client
+            .call("events", json!({ "since": cursor, "kinds": [], "timeout_s": 60 }))
+            .await
+        {
+            Ok(v) => cursor = v["cursor"].as_i64().or(cursor),
+            Err(e) => {
+                eprintln!("fleetos restart: cannot read events: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    match action {
+        RestartAction::NoDaemon | RestartAction::Busy(_) => ExitCode::SUCCESS,
+        RestartAction::Systemd => restart_systemd(&paths, &client, RESTART).await,
+        RestartAction::Manual => match exe {
+            Ok(exe) => restart_manual(&paths, &client, &exe, RESTART).await,
+            Err(e) => {
+                eprintln!("fleetos restart: cannot find this binary to restart fleetosd: {e}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn print_busy(busy: &[String], workers: &[WorkerState]) {
+    for name in busy {
+        let state = workers
+            .iter()
+            .find(|w| &w.name == name)
+            .map(|w| w.state.as_str())
+            .unwrap_or("busy");
+        println!("  {name} ({state})");
     }
 }
 
@@ -283,8 +363,27 @@ fn systemd_managed() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Which command restarts fleetosd: names it in messages.
+#[derive(Clone, Copy)]
+struct Doing {
+    /// `fleetos update` or `fleetos restart`, the prefix of an error.
+    command: &'static str,
+    /// The closing line's first words.
+    done: &'static str,
+}
+
+const UPDATE: Doing = Doing {
+    command: "fleetos update",
+    done: "fleetos updated",
+};
+
+const RESTART: Doing = Doing {
+    command: "fleetos restart",
+    done: "fleetos restarted",
+};
+
 /// Restart through `systemctl --user restart fleetosd`, then report the pid change.
-async fn restart_systemd(paths: &Paths, client: &Client) -> ExitCode {
+async fn restart_systemd(paths: &Paths, client: &Client, doing: Doing) -> ExitCode {
     let pid_before = read_pid(&paths.lock());
     let status = Command::new("systemctl")
         .args(["--user", "restart", "fleetosd"])
@@ -293,30 +392,35 @@ async fn restart_systemd(paths: &Paths, client: &Client) -> ExitCode {
         Ok(s) if s.success() => {}
         Ok(s) => {
             eprintln!(
-                "fleetos update: systemctl --user restart fleetosd failed (exit status {})",
+                "{}: systemctl --user restart fleetosd failed (exit status {})",
+                doing.command,
                 s.code().unwrap_or(1)
             );
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("fleetos update: cannot run systemctl: {e}");
+            eprintln!("{}: cannot run systemctl: {e}", doing.command);
             return ExitCode::FAILURE;
         }
     }
     if !wait_answering(client).await {
-        eprintln!("fleetos update: fleetosd did not answer ping after systemctl restart");
+        eprintln!(
+            "{}: fleetosd did not answer ping after systemctl restart",
+            doing.command
+        );
         return ExitCode::FAILURE;
     }
-    closing_restarted(paths, client, pid_before).await
+    closing_restarted(paths, client, pid_before, doing).await
 }
 
 /// SIGTERM the daemon, wait for it to go, start it again with `ensure_running`.
-async fn restart_manual(paths: &Paths, client: &Client, exe: &Path) -> ExitCode {
+async fn restart_manual(paths: &Paths, client: &Client, exe: &Path, doing: Doing) -> ExitCode {
     let pid_before = match read_pid(&paths.lock()) {
         Some(pid) => pid,
         None => {
             eprintln!(
-                "fleetos update: no pid in {}; cannot restart",
+                "{}: no pid in {}; cannot restart",
+                doing.command,
                 paths.lock().display()
             );
             return ExitCode::FAILURE;
@@ -324,24 +428,29 @@ async fn restart_manual(paths: &Paths, client: &Client, exe: &Path) -> ExitCode 
     };
 
     if let Err(e) = send_sigterm(pid_before) {
-        eprintln!("fleetos update: cannot signal fleetosd pid {pid_before}: {e}");
+        eprintln!("{}: cannot signal fleetosd pid {pid_before}: {e}", doing.command);
         return ExitCode::FAILURE;
     }
     if let Err(e) = wait_gone(paths, client, pid_before).await {
-        eprintln!("fleetos update: {e}");
+        eprintln!("{}: {e}", doing.command);
         return ExitCode::FAILURE;
     }
 
     // Start it again with the same call `fleetos mcp` uses, so the mesh reconnects at once.
     if let Err(e) = fleetos_daemon::ensure_running(paths, exe).await {
-        eprintln!("fleetos update: cannot restart fleetosd: {e}");
+        eprintln!("{}: cannot restart fleetosd: {e}", doing.command);
         return ExitCode::FAILURE;
     }
-    closing_restarted(paths, client, Some(pid_before)).await
+    closing_restarted(paths, client, Some(pid_before), doing).await
 }
 
 /// One closing line: `fleetos updated; daemon restarted (pid X -> Y); N workers resumed`.
-async fn closing_restarted(paths: &Paths, client: &Client, pid_before: Option<u32>) -> ExitCode {
+async fn closing_restarted(
+    paths: &Paths,
+    client: &Client,
+    pid_before: Option<u32>,
+    doing: Doing,
+) -> ExitCode {
     let pid_after = read_pid(&paths.lock());
     let resumed = resumed_workers(client).await;
     let before = pid_before
@@ -351,7 +460,10 @@ async fn closing_restarted(paths: &Paths, client: &Client, pid_before: Option<u3
         .map(|p| p.to_string())
         .unwrap_or_else(|| "?".to_string());
     let noun = if resumed == 1 { "worker" } else { "workers" };
-    println!("fleetos updated; daemon restarted (pid {before} -> {after}); {resumed} {noun} resumed");
+    println!(
+        "{}; daemon restarted (pid {before} -> {after}); {resumed} {noun} resumed",
+        doing.done
+    );
     ExitCode::SUCCESS
 }
 

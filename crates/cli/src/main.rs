@@ -166,6 +166,13 @@ enum Cmd {
         /// or an agent session, fleetos spawns under that one.
         #[arg(long, conflicts_with = "host")]
         supervisor: Option<String>,
+        /// Run the agent's real interactive TUI (claude, agy), whatever config
+        /// `[workers] terminal` says; a pane opens on it in Rex or tmux.
+        #[arg(long, conflicts_with = "headless")]
+        interactive: bool,
+        /// Run it headless even when config `[workers] terminal` lists its kind.
+        #[arg(long)]
+        headless: bool,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -396,10 +403,34 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Restart fleetosd so it reads all of config.toml again ([limits] and [policy] apply
+    /// without one). Refuses while a worker is busy, awaiting approval or checking.
+    Restart {
+        /// Wait until no worker is busy, then restart.
+        #[arg(long, conflicts_with = "force")]
+        when_idle: bool,
+        /// Restart now; a running task then fails. Idle workers resume after it.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check config.toml: what fleetosd would refuse or warn about, before it reads it.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// List the agent kinds FleetOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
     Parse { address: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Parse config.toml and compile its hold rules; exits non-zero on an error or warning.
+    Check {
+        /// The file to check; default `<FLEETOS_HOME>/config.toml`.
+        file: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -616,7 +647,16 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             no_pane,
             name,
             supervisor,
+            interactive,
+            headless,
         } => {
+            let interactive = if interactive {
+                Some(true)
+            } else if headless {
+                Some(false)
+            } else {
+                None
+            };
             let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
             let hold = no_hold.then_some(false);
             // This machine's current directory means nothing on another host.
@@ -626,7 +666,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive });
             let mut spawned = Client::new(paths).call("spawn", p).await;
             if let Ok(v) = &mut spawned {
                 show(v, no_pane);
@@ -780,6 +820,28 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 .call("prune", json!({ "as": caller(), "older_than": older_than }))
                 .await,
         ),
+        Cmd::Restart { when_idle, force } => update::restart(paths, when_idle, force).await,
+        Cmd::Config {
+            cmd: ConfigCmd::Check { file },
+        } => {
+            let path = file.unwrap_or_else(|| paths.config());
+            match fleetos_daemon::check_config(&path) {
+                Err(e) => {
+                    eprintln!("fleetos config check: {e}");
+                    ExitCode::FAILURE
+                }
+                Ok(warnings) if warnings.is_empty() => {
+                    println!("ok: {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Ok(warnings) => {
+                    for w in &warnings {
+                        eprintln!("warning: {w}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Cmd::Update {
             from,
             no_agents,
