@@ -512,7 +512,13 @@ fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
     let last = s["runs"]
         .as_array()
         .and_then(|r| r.first())
-        .map(|r| format!(" · last: {}", text(r, "outcome")))
+        .map(|r| {
+            let outcome = match (text(r, "outcome").as_str(), text(r, "task_state").as_str()) {
+                ("running", "awaiting_approval") => "waiting on you".to_owned(),
+                (o, _) => o.to_owned(),
+            };
+            format!(" · last: {outcome}")
+        })
         .unwrap_or_default();
     let note = match standing {
         Standing::Proposed => format!("by {} · why: {}", text(s, "by"), text(s, "why")),
@@ -522,12 +528,16 @@ fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
         name: text(s, "name"),
         tokens: 0,
         prefix: prefix.to_owned(),
-        what: format!("{} {model}", text(what, "kind"))
-            .trim_end()
-            .to_owned(),
+        what: match what["run"].as_str() {
+            Some(_) => "command".to_owned(),
+            None => format!("{} {model}", text(what, "kind")).trim_end().to_owned(),
+        },
         standing,
         since: None,
-        title: first_line(&text(what, "prompt")),
+        title: match what["run"].as_str() {
+            Some(command) => format!("$ {}", first_line(command)),
+            None => first_line(&text(what, "prompt")),
+        },
         note,
         terminal: false,
         task: None,

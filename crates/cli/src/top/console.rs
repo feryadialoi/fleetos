@@ -181,9 +181,14 @@ const REPEATS: &[&str] = &[
     "sunday",
     "1st of the month",
     "every hour",
+    "every 15 minutes",
     "custom cron",
 ];
 const MODES: &[&str] = &["default", "ask", "auto", "worktree", "bypass"];
+/// A schedule's permissions: nobody answers a run, so ask comes last (DESIGN.md 16.30).
+const RUN_MODES: &[&str] = &["worktree", "auto", "bypass", "ask"];
+/// What a schedule's run does: an agent with a prompt, or a command with no agent.
+const DOES: &[&str] = &["agent", "command"];
 
 impl Form {
     pub fn spawn(cwd: &str) -> Form {
@@ -267,17 +272,28 @@ impl Form {
                     false,
                 ),
                 typed("why", "", "why it exists: shown with every run", true),
+                pick("does", DOES, "agent"),
+                typed("prompt", "", "agent: the task each run gets", false),
+                typed("run", "", "command: what each run runs, no agent, no tokens", false),
+                typed(
+                    "on_fail",
+                    "",
+                    "command: an agent's prompt when it fails (optional)",
+                    false,
+                ),
                 pick("kind", KINDS, "claude"),
                 pick("tier", TIERS, "fast"),
-                typed("prompt", "", "the task each run gets", true),
-                typed("cwd", cwd, "where its workers run", true),
+                typed("cwd", cwd, "where it runs", true),
                 typed(
                     "check",
                     "",
-                    "a shell command that must pass (optional)",
+                    "agent: a shell command that must pass (optional)",
                     false,
                 ),
-                pick("permissions", MODES, "default"),
+                Field {
+                    hint: "nobody answers a run: worktree allows edits and commands in cwd, auto all but hold rules, ask denies all",
+                    ..pick("permissions", RUN_MODES, "worktree")
+                },
             ],
             at: 0,
             send: Send::AddSchedule,
@@ -295,9 +311,16 @@ impl Form {
 
     /// The first required field left empty.
     pub fn missing(&self) -> Option<usize> {
+        let empty = |label: &str| self.value(label).is_none();
+        let at = |label: &str| self.fields.iter().position(|f| f.label == label);
         self.fields
             .iter()
             .position(|f| f.required && f.value.trim().is_empty())
+            .or_else(|| match self.value("does").as_deref() {
+                Some("agent") if empty("prompt") => at("prompt"),
+                Some("command") if empty("run") => at("run"),
+                _ => None,
+            })
     }
 
     /// Fill the field `label`; a choice takes only one of its choices.
@@ -366,6 +389,7 @@ impl Form {
     /// The daemon call this form makes: method and params.
     pub fn call(&self) -> (&'static str, Value) {
         let v = |l: &str| self.value(l);
+        let command = v("does").as_deref() == Some("command");
         match &self.send {
             Send::Spawn => (
                 "spawn",
@@ -388,7 +412,11 @@ impl Form {
                 "schedule",
                 json!({ "as": "human", "op": "add", "name": v("name"), "cron": self.when(),
                         "why": v("why"), "kind": v("kind"), "tier": v("tier"),
-                        "prompt": v("prompt"), "cwd": v("cwd"), "check": v("check"),
+                        "prompt": if command { None } else { v("prompt") },
+                        "run": if command { v("run") } else { None },
+                        "on_fail": if command { v("on_fail") } else { None },
+                        "cwd": v("cwd"),
+                        "check": if command { None } else { v("check") },
                         "permissions": v("permissions") }),
             ),
         }
@@ -399,7 +427,7 @@ impl Form {
         let at = self.value("at").unwrap_or_default();
         match self.value("repeat").as_deref() {
             Some("custom cron") => self.value("cron").unwrap_or_default(),
-            Some("every hour") => "every hour".to_owned(),
+            Some(every @ ("every hour" | "every 15 minutes")) => every.to_owned(),
             repeat => format!("{} {at}", repeat.unwrap_or("")).trim().to_owned(),
         }
     }
@@ -719,6 +747,30 @@ mod tests {
         f.set("cron", "*/10 8-18 * * 1-5").expect("cron");
         assert_eq!(when(&f), "*/10 8-18 * * 1-5");
         assert!(f.set("repeat", "fortnightly").is_err());
+    }
+
+    #[test]
+    fn a_schedule_runs_an_agent_or_a_command_and_never_asks_by_default() {
+        let mut f = Form::schedule("/srv/app");
+        for (label, value) in [("name", "tests"), ("why", "catch breaks")] {
+            f.set(label, value).expect(label);
+        }
+        assert_eq!(f.call().1["permissions"], "worktree");
+        // An agent needs its prompt.
+        assert_eq!(f.missing().map(|i| f.fields[i].label), Some("prompt"));
+        f.set("does", "command").expect("does");
+        assert_eq!(f.missing().map(|i| f.fields[i].label), Some("run"));
+        f.set("run", "cargo test -q").expect("run");
+        f.set("prompt", "left over").expect("prompt");
+        f.set("on_fail", "Fix what broke.").expect("on_fail");
+        assert_eq!(f.missing(), None);
+        let p = f.call().1;
+        assert_eq!(p["run"], "cargo test -q");
+        assert_eq!(p["on_fail"], "Fix what broke.");
+        assert!(p["prompt"].is_null(), "a command run sends no prompt: {p}");
+        f.set("repeat", "every 15 minutes").expect("repeat");
+        assert_eq!(p["cron"], "weekdays 09:00");
+        assert_eq!(f.call().1["cron"], "every 15 minutes");
     }
 
     #[test]

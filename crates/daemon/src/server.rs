@@ -442,9 +442,14 @@ fn store_err(e: fleetos_store::StoreError) -> RpcError {
 }
 
 impl Daemon {
-    /// Whether the daemon has no client connections, no live workers, and no running wakes.
+    /// Whether the daemon has no client connections, no schedule on, no live workers, and no
+    /// running wakes.
     fn is_idle(&self) -> bool {
         if self.connections.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        // A schedule that is on needs the daemon up at its due times (DESIGN.md section 16.30).
+        if self.schedules.any_on() {
             return false;
         }
         if !self

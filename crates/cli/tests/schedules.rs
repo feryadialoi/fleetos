@@ -44,8 +44,28 @@ impl Drop for Daemon {
     }
 }
 
+/// A claude worker whose every turn asks to use WebFetch, which no policy allows, and ends once
+/// answered. Each answer is kept in `$dir/answers`.
+const ASKS: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
+while read -r prompt; do
+  say '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}'
+  say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://example.com"}}}'
+  read -r answer
+  printf '%s\n' "$answer" >> ANSWERS
+  say '{"type":"result","subtype":"success","is_error":false,"result":"went on without it"}'
+done
+"#;
+
 impl Daemon {
     fn start() -> Daemon {
+        Daemon::start_with("")
+    }
+
+    /// With `extra` added to config.toml, after `[notify]` and the pi worker.
+    fn start_with(extra: &str) -> Daemon {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("h");
         let cwd = dir.path().join("proj");
@@ -53,11 +73,21 @@ impl Daemon {
         std::fs::create_dir_all(&cwd).expect("create cwd");
         let worker = dir.path().join("worker.sh");
         common::write_script(&worker, WORKER);
+        let asks = dir.path().join("claude.sh");
+        common::write_script(
+            &asks,
+            &ASKS.replace("ANSWERS", &dir.path().join("answers").display().to_string()),
+        );
+        // What the human is told, one JSON line each, instead of a desktop notification.
+        let told = dir.path().join("told");
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[tiers.pi]\nfast = {{ model = \"haiku\" }}\n[programs]\npi = \"{}\"\n",
-                worker.display()
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[notify]\ncommand = [\"sh\", \"-c\", \"cat >> {}; echo >> {}\"]\n[tiers.pi]\nfast = {{ model = \"haiku\" }}\n[programs]\npi = \"{}\"\nclaude = \"{}\"\n{extra}",
+                told.display(),
+                told.display(),
+                worker.display(),
+                asks.display()
             ),
         )
         .expect("write config");
@@ -71,6 +101,15 @@ impl Daemon {
         };
         d.run();
         d
+    }
+
+    /// What the human was told so far.
+    fn told(&self) -> String {
+        std::fs::read_to_string(self._dir.path().join("told")).unwrap_or_default()
+    }
+
+    fn answers(&self) -> String {
+        std::fs::read_to_string(self._dir.path().join("answers")).unwrap_or_default()
     }
 
     fn run(&self) {
@@ -279,4 +318,90 @@ fn a_schedule_said_in_words_is_kept_as_cron() {
         "kind": "pi", "tier": "fast", "cwd": d.cwd, "prompt": "p", "why": "w" }),
     );
     assert!(refused.contains("no time of day") && refused.contains("weekdays 09:00"), "{refused}");
+}
+
+/// A schedule can run a command instead of an agent: no worker, no tokens, its summary kept on
+/// the run. A failing one tells the human; with on_fail an agent gets the failure to work on
+/// (DESIGN.md section 16.30).
+#[test]
+fn a_command_schedule_runs_no_agent_and_an_agent_only_when_it_fails() {
+    let d = Daemon::start();
+    let add = |name: &str, run: &str, on_fail: Option<&str>| {
+        d.call(
+            "schedule",
+            json!({ "as": "human", "op": "add", "name": name, "cron": "0 3 * * *",
+                    "run": run, "on_fail": on_fail, "kind": on_fail.map(|_| "pi"),
+                    "tier": "fast", "cwd": d.cwd, "why": "see the tests break early" }),
+        )
+    };
+    let runs_of = |name: &str| -> Vec<Value> {
+        d.list()
+            .into_iter()
+            .find(|s| s["name"] == name)
+            .and_then(|s| s["runs"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    let run_now = |name: &str| {
+        d.call("schedule", json!({ "as": "human", "op": "run", "name": name }));
+    };
+    let ended = |name: &str, outcome: &str| {
+        wait_for(&format!("{name} ending {outcome}"), || {
+            runs_of(name).first().is_some_and(|r| r["outcome"] == outcome)
+        });
+        runs_of(name)[0].clone()
+    };
+
+    let added = add("passing", "echo 12 passed", None);
+    assert_eq!(added["what"]["run"], "echo 12 passed", "{added}");
+    assert!(added["how"]["spawns"].as_str().unwrap_or("").starts_with("no agent"), "{added}");
+    run_now("passing");
+    let r = ended("passing", "done");
+    let output = r["output"].as_str().unwrap_or("");
+    assert!(output.starts_with("PASS (exit 0)"), "{r}");
+    assert!(output.contains("12 passed"), "{r}");
+    assert!(r["worker"].is_null() && r["task"].is_null(), "no agent ran: {r}");
+    assert!(d.workers().is_empty(), "no worker was spawned");
+
+    add("failing", "echo boom; exit 3", None);
+    run_now("failing");
+    let r = ended("failing", "failed");
+    assert!(r["output"].as_str().unwrap_or("").starts_with("FAIL (exit 3)"), "{r}");
+    wait_for("the human being told", || d.told().contains("failing: failed"));
+
+    add("fixing", "echo boom; exit 3", Some("Find out why it broke."));
+    run_now("fixing");
+    let r = ended("fixing", "failed");
+    assert_eq!(r["worker"], "pi.fixing", "{r}");
+    assert!(r["note"].as_str().unwrap_or("").contains("pi.fixing looked into it (done)"), "{r}");
+    assert_eq!(r["result"], "checked", "the agent ran: {r}");
+    assert!(r["output"].as_str().unwrap_or("").contains("FAIL (exit 3)"), "{r}");
+
+    let refused = d.refused(json!({ "as": "human", "op": "add", "name": "z", "cron": "@daily",
+        "cwd": d.cwd, "why": "w" }));
+    assert!(refused.contains("prompt or run"), "{refused}");
+}
+
+/// Nobody answers a scheduled run: a request its permissions do not allow is denied at once,
+/// the run goes on and ends, and the human is told (DESIGN.md section 16.30).
+#[test]
+fn a_scheduled_run_never_waits_for_an_answer() {
+    let d = Daemon::start();
+    let added = d.call(
+        "schedule",
+        json!({ "as": "human", "op": "add", "name": "fetcher", "cron": "0 3 * * *",
+                "kind": "claude", "tier": "fast", "cwd": d.cwd, "prompt": "fetch the page",
+                "why": "keep the page fresh" }),
+    );
+    assert_eq!(added["how"]["permissions"], "worktree", "a run never defaults to ask: {added}");
+    d.call("schedule", json!({ "as": "human", "op": "run", "name": "fetcher" }));
+    wait_for("the run ending", || {
+        d.list()[0]["runs"][0]["outcome"] == "done"
+    });
+    let r = d.list()[0]["runs"][0].clone();
+    assert_eq!(r["blocked"][0]["tool"], "WebFetch", "{r}");
+    let answers = d.answers();
+    assert!(answers.contains("deny") && answers.contains("Unattended scheduled run"), "{answers}");
+    let open = d.call("approvals", json!({ "as": "human" }));
+    assert_eq!(open, json!([]), "nothing waits on the human");
+    wait_for("the human being told", || d.told().contains("fetcher: blocked"));
 }
