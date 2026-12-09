@@ -21,6 +21,8 @@ pub struct Fleet {
     pub unreachable: Vec<(String, String)>,
     /// Schedules as `schedule list` gives them, each with its last run.
     pub schedules: Vec<Value>,
+    /// This machine's endpoints as `peers` gives them: agent sessions, workers and `human`.
+    pub peers: Vec<Value>,
 }
 
 /// What the event stream told about each worker and task, beyond the snapshot.
@@ -83,6 +85,8 @@ pub enum Standing {
     /// A schedule that runs on its timetable.
     ScheduleOn,
     ScheduleOff,
+    /// A live agent session FleetOS did not start and supervises no worker: reached by ask.
+    Peer,
 }
 
 impl Standing {
@@ -100,6 +104,7 @@ impl Standing {
             Standing::Proposed => "⏸ proposed",
             Standing::ScheduleOn => "⏱ on",
             Standing::ScheduleOff => "○ off",
+            Standing::Peer => "◇ live",
         }
     }
 
@@ -315,6 +320,24 @@ pub fn rows(fleet: &Fleet, act: &Activity, now: i64, focus: Option<&str>) -> Vec
             }
         }
     }
+    // Live sessions not in the tree above: no worker of FleetOS's, and none supervised.
+    let known: HashSet<String> = fleet.workers.iter().map(|w| text(w, "name")).collect();
+    let peers: Vec<&Value> = fleet
+        .peers
+        .iter()
+        .filter(|p| p["live"] == Value::Bool(true))
+        .filter(|p| {
+            let name = text(p, "name");
+            name != "human" && !known.contains(&name) && !roots.contains(&name)
+        })
+        .collect();
+    if focus.is_none() && !peers.is_empty() {
+        out.push(Row::Root("peers".into(), None));
+        for (i, p) in peers.iter().enumerate() {
+            let prefix = if i + 1 == peers.len() { "└─ " } else { "├─ " };
+            out.push(Row::Worker(peer_row(p, prefix)));
+        }
+    }
     if focus.is_none() && !fleet.schedules.is_empty() {
         out.push(Row::Root("schedules".into(), None));
         let n = fleet.schedules.len();
@@ -435,6 +458,34 @@ fn worker_row(
 
 /// One schedule as a row: what it runs, when next, how its last run went, and for a
 /// proposed one who proposed it and why.
+/// A live agent session FleetOS did not start: what it is and where, and how to reach it.
+fn peer_row(p: &Value, prefix: &str) -> WorkerRow {
+    let model = text(p, "model");
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&model)
+        .trim_start_matches("claude-");
+    let place = match text(p, "cwd") {
+        cwd if cwd.is_empty() => text(p, "project"),
+        cwd => cwd,
+    };
+    WorkerRow {
+        name: text(p, "name"),
+        tokens: 0,
+        prefix: prefix.to_owned(),
+        what: format!("{} {model}", text(p, "kind")).trim_end().to_owned(),
+        standing: Standing::Peer,
+        since: Some(ms(p["last_seen"].as_str())).filter(|t| *t > 0),
+        title: String::new(),
+        note: format!("{place} · not a worker: fleetos_ask reaches it"),
+        terminal: false,
+        task: None,
+        approval: None,
+        schedule: false,
+    }
+}
+
 fn schedule_row(s: &Value, prefix: &str, now: i64) -> WorkerRow {
     let what = &s["what"];
     let model = text(what, "model");
@@ -518,7 +569,7 @@ pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
     let workers: Vec<&WorkerRow> = rows
         .iter()
         .filter_map(|r| match r {
-            Row::Worker(w) if !w.schedule => Some(w),
+            Row::Worker(w) if !w.schedule && w.standing != Standing::Peer => Some(w),
             _ => None,
         })
         .collect();
@@ -696,6 +747,7 @@ mod tests {
                     "what": { "kind": "pi", "model": "opencode-go/claude-haiku-5-5", "prompt": "Delete old logs" },
                     "when": { "words": "every day at 00:00", "next": [] }, "runs": [] }),
             ],
+            peers: Vec::new(),
         }
     }
 
@@ -786,6 +838,46 @@ mod tests {
             "{}",
             lines[9]
         );
+    }
+
+    /// A live session FleetOS did not start, with no worker under it, shows under peers; a
+    /// supervisor, a worker, `human` and a gone session do not (DESIGN.md section 16.27).
+    #[test]
+    fn shows_live_sessions_that_are_not_workers_as_peers() {
+        let fleet = Fleet {
+            peers: vec![
+                json!({ "name": "human", "kind": "claude", "project": "-", "live": true }),
+                json!({ "name": "claude.site", "kind": "claude", "project": "site", "live": true }),
+                json!({ "name": "claude.app.w1", "kind": "claude", "project": "app", "live": true }),
+                json!({ "name": "claude.notes", "kind": "claude", "project": "notes",
+                    "cwd": "/home/me/notes", "model": "claude-opus-5-5", "live": true,
+                    "last_seen": at(40_000) }),
+                json!({ "name": "codex.gone", "kind": "codex", "project": "x", "live": false }),
+            ],
+            ..fleet()
+        };
+        let rows = rows(&fleet, &activity(), NOW, None);
+        let at = rows
+            .iter()
+            .position(|r| matches!(r, Row::Root(name, _) if name == "peers"))
+            .expect("a peers group");
+        let peers: Vec<&WorkerRow> = rows[at + 1..]
+            .iter()
+            .map_while(|r| match r {
+                Row::Worker(w) if w.standing == Standing::Peer => Some(w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(peers.len(), 1, "{peers:?}");
+        assert_eq!(peers[0].name, "claude.notes");
+        assert_eq!(peers[0].what, "claude opus-5-5");
+        assert!(peers[0].note.starts_with("/home/me/notes · not a worker"), "{}", peers[0].note);
+        assert_eq!(peers[0].since, Some(NOW - 40_000));
+        // Peers are not counted as workers.
+        assert!(header("mac", &rows, &fleet).contains("5 workers"), "{}", header("mac", &rows, &fleet));
+        // A focus shows one supervisor's tree, without peers.
+        let focused = super::rows(&fleet, &activity(), NOW, Some("claude.site"));
+        assert!(!focused.iter().any(|r| matches!(r, Row::Root(n, _) if n == "peers")));
     }
 
     #[test]

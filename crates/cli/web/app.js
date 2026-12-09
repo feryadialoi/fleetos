@@ -380,7 +380,7 @@ function closeTerminal(text, bad = false) {
 
 function counts() {
   const f = S.fleet;
-  const workers = f ? f.rows.filter((r) => !r.root) : [];
+  const workers = f ? f.rows.filter((r) => !r.root && !r.peer) : [];
   const n = (cls) => workers.filter((w) => w.class === cls).length;
   const tokens = f ? (f.header.match(/([\d.]+[kM]?) tokens/) || [])[1] : null;
   return {
@@ -462,7 +462,7 @@ function renderWorkers(body) {
     list.append(h('button', {
       class: 'row', type: 'button', 'aria-current': String(S.open?.[0] === 'workers' && S.open[1] === r.name),
       onclick: () => openItem('workers', r.name),
-      ondblclick: () => r.terminal && !r.name.includes('@') && openTerminal(r.name),
+      ondblclick: () => r.terminal && !r.peer && !r.name.includes('@') && openTerminal(r.name),
     },
     depth ? h('span', { class: 'indent' }, `${'  '.repeat(depth - 1)}└`) : null,
     h('div', { class: 'row-main' },
@@ -616,6 +616,19 @@ function renderDrawer() {
 
 function workerDrawer(w) {
   const lapsed = Date.now() - S.fetchedAt;
+  if (w.peer) {
+    return {
+      status: pill(w.class, w.standing),
+      body: [
+        h('div', { class: 'drawer-title' }, w.name),
+        h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, w.what),
+          w.since === null ? null : h('span', { class: 'age', 'data-since': w.since }, age(w.since + lapsed))),
+        h('div', { class: 'notice' }, h('b', {}, 'Not a worker'),
+          h('span', {}, 'An agent session FleetOS did not start. It supervises no worker, so there is nothing to act on here; an agent reaches it with fleetos_ask.')),
+        section('Where', h('p', { class: 'section-text' }, w.note.replace(/ · not a worker.*$/, ''))),
+      ],
+    };
+  }
   const body = [
     h('div', { class: 'drawer-title' }, w.name),
     h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, w.what),

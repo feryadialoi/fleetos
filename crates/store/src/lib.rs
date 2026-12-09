@@ -178,6 +178,10 @@ pub struct Worker {
     /// Whether `[policy] hold` rules apply to it under auto. True in a row older than the column.
     #[serde(default = "default_hold")]
     pub hold: bool,
+    /// Whether it runs its real TUI in a terminal: asked at spawn (`interactive`), or `None` to
+    /// follow config `[workers] terminal`.
+    #[serde(default)]
+    pub terminal: Option<bool>,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -512,6 +516,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("tasks", "allow", "TEXT")?;
     add("workers", "permissions", "TEXT")?;
     add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
+    add("workers", "terminal", "INTEGER")?;
     add("tasks", "hold", "INTEGER")?;
     for column in ["done_when", "expects", "shape", "result_json"] {
         add("tasks", column, "TEXT")?;
@@ -597,7 +602,7 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from)])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -710,6 +715,7 @@ impl Store {
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_default(),
                     hold: r.get::<_, i64>("hold")? != 0,
+                    terminal: r.get::<_, Option<i64>>("terminal")?.map(|v| v != 0),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1898,6 +1904,7 @@ mod tests {
             exited: false,
             permissions: Permissions::Ask,
             hold: true,
+            terminal: None,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -2067,6 +2074,7 @@ mod tests {
             exited: false,
             permissions: Permissions::Auto,
             hold: false,
+            terminal: None,
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");
