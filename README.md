@@ -288,7 +288,7 @@ fleetos events --follow                                    # every worker's task
 fleetos console                                            # who works, who is stuck, who needs you; act on it
 fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
-fleetos approve <request_id> --allow                       # or --deny --note "why"
+fleetos approve <request_id> --allow                       # or --deny --note "why"   (also answers an agent's fleetos_request_approval)
 fleetos handover <task> --to claude --kill-old
 fleetos spawn --kind claude --supervisor claude.myproject.1   # put it under an agent session
 fleetos adopt pi.myproject.w1 --to claude.myproject.1      # move a running worker under another supervisor

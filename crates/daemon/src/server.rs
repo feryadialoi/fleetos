@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod check;
 mod control;
 mod exchange;
+mod human_ask;
 mod identity;
 mod live;
 mod mesh;
@@ -84,6 +85,8 @@ struct Daemon {
     live: live::LiveConfig,
     /// Processes run on a worker's behalf, which act as it (DESIGN.md section 16.24).
     delegated: identity::Delegated,
+    /// Requests agents raised that only the human answers (DESIGN.md section 16.26).
+    human_asks: human_ask::HumanAsks,
     /// Open client connections on the unix socket.
     connections: AtomicUsize,
     /// Incremented whenever new activity starts so short bursts still reset the idle timer.
@@ -227,6 +230,7 @@ pub async fn serve_in(
         answering: exchange::Answering::default(),
         live,
         delegated: identity::Delegated::default(),
+        human_asks: human_ask::HumanAsks::default(),
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
@@ -571,6 +575,7 @@ impl Daemon {
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "adopt" => self.adopt(params(req.params)?),
+            "request_approval" => self.request_approval(params(req.params)?),
             "asks" => self.asks(),
             "limits" => self.limits(),
             "stats" => self.stats(params(req.params)?),

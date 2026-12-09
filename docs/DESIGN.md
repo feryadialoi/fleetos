@@ -1686,3 +1686,21 @@ worker below it, under a local worker, a live agent session, or `human`:
   `approval_needed`, so it reaches the new supervisor's `fleetos_wait`.
 - Live peers that FleetOS did not start cannot be adopted: FleetOS holds no process or PTY for
   them. Start interactive work as a terminal worker instead (section 16.19).
+
+### 16.26 Requests only the human answers (2026-12-09)
+
+An interactive agent told to ask its user before `cargo install` refused two approvals its
+coordinator relayed ("the user says yes"): a message from an agent quoting the user is not the
+user (feedback of 2026-12-08). It was right, and FleetOS had no channel it could trust.
+
+- `fleetos_request_approval` (MCP; RPC `request_approval`) takes `question` and `detail` from a
+  live endpoint or worker and returns a `request_id` and a `thread` (`server/human_ask.rs`).
+- The request is listed by `approvals` beside the workers' requests (`tool`
+  `request_approval`), so `fleetos approvals` and both consoles show it, and the `[notify]`
+  command runs for it.
+- `approve` answers it only for `human`. Since section 16.24 that is only the person's own
+  terminal or a console started there: a worker, or a process in an agent session, is refused.
+- The answer is a `tell` on the request's thread from `human`, with data
+  `{ "mail": "human_answer", "request_id", "allow" }` and the note. Events
+  `approval_requested` and `approval_answered` record both ends under the asker's name.
+- Open requests are kept in memory: a daemon restart drops them, and the agent asks again.

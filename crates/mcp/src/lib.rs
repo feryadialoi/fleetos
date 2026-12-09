@@ -317,6 +317,11 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             state.call_as("wait", p).await
         }
         "fleetos_inbox" => state.call_as("inbox", json!({})).await,
+        // DESIGN.md 16.26: only the human answers it.
+        "fleetos_request_approval" => {
+            let p = if args.is_object() { args } else { json!({}) };
+            state.call_as("request_approval", p).await
+        }
         // DESIGN.md 16.20: an agent's schedule is only proposed; the human approves it.
         "fleetos_schedule" => {
             let p = if args.is_object() { args } else { json!({}) };
@@ -688,6 +693,12 @@ fn tools() -> Value {
                 "host": s(),
             }),
             &["request_id", "allow"],
+        ),
+        tool(
+            "fleetos_request_approval",
+            "Ask your user, not an agent, to allow a step; only they can answer. The answer comes on thread from human.",
+            json!({ "question": text("What, briefly."), "detail": text("What would run.") }),
+            &["question"],
         ),
         tool(
             "fleetos_cancel",

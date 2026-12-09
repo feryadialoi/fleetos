@@ -1191,7 +1191,7 @@ impl Daemon {
 
     /// [`Daemon::event`] of a worker that ran `model`: empty for none, `None` when no worker
     /// of that name is known.
-    fn event_of(
+    pub(super) fn event_of(
         self: &Arc<Self>,
         task: Option<Uuid>,
         worker: &str,
@@ -2928,6 +2928,8 @@ impl Daemon {
                 "tool": tool, "detail": detail, "full": full, "approvals": approvals,
             }));
         }
+        // Requests agents raised for the human (DESIGN.md section 16.26).
+        out.extend(self.human_asks_listed());
         Ok(Value::Array(out))
     }
 
@@ -3060,6 +3062,11 @@ impl Daemon {
 
     pub(super) fn approve(self: &Arc<Self>, p: ApproveParams) -> RpcResult {
         self.actor(&p.caller)?;
+        if let Some(answered) =
+            self.answer_human_ask(&p.caller, &p.request_id, p.allow, p.note.as_deref())
+        {
+            return answered;
+        }
         let found = self.workers().iter().find_map(|(name, w)| {
             w.approvals.get(&p.request_id).map(|a| {
                 (
@@ -3886,6 +3893,7 @@ mod tests {
             answering: exchange::Answering::default(),
             live,
             delegated: identity::Delegated::default(),
+            human_asks: human_ask::HumanAsks::default(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),

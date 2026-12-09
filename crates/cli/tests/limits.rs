@@ -791,6 +791,59 @@ fn the_human_adopts_a_running_worker_into_an_agents_tree() {
     assert_eq!(below["depth"], json!(2), "{below}");
 }
 
+/// A request only the human answers (DESIGN.md section 16.26).
+#[test]
+fn an_agent_asks_the_human_and_only_the_human_answers() {
+    let d = Daemon::start("");
+    let fleetos = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &d.home)
+            .env_remove("FLEETOS_WORKER")
+            .current_dir(&d.cwd)
+            .output()
+            .expect("run fleetos");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    // Under a shell of its own, so this test's process is the human.
+    let mut agent = Mcp::start_under_shell(&d.home, "claude", "home", &d.cwd);
+    let me = name_of(&agent.tool("fleetos_whoami", json!({}))["name"]);
+    let asked = agent.tool(
+        "fleetos_request_approval",
+        json!({ "question": "Install the new build with cargo install", "detail": "cargo install --path crates/cli" }),
+    );
+    let request = name_of(&asked["request_id"]);
+    let open = d.call("approvals", json!({}));
+    let listed = open.as_array().and_then(|all| all.iter().find(|a| a["request_id"] == json!(request)));
+    let listed = listed.unwrap_or_else(|| panic!("not listed: {open}"));
+    assert_eq!(listed["worker"], json!(me));
+    assert_eq!(listed["tool"], json!("request_approval"));
+
+    // Not the agent itself, and not a worker.
+    let r = agent.request(
+        "tools/call",
+        json!({ "name": "fleetos_approve", "arguments": { "request_id": request, "allow": true } }),
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r.to_string().contains("human_only"), "{r}");
+    let worker = d.spawn("human");
+    let said = d.shell_refused(&worker, &format!("fleetos approve {request} --allow"));
+    assert!(said.contains("only the human answers"), "{said}");
+
+    // The human answers; the agent reads it on the thread, from `human`.
+    let (ok, out) = fleetos(&["approve", &request, "--allow", "--note", "go ahead"]);
+    assert!(ok, "{out}");
+    let got = agent.tool("fleetos_wait", json!({ "thread": asked["thread"], "timeout_s": 10 }));
+    let message = &got["messages"][0];
+    assert_eq!(message["from"], json!("human"), "{got}");
+    let text = message["text"].as_str().unwrap_or_default();
+    assert!(text.contains("allowed") && text.contains("go ahead"), "{text}");
+    let open = d.call("approvals", json!({}));
+    assert!(!open.to_string().contains(&request), "{open}");
+}
+
 #[test]
 fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let d = Daemon::start("max_depth = 2\n");
