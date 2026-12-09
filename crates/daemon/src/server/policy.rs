@@ -35,8 +35,13 @@ pub enum Decision {
 ///
 /// In a glob `*` is any run of characters (spaces too) and everything else is literal; the glob
 /// matches the whole text. A hold rule wins over `[policy] allow_tools`.
+///
+/// When a rule does not compile, the daemon still starts but holds every request (`all`), so a
+/// typo never lets through what the rule was meant to hold.
 #[derive(Debug, Clone, Default)]
 pub struct Hold {
+    /// Why every request is held: a rule that does not compile.
+    all: Option<String>,
     regexes: Vec<Regex>,
     /// Rule source (`cmd:...`) and the glob as a regex.
     cmds: Vec<(String, Regex)>,
@@ -79,10 +84,59 @@ pub fn compile_hold(patterns: &[String]) -> Result<Hold, String> {
             let tool = glob_regex(tool).map_err(|e| bad(&e))?;
             hold.mcps.push((pattern.clone(), server, tool));
         } else {
-            hold.regexes.push(Regex::new(pattern).map_err(|e| bad(&e))?);
+            let re = Regex::new(pattern).map_err(|e| {
+                bad(&format!(
+                    "{e}\nA rule without a prefix is a regex. For a command glob write \
+                     \"cmd:{pattern}\", for an MCP tool \"mcp:<server-glob>:<tool-glob>\""
+                ))
+            })?;
+            hold.regexes.push(re);
         }
     }
     Ok(hold)
+}
+
+/// [`compile_hold`] for a running daemon, which must never be left without hold rules: a rule
+/// that does not compile makes the result hold every request. Also returns warnings, for the
+/// log and `fleetos status`: the compile error, and regexes that look like globs.
+pub fn compile_hold_or_all(patterns: &[String]) -> (Hold, Vec<String>) {
+    let mut warnings: Vec<String> = patterns
+        .iter()
+        .filter(|p| !p.starts_with("cmd:") && !p.starts_with("mcp:") && looks_like_glob(p))
+        .map(|p| {
+            format!(
+                "hold pattern {p:?} is a regex, where `*` repeats what is before it; \
+                 if it is meant as a command glob, write \"cmd:{p}\""
+            )
+        })
+        .collect();
+    match compile_hold(patterns) {
+        Ok(hold) => (hold, warnings),
+        Err(e) => {
+            let why = format!("[policy] hold has a rule that does not compile, so every request is held: {e}");
+            warnings.insert(0, why.clone());
+            (
+                Hold {
+                    all: Some(why),
+                    ..Hold::default()
+                },
+                warnings,
+            )
+        }
+    }
+}
+
+/// Whether a regex reads like a glob: `*` after a space, where a regex repeats the space. (A
+/// leading `*` does not compile, and the compile error says the same.)
+fn looks_like_glob(pattern: &str) -> bool {
+    pattern.contains(" *")
+}
+
+/// Whether `[policy] allow_tools` names `tool`: exactly, or by a glob (`mcp__memoryos__*`).
+pub fn tool_allowed(allow_tools: &[String], tool: &str) -> bool {
+    allow_tools.iter().any(|allowed| {
+        allowed == tool || (allowed.contains('*') && glob_regex(allowed).is_ok_and(|re| re.is_match(tool)))
+    })
 }
 
 /// Paths outside the worker's directory that its supervisor allowed for one task
@@ -135,7 +189,7 @@ fn decide_with(
     if let Some(why) = held(tool, detail, hold) {
         return Decision::Ask(why);
     }
-    if allow_tools.iter().any(|allowed| allowed == tool) {
+    if tool_allowed(allow_tools, tool) {
         return Decision::Allow("allowed_tool".into());
     }
     if is_file_call(tool, detail) {
@@ -734,6 +788,9 @@ fn mcp_call(tool: &str, detail: &str) -> Option<(String, String)> {
 /// Why a tool call is held by `hold`, or `None` when no rule holds it. A shell command that
 /// cannot be read (a detail cut short) is held too.
 pub fn held(tool: &str, detail: &str, hold: &Hold) -> Option<String> {
+    if let Some(why) = &hold.all {
+        return Some(why.clone());
+    }
     let rule = |src: &str| Some(format!("matched hold rule: {src}"));
     match parse(tool, detail) {
         Parsed::Mcp { server, tool } => hold
@@ -2244,6 +2301,20 @@ mod tests {
             &hold,
             Some(test_home()),
         ));
+    }
+
+    #[test]
+    fn allow_tools_takes_globs_and_a_regex_that_reads_as_a_glob_is_warned_about() {
+        let allow = vec!["mcp__memoryos__*".to_owned(), "Read".to_owned()];
+        assert!(tool_allowed(&allow, "mcp__memoryos__page_read"));
+        assert!(tool_allowed(&allow, "Read"));
+        assert!(!tool_allowed(&allow, "mcp__slack__send"));
+        assert!(!tool_allowed(&allow, "ReadX"));
+
+        let (_, warnings) = compile_hold_or_all(&["git push * main".into()]);
+        assert!(warnings[0].contains("cmd:git push * main"), "{warnings:?}");
+        let (_, warnings) = compile_hold_or_all(&["cmd:git push * main".into()]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

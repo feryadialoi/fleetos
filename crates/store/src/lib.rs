@@ -607,6 +607,49 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Move a worker under `supervisor`, with `lineage` above it (`fleetos adopt`).
+    pub fn set_worker_supervisor(
+        &self,
+        name: &str,
+        supervisor: &str,
+        lineage: &[String],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET supervisor = ?2, lineage = ?3 WHERE name = ?1",
+            params![name, supervisor, serde_json::json!(lineage).to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The unfinished tasks of `worker` now go to `supervisor` (`fleetos adopt`), under the
+    /// root supervisor `root`. Returns their ids.
+    pub fn set_open_tasks_supervisor(
+        &self,
+        worker: &str,
+        supervisor: &str,
+        root: &str,
+    ) -> Result<Vec<Uuid>> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE tasks SET supervisor = ?2, root = ?3 WHERE worker = ?1
+             AND state IN ('queued', 'running', 'awaiting_approval', 'checking') RETURNING id",
+        )?;
+        let ids = stmt
+            .query_map(params![worker, supervisor, root], |r| r.get::<_, String>(0))?
+            .filter_map(|id| id.ok()?.parse().ok())
+            .collect();
+        Ok(ids)
+    }
+
+    /// The unfinished tasks of `worker` now count under the root supervisor `root`.
+    pub fn set_open_tasks_root(&self, worker: &str, root: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET root = ?2 WHERE worker = ?1
+             AND state IN ('queued', 'running', 'awaiting_approval', 'checking')",
+            params![worker, root],
+        )?;
+        Ok(())
+    }
+
     pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",

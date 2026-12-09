@@ -53,6 +53,8 @@ pub(super) struct WorkerSlot {
     background_waits: u64,
     /// A terminal worker's PTY, which `fleetos attach` joins.
     pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
+    /// Its process, which leads its own process group: what runs under it acts as it.
+    pub(super) pid: Option<u32>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -143,7 +145,8 @@ impl Workers {
                 "supervisor_limit",
                 format!(
                     "{supervisor} has {own} live workers, and max_workers_per_supervisor is \
-                     {}; kill one first",
+                     {}; kill one first, or raise [limits] max_workers_per_supervisor in \
+                     config.toml (it applies to the next spawn, no restart)",
                     limits.max_workers_per_supervisor
                 ),
             ));
@@ -152,7 +155,9 @@ impl Workers {
             return Err(refused(
                 "machine_limit",
                 format!(
-                    "this machine has {} live workers, and max_workers is {}; one must end first",
+                    "this machine has {} live workers, and max_workers is {}; one must end first, \
+                     or raise [limits] max_workers in config.toml (it applies to the next spawn, \
+                     no restart)",
                     supervisors.len(),
                     limits.max_workers
                 ),
@@ -198,6 +203,7 @@ struct Exiting {
     orphans: Vec<Uuid>,
 }
 
+#[derive(Clone)]
 struct Approval {
     /// The driver's own request id.
     request: String,
@@ -335,7 +341,7 @@ fn approval_verdict(
             {
                 return Verdict::Ask(Some(why));
             }
-            if allow_tools.iter().any(|t| t == tool) {
+            if policy::tool_allowed(allow_tools, tool) {
                 return Verdict::Allow("allowed_tool".into());
             }
             Verdict::Allow("auto".into())
@@ -413,21 +419,33 @@ pub(super) struct SpawnParams {
     /// What it is for, in at most 4 words: it is named `<kind>.<words-joined-by-dashes>`
     /// instead of `<kind>.<project>.w<n>`.
     name: Option<String>,
+    /// Spawn it under this local worker or live agent session instead of the caller. Only the
+    /// human may (DESIGN.md section 16.24).
+    supervisor: Option<String>,
 }
 
 /// The longest name a spawn may give, in words.
 const NAME_WORDS: usize = 4;
 
 /// `add receipt function` as a worker name's part: lowercase words of letters and digits,
-/// joined by dashes. Refused when it has none, or more than [`NAME_WORDS`].
+/// joined by dashes. Words are what spaces split, so a ticket key or a name with dashes
+/// (`CPL-2579 drop ngmis-admin`) is one word each and keeps its dashes inside. Refused when it
+/// has no letters or digits, or more than [`NAME_WORDS`] words.
 pub(super) fn name_part(name: &str) -> Result<String, RpcError> {
     let words: Vec<String> = name
-        .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        .split_whitespace()
         .map(|w| {
-            w.chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect::<String>()
-                .to_ascii_lowercase()
+            // `-`, `_` and `.` inside a word become one dash; other characters are dropped.
+            let mut part = String::new();
+            for c in w.chars() {
+                if c.is_ascii_alphanumeric() {
+                    part.push(c.to_ascii_lowercase());
+                } else if matches!(c, '-' | '_' | '.') && !part.is_empty() && !part.ends_with('-')
+                {
+                    part.push('-');
+                }
+            }
+            part.trim_end_matches('-').to_owned()
         })
         .filter(|w| !w.is_empty())
         .collect();
@@ -438,7 +456,8 @@ pub(super) fn name_part(name: &str) -> Result<String, RpcError> {
     }
     if words.len() > NAME_WORDS {
         return Err(RpcError::invalid_params(format!(
-            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS}",
+            "name {name:?} has {} words; a worker's name is at most {NAME_WORDS} (words are \
+             split by spaces)",
             words.len()
         )));
     }
@@ -656,6 +675,15 @@ pub(super) struct PruneParams {
 }
 
 #[derive(Deserialize)]
+pub(super) struct AdoptParams {
+    #[serde(rename = "as")]
+    caller: String,
+    worker: String,
+    /// The new supervisor: a local worker, a live agent session, or `human`.
+    to: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct KillParams {
     #[serde(rename = "as")]
     caller: String,
@@ -742,6 +770,13 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
                 format!("\nrequest_id: {id}\n{held}{answer}"),
             )
         }
+        // Sent after the worker's supervisor changed, so it reaches the new one.
+        "adopted" => format!(
+            "{subject}: now supervised by you, moved from {} by {}. Its unfinished tasks and \
+             open approvals come to you; fleetos_status shows it.",
+            field("from"),
+            field("by")
+        ),
         "exited" => fit(
             format!("{subject}: exited\nexit code {}: ", data["code"]),
             field("stderr"),
@@ -1065,6 +1100,7 @@ fn create_worktree(
     worker: &str,
     spawner: Option<&str>,
     base: Option<&str>,
+    delegated: &identity::Delegated,
 ) -> Result<(String, String), RpcError> {
     let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
@@ -1087,14 +1123,21 @@ fn create_worktree(
     if let Some(spawner) = spawner {
         git.env("FLEETOS_WORKER", spawner).env("FLEETOS_MANAGED", "1");
     }
-    let output = git
-        .output()
-        .map_err(|e| {
-            RpcError::app(
-                "worktree_failed",
-                format!("cannot run git worktree add: {e}"),
-            )
-        })?;
+    let cannot = |e: std::io::Error| {
+        RpcError::app(
+            "worktree_failed",
+            format!("cannot run git worktree add: {e}"),
+        )
+    };
+    let child = git
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(cannot)?;
+    // Its hooks run for the spawner: the `fleetos` CLI in them is that worker.
+    let _as_spawner = spawner.map(|s| delegated.hold(Some(child.id()), s));
+    let output = child.wait_with_output().map_err(cannot)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let message = if stderr.is_empty() {
@@ -1108,6 +1151,13 @@ fn create_worktree(
 }
 
 impl Daemon {
+    /// Whether `name` supervises `worker`, directly or from higher up.
+    pub(super) fn is_above(&self, name: &str, worker: &str) -> bool {
+        self.workers()
+            .get(worker)
+            .is_some_and(|w| w.lineage.iter().any(|a| a == name))
+    }
+
     pub(super) fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1141,7 +1191,7 @@ impl Daemon {
 
     /// [`Daemon::event`] of a worker that ran `model`: empty for none, `None` when no worker
     /// of that name is known.
-    fn event_of(
+    pub(super) fn event_of(
         self: &Arc<Self>,
         task: Option<Uuid>,
         worker: &str,
@@ -1406,6 +1456,23 @@ impl Daemon {
 
     pub(super) fn spawn_worker(self: &Arc<Self>, p: SpawnParams) -> RpcResult {
         let me = self.actor(&p.caller)?;
+        let supervisor = match p.supervisor.as_deref().filter(|s| *s != p.caller) {
+            None => p.caller.clone(),
+            Some(_) if p.caller != HUMAN => {
+                return Err(refused(
+                    "supervisor_not_yours",
+                    format!(
+                        "{} may spawn only under itself; only the human, from their own \
+                         terminal, spawns under another supervisor",
+                        p.caller
+                    ),
+                ));
+            }
+            Some(s) => {
+                self.check_local_caller(s)?;
+                s.to_owned()
+            }
+        };
         let cwd = p
             .cwd
             .clone()
@@ -1441,10 +1508,10 @@ impl Daemon {
         let mode = Mode {
             permissions: p
                 .permissions
-                .unwrap_or_else(|| self.cfg.policy.default.unwrap_or_default()),
+                .unwrap_or_else(|| self.live.get().default.unwrap_or_default()),
             hold: p.hold.unwrap_or(true),
         };
-        let under = Under::Supervisor(p.caller);
+        let under = Under::Supervisor(supervisor);
         let base = p.base.filter(|b| !b.trim().is_empty());
         if base.is_some() && !p.worktree {
             return Err(RpcError::invalid_params("base goes with worktree: true"));
@@ -1495,6 +1562,10 @@ impl Daemon {
             if !mcp.is_empty() {
                 notes.push(format!("[workers] mcp: {}", mcp.join("; ")));
             }
+        }
+        // A broken hold rule holds everything; the supervisor should know why, and tell its user.
+        for w in &self.live.get().warnings {
+            notes.push(format!("config.toml: {w}; tell your user"));
         }
         if !notes.is_empty() {
             out["note"] = json!(notes.join(" "));
@@ -1570,7 +1641,8 @@ impl Daemon {
         lineage: &[String],
         root: Option<&str>,
     ) -> Result<bool, RpcError> {
-        if !self.workers().reserve(name, lineage, &self.cfg.limits)? {
+        let limits = self.live.get().limits;
+        if !self.workers().reserve(name, lineage, &limits)? {
             return Ok(false);
         }
         // git runs outside the workers lock; the reservation keeps the name meanwhile.
@@ -1584,7 +1656,7 @@ impl Daemon {
     /// Where the budget's window starts and when it starts anew: the local midnights before
     /// and after now for a daily budget, neither for one of all time.
     fn budget_window(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
-        match self.cfg.limits.budget_window {
+        match self.live.get().limits.budget_window {
             BudgetWindow::Day => {
                 let start = (self.clock)().replace_time(time::Time::MIDNIGHT);
                 Some((start, start + time::Duration::days(1)))
@@ -1596,7 +1668,7 @@ impl Daemon {
     /// Refuse more work under `root` once its subtree is over `subtree_token_budget`. The
     /// subtrees below it are parts of its own, so none of them can be over while it is not.
     fn check_budget(&self, root: &str) -> Result<(), RpcError> {
-        let Some(budget) = self.cfg.limits.subtree_token_budget else {
+        let Some(budget) = self.live.get().limits.subtree_token_budget else {
             return Ok(());
         };
         let window = self.budget_window();
@@ -1627,7 +1699,8 @@ impl Daemon {
 
     /// The limits as enforced, and with a budget what each root supervisor's subtree has used.
     pub(super) fn limits(&self) -> RpcResult {
-        let limits = &self.cfg.limits;
+        let live = self.live.get();
+        let limits = &live.limits;
         let mut used = HashMap::new();
         let window = self.budget_window();
         let since = window.map(|(start, _)| start);
@@ -1653,6 +1726,7 @@ impl Daemon {
                 resets.format(&time::format_description::well_known::Rfc3339).ok()
             }),
             "subtree_tokens": used,
+            "config_warnings": live.warnings,
         }))
     }
 
@@ -1669,7 +1743,7 @@ impl Daemon {
             // git can fail after making both, as when the repository's checkout hook does.
             // Neither was there when the name was reserved, so what is there now is ours.
             let spawner = Some(row.supervisor.as_str()).filter(|s| self.is_worker(s));
-            let (path, branch) = create_worktree(root, &row.name, spawner, base).inspect_err(|_| {
+            let (path, branch) = create_worktree(root, &row.name, spawner, base, &self.delegated).inspect_err(|_| {
                 if !worktree_free(root, &row.name) {
                     remove_worktree(root, &row.name);
                 }
@@ -1888,6 +1962,7 @@ impl Daemon {
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
                 terminal: handle.terminal,
+                pid: handle.pgid,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2017,13 +2092,14 @@ impl Daemon {
                         read: allow.map_or(&[][..], |a| &a.read),
                         write: allow.map_or(&[][..], |a| &a.write),
                     };
+                    let live = self.live.get();
                     match approval_verdict(
                         mode,
                         std::path::Path::new(&cwd),
                         &tool,
                         &full,
-                        &self.policy_hold,
-                        &self.cfg.policy.allow_tools,
+                        &live.hold,
+                        &live.allow_tools,
                         extra,
                     ) {
                         Verdict::Allow(rule) => {
@@ -2315,7 +2391,7 @@ impl Daemon {
         let log = self.home.join(format!("check-{task}.log"));
         tokio::spawn(async move {
             let report = tokio::select! {
-                report = check::run(&worker, &command, &cwd, limit, &log) => Some(report),
+                report = check::run(&worker, &command, &cwd, limit, &log, &d.delegated) => Some(report),
                 signal = cancelled => match signal {
                     Ok(()) => None,
                     // The worker exited, which has already failed the task.
@@ -2852,6 +2928,8 @@ impl Daemon {
                 "tool": tool, "detail": detail, "full": full, "approvals": approvals,
             }));
         }
+        // Requests agents raised for the human (DESIGN.md section 16.26).
+        out.extend(self.human_asks_listed());
         Ok(Value::Array(out))
     }
 
@@ -2984,6 +3062,11 @@ impl Daemon {
 
     pub(super) fn approve(self: &Arc<Self>, p: ApproveParams) -> RpcResult {
         self.actor(&p.caller)?;
+        if let Some(answered) =
+            self.answer_human_ask(&p.caller, &p.request_id, p.allow, p.note.as_deref())
+        {
+            return answered;
+        }
         let found = self.workers().iter().find_map(|(name, w)| {
             w.approvals.get(&p.request_id).map(|a| {
                 (
@@ -3167,6 +3250,151 @@ impl Daemon {
                 d.escalate_cancel(&worker, id);
             }
         });
+    }
+
+    /// Move a running worker, with the workers below it, under another supervisor (DESIGN.md
+    /// section 16.25). Its process, session, pane and running task stay as they are; its
+    /// unfinished tasks and open approvals now go to the new supervisor. Only the human may.
+    pub(super) fn adopt(self: &Arc<Self>, p: AdoptParams) -> RpcResult {
+        if p.caller != HUMAN {
+            return Err(refused(
+                "adopt_human_only",
+                format!(
+                    "only the human, from their own terminal, moves a worker to another \
+                     supervisor; this caller is {}",
+                    p.caller
+                ),
+            ));
+        }
+        if p.to != HUMAN {
+            self.check_local_caller(&p.to)?;
+        }
+        let limits = self.live.get().limits;
+        // Everything checked and changed in one step under the lock.
+        let (old, moved, root, approvals) = {
+            let mut workers = self.workers();
+            let Some(slot) = workers.get(&p.worker) else {
+                return Err(RpcError::app("unknown_worker", format!("no worker {}", p.worker)));
+            };
+            if slot.info.state == "exited" || slot.stopping {
+                return Err(refused(
+                    "worker_exited",
+                    format!("{} has exited or is stopping", p.worker),
+                ));
+            }
+            let old = slot.info.supervisor.clone();
+            if old == p.to {
+                return Err(RpcError::invalid_params(format!(
+                    "{} is already supervised by {}",
+                    p.worker, p.to
+                )));
+            }
+            if p.to == p.worker || workers.get(&p.to).is_some_and(|t| t.lineage.contains(&p.worker))
+            {
+                return Err(refused(
+                    "adopt_cycle",
+                    format!("{} is {} or below it", p.to, p.worker),
+                ));
+            }
+            let new_lineage = workers.lineage_under(&p.to);
+            if workers.orphaned(&new_lineage) {
+                return Err(refused(
+                    "supervisor_stopping",
+                    format!("{} or a worker above it is stopping or has exited", p.to),
+                ));
+            }
+            let old_len = slot.lineage.len();
+            // The worker and each worker below it, with its lineage below the moved one.
+            let mut subtree: Vec<(String, Vec<String>)> = workers
+                .iter()
+                .filter(|(n, w)| *n == &p.worker || w.lineage.contains(&p.worker))
+                .map(|(n, w)| (n.clone(), w.lineage.get(old_len..).unwrap_or_default().to_vec()))
+                .collect();
+            subtree.sort_by_key(|(_, below)| below.len());
+            let deepest = new_lineage.len() + subtree.last().map_or(0, |(_, b)| b.len());
+            if deepest > usize::from(limits.max_depth) {
+                return Err(refused(
+                    "depth_limit",
+                    format!(
+                        "under {} the workers of {} would reach depth {deepest}, over max_depth \
+                         {}",
+                        p.to, p.worker, limits.max_depth
+                    ),
+                ));
+            }
+            let own = workers
+                .values()
+                .filter(|w| w.info.state != "exited" && w.info.supervisor == p.to)
+                .count();
+            if own >= usize::from(limits.max_workers_per_supervisor) {
+                return Err(refused(
+                    "supervisor_limit",
+                    format!(
+                        "{} has {own} live workers, and max_workers_per_supervisor is {}; raise \
+                         [limits] max_workers_per_supervisor in config.toml (no restart)",
+                        p.to, limits.max_workers_per_supervisor
+                    ),
+                ));
+            }
+            let root = new_lineage.first().cloned().unwrap_or_else(|| p.to.clone());
+            let mut moved = Vec::with_capacity(subtree.len());
+            for (name, below) in subtree {
+                let Some(w) = workers.get_mut(&name) else { continue };
+                let mut lineage = new_lineage.clone();
+                lineage.extend(below);
+                w.info.supervisor = lineage.last().cloned().unwrap_or_default();
+                w.info.depth = lineage.len();
+                w.info.root = root.clone();
+                w.lineage = lineage.clone();
+                moved.push((name, w.info.supervisor.clone(), lineage));
+            }
+            // Its open requests, and the mode and directory they were asked under.
+            let approvals = workers
+                .get(&p.worker)
+                .map(|w| {
+                    let open: Vec<(String, Approval)> =
+                        w.approvals.iter().map(|(id, a)| (id.clone(), a.clone())).collect();
+                    (open, w.info.mode(), w.info.cwd.clone())
+                })
+                .unwrap_or_default();
+            (old, moved, root, approvals)
+        };
+        let tasks = {
+            let store = self.store();
+            for (name, supervisor, lineage) in &moved {
+                store
+                    .set_worker_supervisor(name, supervisor, lineage)
+                    .map_err(store_err)?;
+            }
+            let tasks = store
+                .set_open_tasks_supervisor(&p.worker, &p.to, &root)
+                .map_err(store_err)?;
+            // The workers below keep their supervisors; their open tasks count under the new root.
+            for (name, ..) in moved.iter().filter(|(n, ..)| *n != p.worker) {
+                store.set_open_tasks_root(name, &root).map_err(store_err)?;
+            }
+            tasks
+        };
+        eprintln!("fleetosd: {} adopted by {} from {old}", p.worker, p.to);
+        self.event(
+            None,
+            &p.worker,
+            "adopted",
+            json!({ "from": old, "to": p.to, "by": p.caller, "tasks": tasks, "moved": moved.iter().map(|(n, ..)| n).collect::<Vec<_>>() }),
+        );
+        // What waits on an answer is asked of the new supervisor.
+        let (open, mode, cwd) = approvals;
+        for (request_id, a) in open {
+            let approvals = self.store().task(a.task).ok().flatten().map(|t| t.approvals);
+            self.event(
+                Some(a.task),
+                &p.worker,
+                "approval_needed",
+                json!({ "request_id": request_id, "tool": a.tool, "detail": a.detail, "approvals": approvals, "supervisor": p.to, "held_by_policy": a.held, "policy": mode.permissions.as_str(), "cwd": cwd }),
+            );
+        }
+        let status = self.workers().get(&p.worker).map(|w| w.info.clone());
+        Ok(json!({ "worker": p.worker, "from": old, "to": p.to, "tasks": tasks, "status": status }))
     }
 
     /// Move an unfinished task to another worker: cancel it with wrap-up, then give the new
@@ -3529,6 +3757,12 @@ mod tests {
         assert_eq!(name_part("fix  the_login-bug!").ok().as_deref(), Some("fix-the-login-bug"));
         assert!(name_part("one two three four five").is_err());
         assert!(name_part(" -- ").is_err());
+        // Spaces split words; dashes inside a ticket key or a name do not.
+        assert_eq!(
+            name_part("CPL-2579 drop ngmis-admin").ok().as_deref(),
+            Some("cpl-2579-drop-ngmis-admin")
+        );
+        assert!(name_part("a b c d e-f").is_err());
     }
 
 
@@ -3635,6 +3869,13 @@ mod tests {
         let paths = Paths::new(home);
         let cfg = Config::load(&paths.config()).expect("default config");
         let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
+        let live = live::LiveConfig::new(
+            paths.config(),
+            live::Live {
+                hold: policy::Hold::default(),
+                ..live::Live::from_config(&cfg)
+            },
+        );
         Arc::new(Daemon {
             store: Mutex::new(Store::open_in_memory().expect("store")),
             notify: Notify::new(),
@@ -3650,7 +3891,9 @@ mod tests {
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),
-            policy_hold: policy::Hold::default(),
+            live,
+            delegated: identity::Delegated::default(),
+            human_asks: human_ask::HumanAsks::default(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
@@ -3774,6 +4017,7 @@ mod tests {
             steps: steps::StepGuard::default(),
             background_waits: 0,
             terminal: None,
+            pid: None,
         }
     }
 
@@ -4088,8 +4332,8 @@ mod tests {
         let runtime = idle_runtime();
         let _inside = runtime.enter();
         let home = tempfile::tempdir().expect("tempdir");
-        let (mut d, cwd) = spawning_daemon(home.path(), "true");
-        Arc::get_mut(&mut d).expect("sole owner").cfg.limits.max_workers = 1;
+        let (d, cwd) = spawning_daemon(home.path(), "true");
+        d.live.edit(|l| l.limits.max_workers = 1);
         // The first spawn is held in its worktree's hook: it has a name and no worker yet.
         let (reached, go) = (home.path().join("reached"), home.path().join("go"));
         let hook = format!(

@@ -31,6 +31,24 @@ pub fn ancestry() -> Vec<u32> {
     )
 }
 
+/// `pid`'s chain (itself, then its ancestors nearest first, stopping before pid 1) and its
+/// process group, from the process table. `None` when the table cannot be read.
+pub fn chain_of(pid: u32) -> Option<(Vec<u32>, Option<u32>)> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pgid = text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next()?.parse::<u32>().ok()? == pid)
+            .then(|| it.nth(1)?.parse().ok())
+            .flatten()
+    });
+    Some((chain(pid, &parse(&text)), pgid))
+}
+
 fn parse(ps: &str) -> HashMap<u32, u32> {
     ps.lines()
         .filter_map(|l| {
@@ -91,6 +109,13 @@ mod tests {
         let t = parse("  1 0\n 10 1\n 20 10\n 30 20\n junk\n");
         assert_eq!(chain(30, &t), vec![30, 20, 10]);
         assert_eq!(chain(99, &t), vec![99]);
+    }
+
+    #[test]
+    fn chain_of_this_process_matches_its_ancestry_and_group() {
+        let (chain, pgid) = chain_of(std::process::id()).expect("process table");
+        assert_eq!(chain, ancestry());
+        assert!(pgid.is_some());
     }
 
     #[test]

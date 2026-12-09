@@ -683,6 +683,167 @@ fn top_nests_workers_under_their_supervisors_and_counts_their_tokens() {
     assert!(at(&format!("   ├─   {helper}")) < at(&format!("   └─   {second}")), "{frame}");
 }
 
+/// fleetosd knows a caller by its process, not by `FLEETOS_WORKER` (DESIGN.md section 16.24).
+#[test]
+fn a_caller_is_the_worker_or_agent_session_its_process_runs_in() {
+    let d = Daemon::start("max_depth = 2\n");
+    let fleetos = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &d.home)
+            .env_remove("FLEETOS_WORKER")
+            .current_dir(&d.cwd)
+            .output()
+            .expect("run fleetos");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let lead = d.spawn("human");
+    let other = d.spawn("human");
+
+    // From the person's terminal, a spawn may go under another supervisor.
+    let (ok, out) = fleetos(&["spawn", "--kind", "pi", "--no-pane", "--supervisor", &lead]);
+    assert!(ok, "{out}");
+    let placed = name_of(&serde_json::from_str::<Value>(&out).expect("json")["name"]);
+    assert_eq!(d.status(&placed)["supervisor"], json!(lead));
+
+    // In a worker's shell, unsetting the variable does not make it the human: the spawn is
+    // its own child, and another worker's name is refused.
+    let spawned = d.shell_json(&lead, "env -u FLEETOS_WORKER fleetos spawn --kind pi --no-pane");
+    let child = name_of(&spawned["name"]);
+    assert_eq!(d.status(&child)["supervisor"], json!(lead));
+    let said = d.shell_refused(&lead, &format!("FLEETOS_WORKER={other} fleetos kill {other}"));
+    assert!(said.contains(&format!("inside worker {lead}")), "{said}");
+    let said = d.shell_refused(&lead, &format!("fleetos spawn --kind pi --supervisor {other}"));
+    assert!(said.contains("supervisor_not_yours"), "{said}");
+    assert_eq!(d.status(&other)["state"], json!("idle"));
+
+    // Under an agent session, a plain `fleetos spawn` is that session's.
+    let mut session = Mcp::start(&d.home, "claude", "home", &d.cwd);
+    let me = name_of(&session.tool("fleetos_whoami", json!({}))["name"]);
+    let (ok, out) = fleetos(&["spawn", "--kind", "pi", "--no-pane"]);
+    assert!(ok, "{out}");
+    let theirs = name_of(&serde_json::from_str::<Value>(&out).expect("json")["name"]);
+    assert_eq!(d.status(&theirs)["supervisor"], json!(me));
+}
+
+/// `fleetos adopt` moves a running worker under another supervisor (DESIGN.md section 16.25).
+#[test]
+fn the_human_adopts_a_running_worker_into_an_agents_tree() {
+    let d = Daemon::start("max_depth = 2\n");
+    let fleetos = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &d.home)
+            .env_remove("FLEETOS_WORKER")
+            .current_dir(&d.cwd)
+            .output()
+            .expect("run fleetos");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    // The agent session runs under a shell of its own, so this test's process is the human.
+    let mut agent = Mcp::start_under_shell(&d.home, "claude", "home", &d.cwd);
+    let me = name_of(&agent.tool("fleetos_whoami", json!({}))["name"]);
+
+    // A worker the human spawned, waiting on an approval its supervisor answers.
+    let asker = d.spawn_kind("human", "claude");
+    let (task, request) = d.ask_approval(&asker, "supervisor");
+    let (ok, out) = fleetos(&["adopt", &asker, "--to", &me]);
+    assert!(ok, "{out}");
+    let status = d.status(&asker);
+    assert_eq!(status["supervisor"], json!(me), "{status}");
+    assert_eq!(status["state"], json!("awaiting_approval"), "{status}");
+    assert_eq!(d.task(&task)["supervisor"], json!(me));
+
+    // The agent hears that the worker is its own now, and gets the open request again.
+    let mut said = String::new();
+    while !said.contains(&request) {
+        let got = agent.tool("fleetos_wait", json!({ "any": true, "timeout_s": 10 }));
+        let text = got["messages"][0]["text"].as_str().unwrap_or_default().to_owned();
+        assert!(!text.is_empty(), "no mail with the request: {said}");
+        said += &text;
+    }
+    assert!(said.contains("now supervised by you"), "{said}");
+    agent.tool("fleetos_approve", json!({ "request_id": request, "allow": true }));
+    d.until_task(&task, "running");
+
+    // Not into its own tree, not over the depth limit, and only by the human.
+    let lead = d.spawn("human");
+    let child = name_of(&d.shell_json(&lead, "fleetos spawn --kind pi --no-pane")["name"]);
+    let (ok, out) = fleetos(&["adopt", &lead, "--to", &child]);
+    assert!(!ok && out.contains("adopt_cycle"), "{out}");
+    let (ok, out) = fleetos(&["adopt", &lead, "--to", &asker]);
+    assert!(!ok && out.contains("depth_limit"), "{out}");
+    let other = d.spawn("human");
+    let said = d.shell_refused(&lead, &format!("fleetos adopt {other} --to {lead}"));
+    assert!(said.contains("adopt_human_only"), "{said}");
+    assert_eq!(d.status(&other)["supervisor"], json!("human"));
+
+    // A worker with its own worker moves whole.
+    let (ok, out) = fleetos(&["adopt", &lead, "--to", &me]);
+    assert!(ok, "{out}");
+    let below = d.status(&child);
+    assert_eq!(below["supervisor"], json!(lead), "{below}");
+    assert_eq!(below["root"], json!(me), "{below}");
+    assert_eq!(below["depth"], json!(2), "{below}");
+}
+
+/// A request only the human answers (DESIGN.md section 16.26).
+#[test]
+fn an_agent_asks_the_human_and_only_the_human_answers() {
+    let d = Daemon::start("");
+    let fleetos = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &d.home)
+            .env_remove("FLEETOS_WORKER")
+            .current_dir(&d.cwd)
+            .output()
+            .expect("run fleetos");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    // Under a shell of its own, so this test's process is the human.
+    let mut agent = Mcp::start_under_shell(&d.home, "claude", "home", &d.cwd);
+    let me = name_of(&agent.tool("fleetos_whoami", json!({}))["name"]);
+    let asked = agent.tool(
+        "fleetos_request_approval",
+        json!({ "question": "Install the new build with cargo install", "detail": "cargo install --path crates/cli" }),
+    );
+    let request = name_of(&asked["request_id"]);
+    let open = d.call("approvals", json!({}));
+    let listed = open.as_array().and_then(|all| all.iter().find(|a| a["request_id"] == json!(request)));
+    let listed = listed.unwrap_or_else(|| panic!("not listed: {open}"));
+    assert_eq!(listed["worker"], json!(me));
+    assert_eq!(listed["tool"], json!("request_approval"));
+
+    // Not the agent itself, and not a worker.
+    let r = agent.request(
+        "tools/call",
+        json!({ "name": "fleetos_approve", "arguments": { "request_id": request, "allow": true } }),
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r.to_string().contains("human_only"), "{r}");
+    let worker = d.spawn("human");
+    let said = d.shell_refused(&worker, &format!("fleetos approve {request} --allow"));
+    assert!(said.contains("only the human answers"), "{said}");
+
+    // The human answers; the agent reads it on the thread, from `human`.
+    let (ok, out) = fleetos(&["approve", &request, "--allow", "--note", "go ahead"]);
+    assert!(ok, "{out}");
+    let got = agent.tool("fleetos_wait", json!({ "thread": asked["thread"], "timeout_s": 10 }));
+    let message = &got["messages"][0];
+    assert_eq!(message["from"], json!("human"), "{got}");
+    let text = message["text"].as_str().unwrap_or_default();
+    assert!(text.contains("allowed") && text.contains("go ahead"), "{text}");
+    let open = d.call("approvals", json!({}));
+    assert!(!open.to_string().contains(&request), "{open}");
+}
+
 #[test]
 fn the_cli_in_a_workers_shell_acts_as_that_worker() {
     let d = Daemon::start("max_depth = 2\n");

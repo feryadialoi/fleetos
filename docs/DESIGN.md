@@ -1609,3 +1609,98 @@ nothing listens unless someone started it, and the daemon keeps its one unix soc
 - The page follows the MemoryOS and PlanOS layout (rail, stat cards, lists, drawer, light and
   dark) with its own colors: a harbor blue accent on cool slate grays. Amber still means it
   waits on you, red that something failed.
+
+### 16.23 Config a running daemon follows, and rules that fail closed (2026-12-09)
+
+Found by an agent running 9 workers on tickets (feedback of 2026-12-08).
+
+- **`[limits]` and `[policy]` are read again** on each spawn, approval request, wake and limits
+  read, whenever config.toml's modification time or size changed (`server/live.rs`). A raised
+  `max_workers_per_supervisor` applies to the next spawn without a restart that would end the
+  live workers. `max_concurrent_wakes` is the one limit read only at start. A file that no longer
+  parses keeps the last good settings, with a warning.
+- **A hold rule that does not compile holds every request** instead of stopping the daemon. A
+  daemon that would not start left agents with only "connection refused", which is worse than a
+  supervisor asked too often. The warning goes to the log and to `config_warnings` in the limits
+  read. The regex error says how to write the rule as `cmd:` or `mcp:`, since `*merge_pull_request*`
+  (an MCP tool) and `git push * main` (a command) were meant as globs. A bare regex with ` *` in
+  it compiles but repeats the space; it gets a warning that names the `cmd:` form.
+- **Why a daemon would not start reaches the caller.** `ensure_running` loads config.toml first
+  and returns its parse error, and when the daemon still does not answer, the lines it wrote to
+  the log while starting.
+- `[policy] allow_tools` takes globs (`mcp__memoryos__*`), so a brief that has every worker read
+  a MemoryOS page does not raise one approval per worker.
+- A worker's name counts words split by spaces only: `CPL-2579 drop ngmis-admin` is 3 words and
+  names `claude.cpl-2579-drop-ngmis-admin`.
+- The limit refusals name the config key to raise.
+
+### 16.24 A caller is known by its process (2026-12-09)
+
+The `fleetos` CLI named its caller from `FLEETOS_WORKER`, so any process could act as any
+endpoint: `env -u FLEETOS_WORKER fleetos approve ...` in a worker's shell acted as `human`, and
+the variable set to an agent's name spawned workers under that agent (feedback of 2026-12-08).
+
+fleetosd now reads the peer's pid from the socket (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID` on
+macOS) and walks its ancestry once per connection, for a request that carries `as` or is
+`register`, `attach`, `pair` or `unpair` (`server/identity.rs`):
+
+- Under a worker's process, or in its process group, the caller is that worker, whatever it
+  claims. So is a process fleetosd runs for a worker: a task's check, and `git worktree add`
+  with its hooks for a worker's spawn.
+- Else, under an agent session whose `fleetos mcp` registered (its parent is the agent), the
+  caller is that session. It may claim another endpoint registered under the same agent, never
+  `human`. A plain `fleetos spawn` in an agent's shell so puts the worker under the agent, which
+  is what the agent in the feedback wanted.
+- Else (a terminal, a script, `[notify]`) the claim stands: that is the person.
+
+The walk stops at fleetosd, whose own parents (the session that started it) say nothing of its
+children. A refused claim is `not_this_caller`. A worker also cannot register another name or
+pair hosts, and a worker or agent session cannot join a terminal it is not above. `register` keeps the sent ancestry only when it
+starts with the peer's pid.
+
+`fleetos spawn --supervisor <name>` (human only, local) puts a new worker under a worker or a
+live agent session, so a CLI spawn can join an agent's tree.
+
+Limits: everything runs as one user, so this stops acting as someone else by accident or by an
+environment variable. It is no sandbox: a process that leaves its tree on purpose (`setsid` and
+a double fork) is seen as the person. An agent session may still register an endpoint under a
+worker's name; it is attended, and the guarantee is for workers.
+
+### 16.25 Moving a running worker to another supervisor (2026-12-09)
+
+An agent spawned 3 of 9 workers from the CLI as `human`, and could not bring them under itself
+without killing them mid-task (feedback of 2026-12-08). `handover` moves a task, not a worker.
+
+`fleetos adopt <worker> --to <supervisor>` (RPC `adopt`) moves a running worker, with every
+worker below it, under a local worker, a live agent session, or `human`:
+
+- Only the human may (identity of section 16.24), and only on this machine.
+- Refused when the target is the worker or below it (`adopt_cycle`), would put the deepest
+  worker of the moved tree over `max_depth`, or already has `max_workers_per_supervisor` live
+  workers. The machine total does not change.
+- In one step under the workers lock: each moved worker's lineage, depth and root, and the
+  supervisor of the adopted one. The stored rows follow, the adopted worker's unfinished tasks
+  get the new supervisor and root, and those of the workers below it the new root.
+- The process, its session, its pane and the running task are untouched. The `adopted` event
+  mails the new supervisor ("now supervised by you"), and each open approval is raised again as
+  `approval_needed`, so it reaches the new supervisor's `fleetos_wait`.
+- Live peers that FleetOS did not start cannot be adopted: FleetOS holds no process or PTY for
+  them. Start interactive work as a terminal worker instead (section 16.19).
+
+### 16.26 Requests only the human answers (2026-12-09)
+
+An interactive agent told to ask its user before `cargo install` refused two approvals its
+coordinator relayed ("the user says yes"): a message from an agent quoting the user is not the
+user (feedback of 2026-12-08). It was right, and FleetOS had no channel it could trust.
+
+- `fleetos_request_approval` (MCP; RPC `request_approval`) takes `question` and `detail` from a
+  live endpoint or worker and returns a `request_id` and a `thread` (`server/human_ask.rs`).
+- The request is listed by `approvals` beside the workers' requests (`tool`
+  `request_approval`), so `fleetos approvals` and both consoles show it, and the `[notify]`
+  command runs for it.
+- `approve` answers it only for `human`. Since section 16.24 that is only the person's own
+  terminal or a console started there: a worker, or a process in an agent session, is refused.
+- The answer is a `tell` on the request's thread from `human`, with data
+  `{ "mail": "human_answer", "request_id", "allow" }` and the note. Events
+  `approval_requested` and `approval_answered` record both ends under the asker's name.
+- Open requests are kept in memory: a daemon restart drops them, and the agent asks again.

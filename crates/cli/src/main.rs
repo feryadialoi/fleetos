@@ -113,7 +113,14 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
-    /// Start a worker you supervise from the CLI (as `human`, or in a worker's shell as it).
+    /// Start a worker you supervise from the CLI: as `human` from your terminal, as the worker
+    /// or agent session whose shell runs it otherwise.
+    ///
+    /// Kinds listed in config.toml `[workers] terminal` (for example claude) run as terminal
+    /// workers: the agent's real interactive TUI, in a terminal fleetosd holds. A pane showing it
+    /// opens beside yours in Rex or tmux, and `fleetos attach <worker>` joins it from any
+    /// terminal (Ctrl-] detaches). It is still supervised: its tasks, approvals and end reach
+    /// its supervisor. Other kinds run headless and show only in `fleetos console`.
     Spawn {
         #[arg(long)]
         kind: AgentKind,
@@ -150,10 +157,15 @@ enum Cmd {
         /// Do not open a pane that shows a terminal worker (one opens in Rex or tmux).
         #[arg(long)]
         no_pane: bool,
-        /// What it is for, in at most 4 words: "add receipt function" names it
-        /// claude.add-receipt-function.
+        /// What it is for, in at most 4 words split by spaces: "add receipt function" names it
+        /// claude.add-receipt-function, "CPL-2579 drop ngmis-admin" claude.cpl-2579-drop-ngmis-admin.
         #[arg(long)]
         name: Option<String>,
+        /// Put it under this worker or live agent session (see `fleetos peers`) instead of you,
+        /// so its approvals and its end go there. Only from your own terminal: inside a worker
+        /// or an agent session, fleetos spawns under that one.
+        #[arg(long, conflicts_with = "host")]
+        supervisor: Option<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -322,6 +334,16 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Move a running worker, with the workers below it, under another supervisor: a worker,
+    /// a live agent session (see `fleetos peers`) or `human`. Its process, session, pane and
+    /// running task go on; its unfinished tasks and open approvals go to the new supervisor.
+    /// Only from your own terminal.
+    Adopt {
+        worker: String,
+        /// The new supervisor.
+        #[arg(long)]
+        to: String,
+    },
     /// Work on a timetable: each schedule says what it runs, how, when and why, and keeps
     /// every run, missed ones too.
     Schedule {
@@ -445,9 +467,11 @@ fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
     }
 }
 
-/// Who the control commands act as: the worker whose shell or tool this is, which fleetosd
-/// marks with `FLEETOS_WORKER`, else the human. A worker so keeps its own limits and may do only
-/// what its MCP tools may (DESIGN.md section 10).
+/// Who the control commands claim to act as: the worker whose shell or tool this is, which
+/// fleetosd marks with `FLEETOS_WORKER`, else the human. fleetosd checks the claim against this
+/// process's ancestry and acts as the worker or agent session it runs in, whatever the claim
+/// (DESIGN.md section 16.24). A worker so keeps its own limits and may do only what its MCP
+/// tools may (DESIGN.md section 10).
 fn caller() -> String {
     std::env::var("FLEETOS_WORKER")
         .ok()
@@ -591,6 +615,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             allow_default_model,
             no_pane,
             name,
+            supervisor,
         } => {
             let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
             let hold = no_hold.then_some(false);
@@ -601,7 +626,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor });
             let mut spawned = Client::new(paths).call("spawn", p).await;
             if let Ok(v) = &mut spawned {
                 show(v, no_pane);
@@ -630,11 +655,22 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
-        Cmd::Status { host } => print(
+        Cmd::Adopt { worker, to } => print(
             Client::new(paths)
-                .call("status", json!({ "host": host }))
+                .call("adopt", json!({ "as": caller(), "worker": worker, "to": to }))
                 .await,
         ),
+        Cmd::Status { host } => {
+            let client = Client::new(paths);
+            if host.is_none()
+                && let Ok(limits) = client.call("limits", json!({})).await
+            {
+                for w in limits["config_warnings"].as_array().into_iter().flatten() {
+                    eprintln!("fleetos: warning: {}", w.as_str().unwrap_or_default());
+                }
+            }
+            print(client.call("status", json!({ "host": host })).await)
+        }
         Cmd::Tasks { limit, host } => print(
             Client::new(paths)
                 .call("tasks", json!({ "limit": limit, "host": host }))
