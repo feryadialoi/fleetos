@@ -120,7 +120,9 @@ impl Daemon {
 
     fn schedule_add(self: &Arc<Self>, p: ScheduleParams) -> RpcResult {
         let name = name_part(need(&p.name, "name")?)?;
-        let text = need(&p.cron, "cron")?;
+        // Plain words are kept as the cron they stand for.
+        let line = crate::cron::to_cron(need(&p.cron, "cron")?).map_err(RpcError::invalid_params)?;
+        let text = line.as_str();
         let cron = Cron::parse(text).map_err(RpcError::invalid_params)?;
         let now = self.now();
         if cron.next_after(now).is_none() {

@@ -6,6 +6,10 @@
 //! and a step `*/n` or `a-b/n`. `@hourly`, `@daily`, `@weekly`, `@monthly` and `@yearly` stand
 //! for their usual fields. When both day fields are restricted a day matches either, as in
 //! every cron.
+//!
+//! Or plain words, which [`to_cron`] turns into those fields: `weekdays 09:00`,
+//! `monday 9am`, `every weekend at 10:00`, `mon, thu 18:30`, `every day 07:30`,
+//! `1st of the month 08:00`, `every hour`, `every 15 minutes`.
 
 use time::{Duration, OffsetDateTime, Time};
 
@@ -31,9 +35,161 @@ const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /// How far ahead a due time is looked for: a 29 February can be 8 years away.
 const LOOKAHEAD_DAYS: i64 = 8 * 366;
 
+/// `text` as five cron fields: plain words turned into them, cron as it is.
+pub fn to_cron(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.starts_with('@') || looks_like_cron(text) {
+        return Ok(text.to_owned());
+    }
+    words(text)
+}
+
+/// Five fields, the first a minute: digits, `*`, `,`, `-` and `/`.
+fn looks_like_cron(text: &str) -> bool {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    fields.len() == 5
+        && fields[0]
+            .chars()
+            .all(|c| c.is_ascii_digit() || "*,-/".contains(c))
+}
+
+const WORDS_HELP: &str = "say when as \"weekdays 09:00\", \"monday 9am\", \"weekends 10:00\", \
+     \"every day 07:30\", \"1st of the month 08:00\", \"every hour\", \"every 15 minutes\", or as \
+     cron: \"0 9 * * 1-5\"";
+
+/// Plain words as five cron fields.
+fn words(text: &str) -> Result<String, String> {
+    let lower = text.to_ascii_lowercase().replace(',', " ");
+    let tokens: Vec<&str> = lower
+        .split_whitespace()
+        .filter(|t| !["every", "each", "on", "at", "only", "and", "of", "the", "in"].contains(t))
+        .collect();
+    let bad = |why: String| format!("{text:?}: {why}; {WORDS_HELP}");
+    let mut days: u8 = 0;
+    let mut monthly = false;
+    let mut hourly = false;
+    let mut every_minutes: Option<u8> = None;
+    let mut time: Option<(u8, u8)> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        let next = tokens.get(i + 1).copied();
+        if let Some(n) = t.parse::<u8>().ok().filter(|_| next.is_some_and(|w| w.starts_with("minute"))) {
+            if n == 0 || n > 59 {
+                return Err(bad(format!("every {n} minutes: give 1 to 59")));
+            }
+            every_minutes = Some(n);
+            i += 2;
+            continue;
+        }
+        if let Some(at) = clock(t, next) {
+            let (h, m, used) = at.map_err(bad)?;
+            if time.replace((h, m)).is_some() {
+                return Err(bad("more than one time of day".into()));
+            }
+            i += used;
+            continue;
+        }
+        match t {
+            "day" | "days" | "daily" => days |= 0x7f,
+            "weekday" | "weekdays" => days |= 0b011_1110,
+            "weekend" | "weekends" => days |= 0b100_0001,
+            "hour" | "hourly" => hourly = true,
+            "minute" | "minutes" => every_minutes = Some(1),
+            "month" | "monthly" | "1st" | "first" => monthly = true,
+            "midnight" => time = Some((0, 0)),
+            "noon" | "midday" => time = Some((12, 0)),
+            other => match day_of_week(other) {
+                Some(d) => days |= 1 << d,
+                None => return Err(bad(format!("{other:?} is not a day or a time"))),
+            },
+        }
+        i += 1;
+    }
+    let dow = if days == 0 || days == 0x7f {
+        "*".to_owned()
+    } else {
+        ranges(&bits(u64::from(days), 0, 6), |d| d.to_string()).replace(", ", ",")
+    };
+    if let Some(n) = every_minutes {
+        if time.is_some() || hourly || monthly {
+            return Err(bad("every few minutes takes no time of day".into()));
+        }
+        let minute = if n == 1 { "*".to_owned() } else { format!("*/{n}") };
+        return Ok(format!("{minute} * * * {dow}"));
+    }
+    if hourly {
+        if time.is_some() || monthly {
+            return Err(bad("every hour takes no time of day".into()));
+        }
+        return Ok(format!("0 * * * {dow}"));
+    }
+    let Some((h, m)) = time else {
+        return Err(bad("no time of day".into()));
+    };
+    if days == 0 && !monthly {
+        return Err(bad("no day: say every day, weekdays, weekends or a day's name".into()));
+    }
+    let dom = if monthly { "1" } else { "*" };
+    Ok(format!("{m} {h} {dom} * {dow}"))
+}
+
+/// A time of day at `t`, perhaps with `am`/`pm` as the next token: `(hour, minute, tokens
+/// used)`, or `None` when `t` is no time.
+fn clock(t: &str, next: Option<&str>) -> Option<Result<(u8, u8, usize), String>> {
+    let (body, suffix, used) = if let Some(b) = t.strip_suffix("am") {
+        (b, Some(false), 1)
+    } else if let Some(b) = t.strip_suffix("pm") {
+        (b, Some(true), 1)
+    } else if matches!(next, Some("am") | Some("pm")) {
+        (t, Some(next == Some("pm")), 2)
+    } else {
+        (t, None, 1)
+    };
+    let (h, m) = match body.split_once([':', '.']) {
+        Some((h, m)) => (h, m),
+        None if suffix.is_some() => (body, "0"),
+        None => return None,
+    };
+    if h.is_empty() || !h.chars().chain(m.chars()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (Ok(mut h), Ok(m)) = (h.parse::<u8>(), m.parse::<u8>()) else {
+        return Some(Err(format!("{t:?} is not a time")));
+    };
+    if let Some(pm) = suffix {
+        if h == 0 || h > 12 {
+            return Some(Err(format!("{t:?}: give 1 to 12 with am or pm")));
+        }
+        h = match (h, pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, true) => h + 12,
+            (h, false) => h,
+        };
+    }
+    if h > 23 || m > 59 {
+        return Some(Err(format!("{t:?} is not a time of day")));
+    }
+    Some(Ok((h, m, used)))
+}
+
+/// `monday`, `mondays`, `mon`: 0 for Sunday to 6.
+fn day_of_week(t: &str) -> Option<u8> {
+    const FULL: [&str; 7] = [
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    ];
+    let t = t.strip_suffix('s').filter(|b| FULL.contains(b)).unwrap_or(t);
+    FULL.iter()
+        .position(|d| *d == t || (t.len() >= 3 && d.starts_with(t)))
+        .map(|d| d as u8)
+}
+
 impl Cron {
+    /// Five cron fields, an `@` name, or plain words ([`to_cron`]).
     pub fn parse(text: &str) -> Result<Cron, String> {
-        let text = text.trim();
+        let words = to_cron(text)?;
+        let text = words.as_str();
         let expanded = match text {
             "@hourly" => "0 * * * *",
             "@daily" | "@midnight" => "0 0 * * *",
@@ -256,6 +412,49 @@ mod tests {
 
     fn next(cron: &str, after: OffsetDateTime) -> Option<OffsetDateTime> {
         Cron::parse(cron).ok()?.next_after(after)
+    }
+
+    #[test]
+    fn plain_words_become_cron() {
+        for (words, cron) in [
+            ("weekdays 09:00", "0 9 * * 1-5"),
+            ("every weekday at 9am", "0 9 * * 1-5"),
+            ("monday only 09:30", "30 9 * * 1"),
+            ("Mondays at 6:15 pm", "15 18 * * 1"),
+            ("every weekend 10:00", "0 10 * * 0,6"),
+            ("mon, thu 18:30", "30 18 * * 1,4"),
+            ("every day 07:30", "30 7 * * *"),
+            ("daily at midnight", "0 0 * * *"),
+            ("1st of the month 08:00", "0 8 1 * *"),
+            ("every hour", "0 * * * *"),
+            ("every hour on weekdays", "0 * * * 1-5"),
+            ("every 15 minutes", "*/15 * * * *"),
+            ("12am sunday", "0 0 * * 0"),
+            ("0 2 * * 1-5", "0 2 * * 1-5"),
+            ("@daily", "@daily"),
+        ] {
+            assert_eq!(to_cron(words).as_deref(), Ok(cron), "{words}");
+        }
+        assert_eq!(
+            Cron::parse("weekdays 09:00").map(|c| c.describe()),
+            Ok("at 09:00 on Mon-Fri".to_owned())
+        );
+    }
+
+    #[test]
+    fn plain_words_say_what_is_missing() {
+        for (words, says) in [
+            ("weekdays", "no time of day"),
+            ("09:00", "no day"),
+            ("someday 09:00", "\"someday\" is not a day or a time"),
+            ("monday 25:00", "not a time of day"),
+            ("monday 13pm", "1 to 12"),
+            ("every 90 minutes", "1 to 59"),
+            ("every hour 09:00", "takes no time of day"),
+        ] {
+            let err = to_cron(words).expect_err(words);
+            assert!(err.contains(says) && err.contains("weekdays 09:00"), "{words}: {err}");
+        }
     }
 
     #[test]

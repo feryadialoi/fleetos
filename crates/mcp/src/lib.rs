@@ -734,7 +734,7 @@ fn tools() -> Value {
             json!({
                 "op": { "type": "string", "enum": ["add", "list", "remove"] },
                 "name": text("Max 4 words"),
-                "cron": text("5 fields: 0 2 * * 1-5"),
+                "cron": text("weekdays 09:00 or cron"),
                 "why": text("Shown to your user"),
                 "kind": kind(),
                 "prompt": s(),

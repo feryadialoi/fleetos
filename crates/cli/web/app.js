@@ -241,7 +241,7 @@ function armedBtn(id, label, act) {
 let openForm = null;
 
 // Field names as a person reads them, where the short name is not a word.
-const LABELS = { cwd: 'Directory', cron: 'Cron' };
+const LABELS = { cwd: 'Directory', cron: 'Custom cron', at: 'At' };
 
 async function showForm(kind, args = {}) {
   let form;

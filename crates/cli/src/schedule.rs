@@ -18,8 +18,8 @@ pub enum ScheduleCmd {
     Add {
         /// What it is for, at most 4 words: also its workers' name.
         name: String,
-        /// When, as cron: minute hour day-of-month month day-of-week ("0 2 * * 1-5" is 02:00
-        /// on weekdays), or @hourly, @daily, @weekly, @monthly.
+        /// When, in words ("weekdays 09:00", "monday 9am", "weekends 10:00", "every day 07:30",
+        /// "1st of the month 08:00", "every hour") or as cron ("0 2 * * 1-5").
         #[arg(long)]
         cron: String,
         /// Why it exists. Required: it is shown with every run.

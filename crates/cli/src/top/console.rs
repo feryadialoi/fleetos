@@ -167,6 +167,22 @@ pub struct Form {
 
 const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi"];
 const TIERS: &[&str] = &["standard", "fast", "deep"];
+/// How often a schedule runs, as fleetosd reads plain words (`cron::to_cron`).
+const REPEATS: &[&str] = &[
+    "every day",
+    "weekdays",
+    "weekends",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "1st of the month",
+    "every hour",
+    "custom cron",
+];
 const MODES: &[&str] = &["default", "ask", "auto", "worktree", "bypass"];
 
 impl Form {
@@ -242,11 +258,13 @@ impl Form {
             title: "New schedule".into(),
             fields: vec![
                 typed("name", "", "what it is for, at most 4 words", true),
+                pick("repeat", REPEATS, "weekdays"),
+                typed("at", "09:00", "time of day, 24h or 9am (not for every hour)", false),
                 typed(
                     "cron",
-                    "0 2 * * 1-5",
-                    "minute hour day month weekday, or @daily",
-                    true,
+                    "",
+                    "only for custom cron: minute hour day month weekday",
+                    false,
                 ),
                 typed("why", "", "why it exists: shown with every run", true),
                 pick("kind", KINDS, "claude"),
@@ -368,11 +386,21 @@ impl Form {
             ),
             Send::AddSchedule => (
                 "schedule",
-                json!({ "as": "human", "op": "add", "name": v("name"), "cron": v("cron"),
+                json!({ "as": "human", "op": "add", "name": v("name"), "cron": self.when(),
                         "why": v("why"), "kind": v("kind"), "tier": v("tier"),
                         "prompt": v("prompt"), "cwd": v("cwd"), "check": v("check"),
                         "permissions": v("permissions") }),
             ),
+        }
+    }
+
+    /// A schedule's when as fleetosd reads it: the repeat and time in words, or the custom cron.
+    fn when(&self) -> String {
+        let at = self.value("at").unwrap_or_default();
+        match self.value("repeat").as_deref() {
+            Some("custom cron") => self.value("cron").unwrap_or_default(),
+            Some("every hour") => "every hour".to_owned(),
+            repeat => format!("{} {at}", repeat.unwrap_or("")).trim().to_owned(),
         }
     }
 
@@ -674,6 +702,23 @@ mod tests {
             Value::Null,
             "default leaves it to the config"
         );
+    }
+
+    /// The schedule form says when in words: a repeat and a time, or a custom cron.
+    #[test]
+    fn a_schedule_form_says_when_in_words() {
+        let mut f = Form::schedule("/srv/app");
+        let when = |f: &Form| f.call().1["cron"].as_str().unwrap_or("").to_owned();
+        assert_eq!(when(&f), "weekdays 09:00");
+        f.set("repeat", "monday").expect("repeat");
+        f.set("at", "6:30pm").expect("at");
+        assert_eq!(when(&f), "monday 6:30pm");
+        f.set("repeat", "every hour").expect("repeat");
+        assert_eq!(when(&f), "every hour");
+        f.set("repeat", "custom cron").expect("repeat");
+        f.set("cron", "*/10 8-18 * * 1-5").expect("cron");
+        assert_eq!(when(&f), "*/10 8-18 * * 1-5");
+        assert!(f.set("repeat", "fortnightly").is_err());
     }
 
     #[test]
