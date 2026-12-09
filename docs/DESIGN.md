@@ -1727,3 +1727,20 @@ Four gaps the same report named, after sections 16.23 to 16.26.
   kind, model, cwd and last seen. It is not counted as a worker and has no actions: FleetOS did
   not start it, so it cannot be steered, killed or adopted (section 16.25). An agent reaches it
   with `fleetos_ask`.
+
+### 16.28 Schedules said in words (2026-12-09)
+
+Cron was the only way to say when, and the console's form asked for `0 2 * * 1-5`. The person
+wants "weekdays", "Monday only", "every weekend".
+
+- `cron::to_cron` turns plain words into five cron fields: day words (`every day`/`daily`,
+  `weekdays`, `weekends`, day names in full, plural or 3 letters, `1st of the month`) and a
+  time (`09:00`, `9am`, `6:30 pm`, `midnight`, `noon`), or `every hour` and `every N minutes`.
+  Filler (`every`, `on`, `at`, `only`, `and`, `of`, `the`) is skipped. A day with no time,
+  or a time with no day, is refused with examples. Text that is five fields starting with a
+  minute, or an `@` name, is cron as before.
+- `schedule add` stores the cron the words stand for (`weekdays 09:00` is `0 9 * * 1-5`), so
+  `describe` and the next due times are unchanged, and `Cron::parse` takes words too.
+- The console form (TUI and web) has Repeat (every day, weekdays, weekends, a day's name,
+  1st of the month, every hour, custom cron), At, and a Custom cron field used only with
+  custom cron. The CLI `--cron` and MCP `cron` take the same words.

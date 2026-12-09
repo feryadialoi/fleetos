@@ -242,3 +242,24 @@ fn due_times_passed_while_down_are_missed_and_the_latest_runs_late() {
     let late = ran[0]["note"].as_str().unwrap_or("");
     assert!(late.contains("min late"), "{runs:?}");
 }
+
+/// A schedule said in words is kept as the cron it stands for, and a wrong one says how to say
+/// it (DESIGN.md section 16.28).
+#[test]
+fn a_schedule_said_in_words_is_kept_as_cron() {
+    let d = Daemon::start();
+    let added = d.add("human", "weekday standup", "every weekday at 9am");
+    assert_eq!(added["when"]["cron"], "0 9 * * 1-5", "{added}");
+    let listed = d.list();
+    let s = listed
+        .iter()
+        .find(|s| s["name"] == "weekday-standup")
+        .expect("listed");
+    assert_eq!(s["when"]["cron"], "0 9 * * 1-5");
+    assert_eq!(s["when"]["words"], "at 09:00 on Mon-Fri");
+    let refused = d.refused(
+        json!({ "as": "human", "op": "add", "name": "y", "cron": "weekends",
+        "kind": "pi", "tier": "fast", "cwd": d.cwd, "prompt": "p", "why": "w" }),
+    );
+    assert!(refused.contains("no time of day") && refused.contains("weekdays 09:00"), "{refused}");
+}

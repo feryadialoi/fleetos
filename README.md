@@ -503,7 +503,7 @@ Recurring work, open about what it runs, how, when and why:
 
 ```sh
 fleetos schedule add "nightly deps check" --kind claude --tier fast \
-  --cron "0 2 * * 1-5" --why "Catch broken dependency updates before I start work" \
+  --cron "weekdays 02:00" --why "Catch broken dependency updates before I start work" \
   --prompt "Run cargo update --dry-run and cargo test; report what breaks." \
   --check "cargo test -q"
 
@@ -516,6 +516,11 @@ nightly-deps-check   ● on
   by     human, Mon 07 Dec 09:40
   runs   Mon 07 Dec 02:00 → done · claude.nightly-deps-check
 ```
+
+`--cron` takes words: `weekdays 09:00`, `monday 9am`, `weekends 10:00`, `mon, thu 18:30`,
+`every day 07:30`, `1st of the month 08:00`, `every hour`, `every 15 minutes`. A schedule keeps
+the cron they stand for; full cron (`0 2 * * 1-5`) still works. The console's form picks the
+repeat from a list and takes the time.
 
 - Each run spawns a new worker named after the schedule and ends it with the task. Its
   approvals come to you, and `fleetos console` lists schedules under their own heading.
