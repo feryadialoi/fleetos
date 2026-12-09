@@ -105,7 +105,7 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
             client
                 .call(
                     "schedule",
-                    json!({ "as": "human", "op": "list", "runs": 1 }),
+                    json!({ "as": "human", "op": "list", "runs": 10 }),
                 )
                 .await
                 .unwrap_or(Value::Null),

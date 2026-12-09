@@ -260,7 +260,47 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
             "{label} {due} → {}{worker}{note}\n",
             s(&r["outcome"])
         ));
+        out.push_str(&run_detail(r));
     }
+    out
+}
+
+/// Under a run, what its task did: the first lines of its result, then the check, time,
+/// tool calls, tokens and the task to read in full.
+fn run_detail(r: &Value) -> String {
+    let Some(task) = r["task"].as_str() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let result = r["result"].as_str().unwrap_or("").trim();
+    let lines: Vec<&str> = result.lines().filter(|l| !l.trim().is_empty()).collect();
+    for l in lines.iter().take(3) {
+        out.push_str(&format!("           │ {}\n", l.trim()));
+    }
+    if lines.len() > 3 {
+        out.push_str(&format!("           │ … {} more lines\n", lines.len() - 3));
+    }
+    let mut meta = Vec::new();
+    match r["check"]["passed"].as_bool() {
+        Some(true) => meta.push("check passed".to_owned()),
+        Some(false) => meta.push(format!("check failed (exit {})", r["check"]["code"])),
+        None => {}
+    }
+    if let Some(t) = r["took_s"].as_i64() {
+        meta.push(if t < 60 {
+            format!("took {t}s")
+        } else {
+            format!("took {}m{:02}s", t / 60, t % 60)
+        });
+    }
+    if let Some(n) = r["tools"].as_u64() {
+        meta.push(format!("{n} tool call{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(n) = r["tokens"].as_u64().filter(|n| *n > 0) {
+        meta.push(format!("{} tokens", crate::top::view::tokens(n)));
+    }
+    meta.push(format!("fleetos result {task} · fleetos watch {task}"));
+    out.push_str(&format!("           └ {}\n", meta.join(" · ")));
     out
 }
 

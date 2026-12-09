@@ -535,19 +535,23 @@ function renderApprovals(body) {
   }
 }
 
+// One event line as the server drew it: pieces of text, each with a class or a color.
+function feedLine(pieces) {
+  return h('div', {}, pieces.map(([text, color]) => {
+    if (!color.startsWith('#')) return h('span', { class: color }, text);
+    const span = h('span', {}, text);
+    span.style.color = color;
+    return span;
+  }));
+}
+
 function renderEvents(body) {
   if (!S.events.length) {
     body.append(empty('No events yet', 'Tasks given, tool calls, replies and approvals show here as they happen.'));
     return;
   }
   const atEnd = !body.dataset.scrolled;
-  body.append(h('div', { class: 'feed' }, S.events.map((pieces) => h('div', {},
-    pieces.map(([text, color]) => {
-      if (!color.startsWith('#')) return h('span', { class: color }, text);
-      const span = h('span', {}, text);
-      span.style.color = color;
-      return span;
-    })))));
+  body.append(h('div', { class: 'feed' }, S.events.map(feedLine)));
   // Follow the newest lines unless scrolled back to read.
   if (atEnd) body.scrollTop = body.scrollHeight;
 }
@@ -657,6 +661,76 @@ function workerDrawer(w) {
   return { status: pill(w.class, w.standing), body };
 }
 
+// A run's numbers in a line: the check, how long, tool calls, tokens.
+function runMeta(r) {
+  const out = [];
+  if (r.check && r.check.passed === true) out.push('check passed');
+  if (r.check && r.check.passed === false) out.push(`check failed (exit ${r.check.code})`);
+  if (typeof r.took_s === 'number') out.push(r.took_s < 60 ? `took ${r.took_s}s` : `took ${Math.floor(r.took_s / 60)}m${String(r.took_s % 60).padStart(2, '0')}s`);
+  if (typeof r.tools === 'number') out.push(`${r.tools} tool call${r.tools === 1 ? '' : 's'}`);
+  if (r.tokens) out.push(`${r.tokens.toLocaleString()} tokens`);
+  return out.join(' · ');
+}
+
+// One run of a schedule: when and how it ended, the start of its result, and, opened, the
+// whole report, the check's output and everything its worker did.
+function runItem(r, s, tone) {
+  const open = r.task && S.openRun === r.task;
+  const first = (r.result || '').split('\n').find((l) => l.trim()) || '';
+  const item = h('div', {
+    class: `chain-item ${tone[r.outcome] || ''}${r.task ? ' clickable' : ''}`,
+    title: r.task ? (open ? 'Click to close' : 'Click for the whole report and what it did') : '',
+    onclick: (ev) => {
+      if (!r.task || ev.target.closest('.run-detail')) return;
+      S.openRun = open ? null : r.task;
+      renderDrawer();
+      if (!open) loadRun(r.task);
+    },
+  },
+  h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, r.outcome)),
+  first ? h('div', { class: 'run-result' }, first) : null,
+  r.worker || r.note || r.task ? h('div', { class: 'chain-note' }, [r.worker, r.note, runMeta(r)].filter(Boolean).join(' · ')) : null);
+  if (open) item.append(runDetail(r.task));
+  return item;
+}
+
+const RUNS = {};
+
+async function loadRun(task) {
+  if (RUNS[task]) return;
+  RUNS[task] = { loading: true };
+  try {
+    RUNS[task] = await api(`/api/task?${new URLSearchParams({ id: task })}`);
+  } catch (e) {
+    RUNS[task] = { error: e.message };
+  }
+  if (S.openRun === task) renderDrawer();
+}
+
+function runDetail(task) {
+  const d = RUNS[task];
+  const box = h('div', { class: 'run-detail' });
+  if (!d || d.loading) {
+    box.append(h('p', { class: 'section-text dim' }, 'Reading…'));
+    return box;
+  }
+  if (d.error) {
+    box.append(h('p', { class: 'section-text bad' }, d.error));
+    return box;
+  }
+  const report = d.result.result || d.result.error || '';
+  box.append(h('div', { class: 'run-label' }, 'Result'),
+    h('pre', { class: 'run-text' }, report || 'No report.'));
+  if (d.check) {
+    box.append(h('div', { class: 'run-label' }, `Check · ${d.check.passed ? 'passed' : `failed, exit ${d.check.code}`}`),
+      h('pre', { class: 'run-text' }, (d.check.output || '').trim() || 'No output.'));
+  }
+  box.append(h('div', { class: 'run-label' }, 'What it did'),
+    d.events.length ? h('div', { class: 'feed run-feed' }, d.events.map(feedLine)) : h('p', { class: 'section-text dim' }, 'No events.'),
+    h('div', { class: 'run-label dim' }, h('code', {}, `fleetos result ${task}`)));
+  return box;
+}
+
 function scheduleDrawer(s) {
   const [cls, label] = SCHEDULE_STATE[s.state] || ['', s.state];
   const op = (name, done) => call('schedule', { op: name, name: s.name }, done);
@@ -694,9 +768,7 @@ function scheduleDrawer(s) {
   const runs = s.runs || [];
   const tone = { done: 'ok', running: 'ok', failed: 'bad', error: 'bad', lost: 'bad', killed: 'bad', missed: 'waiting', skipped: 'waiting' };
   body.push(section('Runs', runs.length
-    ? h('div', { class: 'chain' }, runs.map((r) => h('div', { class: `chain-item ${tone[r.outcome] || ''}` },
-      h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, r.outcome)),
-      r.worker || r.note ? h('div', { class: 'chain-note' }, [r.worker, r.note].filter(Boolean).join(' · ')) : null)))
+    ? h('div', { class: 'chain' }, runs.map((r) => runItem(r, s, tone)))
     : h('p', { class: 'section-text dim' }, 'None yet.')));
   if (s.state !== 'proposed') {
     body.push(section('Actions', h('div', { class: 'actions' },

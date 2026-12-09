@@ -251,6 +251,45 @@ impl Daemon {
         to_value(views)
     }
 
+    /// One run, and what its task did: the result, the check, how long it took, its tokens and
+    /// tool calls. The task's whole report and events are `result` and `watch` on `task`.
+    fn run_view(&self, r: &fleetos_store::ScheduleRun) -> RpcResult {
+        let mut v = to_value(r)?;
+        let Some(id) = r.task.as_deref().and_then(|t| t.parse::<uuid::Uuid>().ok()) else {
+            return Ok(v);
+        };
+        let store = self.store();
+        let Some(task) = store.task(id).map_err(store_err)? else {
+            return Ok(v);
+        };
+        let events = store.events(id, 0, 2000).map_err(store_err)?;
+        let tools = events.iter().filter(|e| e.kind == "tool").count();
+        let check = events.iter().rev().find(|e| e.kind == "check").map(|e| {
+            json!({ "passed": e.data["passed"], "code": e.data["code"] })
+        });
+        let tokens = task.usage.as_ref().map(|u| {
+            ["input_tokens", "output_tokens", "cached_tokens"]
+                .iter()
+                .filter_map(|k| u[k].as_u64())
+                .sum::<u64>()
+        });
+        let finished = !matches!(
+            task.state.as_str(),
+            "queued" | "running" | "awaiting_approval" | "checking"
+        );
+        let fields = v.as_object_mut().expect("a run is an object");
+        fields.insert("task_state".into(), json!(task.state));
+        fields.insert("result".into(), json!(task.result));
+        fields.insert("tools".into(), json!(tools));
+        fields.insert("check".into(), json!(check));
+        fields.insert("tokens".into(), json!(tokens));
+        if finished {
+            let took = (task.updated_at - task.created_at).whole_seconds().max(0);
+            fields.insert("took_s".into(), json!(took));
+        }
+        Ok(v)
+    }
+
     /// One schedule as `list` shows it: what, how, when, why, by whom, and its last runs.
     fn view(&self, s: &Schedule, runs: u32) -> RpcResult {
         let now = self.now();
@@ -271,7 +310,12 @@ impl Daemon {
             }
         }
         let spec = &s.spec;
+        // Its own statement: the store's lock ends here, and run_view takes it again.
         let runs = self.store().runs(&s.name, runs).map_err(store_err)?;
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|r| self.run_view(r))
+            .collect::<Result<_, _>>()?;
         // The model a run gets today: the tier's mapping can change in config.toml.
         let model = serde_json::from_value::<AgentKind>(spec["kind"].clone())
             .ok()

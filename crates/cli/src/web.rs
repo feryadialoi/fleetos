@@ -417,6 +417,39 @@ async fn stats(State(web): Shared, headers: HeaderMap) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct TaskQuery {
+    id: String,
+}
+
+/// One task in full, for a schedule's run: its report, the check's output, and every event
+/// drawn as the Events tab draws it.
+async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true) {
+        return code.into_response();
+    }
+    let result = match web.client.call("result", json!({ "task": q.id })).await {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    let watched = match web
+        .client
+        .call("watch", json!({ "task": q.id, "since": 0, "timeout_s": 0 }))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    let events = watched["events"].as_array().cloned().unwrap_or_default();
+    let check = events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "check")
+        .map(|e| e["data"].clone());
+    let lines: Vec<Value> = events.iter().map(|e| web.event_json(e)).collect();
+    Json(json!({ "result": result, "check": check, "events": lines })).into_response()
+}
+
 #[derive(Deserialize, Default)]
 struct FormRequest {
     kind: String,
@@ -701,6 +734,7 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
         .route("/api/stream", get(stream))
         .route("/api/hosts", get(hosts))
         .route("/api/stats", get(stats))
+        .route("/api/task", get(task))
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))

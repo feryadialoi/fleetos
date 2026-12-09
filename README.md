@@ -522,6 +522,11 @@ nightly-deps-check   ● on
 the cron they stand for; full cron (`0 2 * * 1-5`) still works. The console's form picks the
 repeat from a list and takes the time.
 
+Under each run `fleetos schedules` shows the start of its result, whether the check passed,
+how long it took, its tool calls and tokens, and the task to read in full with
+`fleetos result <task>`. In `fleetos console --web` a run opens to its whole report, the
+check's output and every step its worker took.
+
 - Each run spawns a new worker named after the schedule and ends it with the task. Its
   approvals come to you, and `fleetos console` lists schedules under their own heading.
 - `--why` is required and is shown with every run (`fleetos events` shows `scheduled`).
