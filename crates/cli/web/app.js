@@ -241,7 +241,7 @@ function armedBtn(id, label, act) {
 let openForm = null;
 
 // Field names as a person reads them, where the short name is not a word.
-const LABELS = { cwd: 'Directory', cron: 'Custom cron', at: 'At' };
+const LABELS = { cwd: 'Directory', cron: 'Custom cron', at: 'At', does: 'Does', run: 'Command', on_fail: 'When it fails' };
 
 async function showForm(kind, args = {}) {
   let form;
@@ -667,6 +667,7 @@ function runMeta(r) {
   if (r.check && r.check.passed === true) out.push('check passed');
   if (r.check && r.check.passed === false) out.push(`check failed (exit ${r.check.code})`);
   if (typeof r.took_s === 'number') out.push(r.took_s < 60 ? `took ${r.took_s}s` : `took ${Math.floor(r.took_s / 60)}m${String(r.took_s % 60).padStart(2, '0')}s`);
+  if (r.blocked && r.blocked.length) out.push(`${r.blocked.length} request${r.blocked.length === 1 ? '' : 's'} denied`);
   if (typeof r.tools === 'number') out.push(`${r.tools} tool call${r.tools === 1 ? '' : 's'}`);
   if (r.tokens) out.push(`${r.tokens.toLocaleString()} tokens`);
   return out.join(' · ');
@@ -676,7 +677,9 @@ function runMeta(r) {
 // whole report, the check's output and everything its worker did.
 function runItem(r, s, tone) {
   const open = r.task && S.openRun === r.task;
-  const first = (r.result || '').split('\n').find((l) => l.trim()) || '';
+  const first = (r.result || r.output || '').split('\n').find((l) => l.trim()) || '';
+  const waiting = r.outcome === 'running' && r.task_state === 'awaiting_approval';
+  const outcome = waiting ? 'waiting on you' : r.outcome;
   const item = h('div', {
     class: `chain-item ${tone[r.outcome] || ''}${r.task ? ' clickable' : ''}`,
     title: r.task ? (open ? 'Click to close' : 'Click for the whole report and what it did') : '',
@@ -687,8 +690,9 @@ function runItem(r, s, tone) {
       if (!open) loadRun(r.task);
     },
   },
-  h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, r.outcome)),
+  h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, outcome)),
   first ? h('div', { class: 'run-result' }, first) : null,
+  r.output && (!r.task || open) ? h('pre', { class: 'run-text' }, r.output.trim()) : null,
   r.worker || r.note || r.task ? h('div', { class: 'chain-note' }, [r.worker, r.note, runMeta(r)].filter(Boolean).join(' · ')) : null);
   if (open) item.append(runDetail(r.task));
   return item;
@@ -743,16 +747,24 @@ function scheduleDrawer(s) {
   }
   body.push(
     section('Why', h('p', { class: 'section-text' }, s.why)),
-    section('What', fields([
-      ['Agent', `${s.what.kind} · ${s.what.model || s.what.tier || 'default model'}`],
-      ['Directory', h('code', {}, s.what.cwd)],
-      ['Prompt', s.what.prompt],
-    ])),
+    s.what.run
+      ? section('What', fields([
+        ['Command', h('code', {}, s.what.run)],
+        ['Directory', h('code', {}, s.what.cwd)],
+        ['When it fails', s.what.on_fail
+          ? `${s.what.kind} · ${s.what.model || s.what.tier || 'default model'} gets: ${s.what.on_fail}`
+          : 'you are told'],
+      ]))
+      : section('What', fields([
+        ['Agent', `${s.what.kind} · ${s.what.model || s.what.tier || 'default model'}`],
+        ['Directory', h('code', {}, s.what.cwd)],
+        ['Prompt', s.what.prompt],
+      ])),
     section('How', fields([
-      ['Each run', h('span', {}, 'a new worker ', h('code', {}, s.how.worker_name), ', ended when its task ends')],
-      ['Permissions', s.how.permissions],
-      ['Check', s.how.check ? h('code', {}, s.how.check) : 'none'],
-      ['Approvals', 'go to you'],
+      ['Each run', s.how.spawns],
+      ['Permissions', s.what.run && !s.what.on_fail ? null : s.how.permissions],
+      ['Check', s.what.run ? null : s.how.check ? h('code', {}, s.how.check) : 'none'],
+      ['Approvals', 'never waits: a request its permissions do not allow is denied, and you are told'],
     ])),
     section('When', fields([
       ['Timetable', s.when.words],

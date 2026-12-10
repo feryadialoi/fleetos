@@ -954,7 +954,7 @@ fn print_result(v: &Value) {
     }
 }
 
-async fn start_daemon(paths: &Paths) -> Result<(), String> {
+pub(crate) async fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     fleetos_daemon::ensure_running(paths, &exe)
         .await

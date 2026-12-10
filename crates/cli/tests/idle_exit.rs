@@ -264,3 +264,48 @@ async fn idle_daemon_stays_up_for_live_worker_and_running_wake() {
     let status = wait_child_exit(&mut daemon, Duration::from_secs(6));
     assert!(status.success(), "expected clean exit, got {status}");
 }
+
+/// A schedule that is on needs the daemon up at its due times: an auto-started daemon does not
+/// idle-exit while one is on, and does once it is off (DESIGN.md section 16.30).
+#[tokio::test]
+async fn auto_started_daemon_stays_up_while_a_schedule_is_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(
+        home.join("config.toml"),
+        "[daemon]\nidle_exit_s = 1\n[wake]\nenabled = false\n",
+    )
+    .expect("config");
+    let _guard = common::DaemonGuard::new(&home);
+    let paths = Paths::new(&home);
+    let exe = Path::new(env!("CARGO_BIN_EXE_fleetos"));
+    fleetos_daemon::ensure_running(&paths, exe)
+        .await
+        .expect("ensure_running");
+    let client = Client::new(paths.clone());
+    client
+        .call(
+            "schedule",
+            json!({ "as": "human", "op": "add", "name": "nightly", "cron": "0 3 * * *",
+                    "run": "true", "cwd": dir.path(), "why": "keep it up" }),
+        )
+        .await
+        .expect("add a schedule");
+
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert!(daemon_holds_lock(&home), "the daemon idle-exited with a schedule on");
+
+    client
+        .call("schedule", json!({ "as": "human", "op": "off", "name": "nightly" }))
+        .await
+        .expect("turn it off");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while daemon_holds_lock(&home) || paths.socket().exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not idle-exit once no schedule was on"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

@@ -13,8 +13,10 @@ use time::{OffsetDateTime, UtcOffset};
 
 #[derive(Subcommand)]
 pub enum ScheduleCmd {
-    /// Add a schedule. Each run spawns a new worker named after it, dispatches the prompt and
-    /// ends the worker when the task ends. In an agent's shell it is only proposed.
+    /// Add a schedule. A run either runs a command (--run: no agent, no tokens) or spawns a new
+    /// worker named after it with the prompt, ended when its task ends. Nobody approves a run's
+    /// requests: what its permissions do not allow is denied. In an agent's shell it is only
+    /// proposed.
     Add {
         /// What it is for, at most 4 words: also its workers' name.
         name: String,
@@ -25,11 +27,20 @@ pub enum ScheduleCmd {
         /// Why it exists. Required: it is shown with every run.
         #[arg(long)]
         why: String,
+        /// The agent of a run: with --prompt, or with --on-fail.
         #[arg(long)]
-        kind: AgentKind,
-        /// The task each run gets.
+        kind: Option<AgentKind>,
+        /// The task each run's agent gets.
+        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
+        prompt: Option<String>,
+        /// A shell command each run runs in --cwd instead of an agent: its pass or fail and
+        /// output are kept, and it spends no tokens.
         #[arg(long)]
-        prompt: String,
+        run: Option<String>,
+        /// With --run: when the command fails, an agent (--kind) gets this prompt with what the
+        /// command printed.
+        #[arg(long, requires = "run")]
+        on_fail: Option<String>,
         /// Where its workers run; this directory without it.
         #[arg(long)]
         cwd: Option<String>,
@@ -40,7 +51,8 @@ pub enum ScheduleCmd {
         /// A shell command that must exit 0 for a run to count as done.
         #[arg(long)]
         check: Option<String>,
-        /// ask, auto, worktree or bypass; [policy] default without it.
+        /// worktree, auto, bypass or ask. Without it: [policy] default, or worktree when that is
+        /// ask or unset. With ask every request is denied, since nobody answers a run.
         #[arg(long)]
         permissions: Option<String>,
     },
@@ -65,6 +77,13 @@ pub enum ScheduleCmd {
 }
 
 pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset) -> ExitCode {
+    // A schedule needs fleetosd up at its due times; adding one starts it (DESIGN.md 16.30).
+    if matches!(cmd, ScheduleCmd::Add { .. })
+        && let Err(e) = crate::start_daemon(&paths).await
+    {
+        eprintln!("fleetos: {e}");
+        return ExitCode::FAILURE;
+    }
     let client = Client::new(paths);
     let (p, list) = match cmd {
         ScheduleCmd::Add {
@@ -73,6 +92,8 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             why,
             kind,
             prompt,
+            run,
+            on_fail,
             cwd,
             tier,
             model,
@@ -86,7 +107,8 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             });
             (
                 json!({ "as": caller, "op": "add", "name": name, "cron": cron, "why": why,
-                        "kind": kind, "prompt": prompt, "cwd": cwd, "tier": tier,
+                        "kind": kind, "prompt": prompt, "run": run, "on_fail": on_fail,
+                        "cwd": cwd, "tier": tier,
                         "model": model, "check": check, "permissions": permissions }),
                 None,
             )
@@ -198,21 +220,37 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
         _ => cwd.to_owned(),
     };
-    out.push_str(&format!(
-        "  what   {}{model} in {cwd}: {:?}\n",
-        s(&what["kind"]),
-        s(&what["prompt"])
-    ));
     let how = &v["how"];
-    let check = match how["check"].as_str() {
-        Some(c) => format!("check: {c}"),
-        None => "no check".to_owned(),
-    };
-    out.push_str(&format!(
-        "  how    a new worker each run ({}), ended when its task ends · permissions {} · {check} · approvals: you\n",
-        s(&how["worker_name"]),
-        s(&how["permissions"])
-    ));
+    match what["run"].as_str() {
+        Some(command) => {
+            out.push_str(&format!("  what   runs `{command}` in {cwd}, no agent\n"));
+            match what["on_fail"].as_str() {
+                Some(p) => out.push_str(&format!(
+                    "  how    pass or fail and output kept · when it fails, {}{model} gets {p:?} (worker {}, permissions {})\n",
+                    s(&what["kind"]),
+                    s(&how["worker_name"]),
+                    s(&how["permissions"])
+                )),
+                None => out.push_str("  how    pass or fail and output kept · no tokens\n"),
+            }
+        }
+        None => {
+            out.push_str(&format!(
+                "  what   {}{model} in {cwd}: {:?}\n",
+                s(&what["kind"]),
+                s(&what["prompt"])
+            ));
+            let check = match how["check"].as_str() {
+                Some(c) => format!("check: {c}"),
+                None => "no check".to_owned(),
+            };
+            out.push_str(&format!(
+                "  how    a new worker each run ({}), ended when its task ends · permissions {} · {check} · never waits: what they do not allow is denied\n",
+                s(&how["worker_name"]),
+                s(&how["permissions"])
+            ));
+        }
+    }
     let when = &v["when"];
     let next = when["next"]
         .as_array()
@@ -256,10 +294,12 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
             .as_str()
             .map(|n| format!(" · {n}"))
             .unwrap_or_default();
-        out.push_str(&format!(
-            "{label} {due} → {}{worker}{note}\n",
-            s(&r["outcome"])
-        ));
+        // A run from before runs stopped waiting can still sit on an approval: say so.
+        let outcome = match (s(&r["outcome"]), s(&r["task_state"])) {
+            ("running", "awaiting_approval") => "waiting on you (fleetos console, Approvals)",
+            (o, _) => o,
+        };
+        out.push_str(&format!("{label} {due} → {outcome}{worker}{note}\n"));
         out.push_str(&run_detail(r));
     }
     out
@@ -268,10 +308,20 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
 /// Under a run, what its task did: the first lines of its result, then the check, time,
 /// tool calls, tokens and the task to read in full.
 fn run_detail(r: &Value) -> String {
-    let Some(task) = r["task"].as_str() else {
-        return String::new();
-    };
     let mut out = String::new();
+    // A command's summary: its status line, failing lines and last lines.
+    if let Some(output) = r["output"].as_str() {
+        let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+        for l in lines.iter().take(6) {
+            out.push_str(&format!("           │ {}\n", l.trim_end()));
+        }
+        if lines.len() > 6 {
+            out.push_str(&format!("           │ … {} more lines\n", lines.len() - 6));
+        }
+    }
+    let Some(task) = r["task"].as_str() else {
+        return out;
+    };
     let result = r["result"].as_str().unwrap_or("").trim();
     let lines: Vec<&str> = result.lines().filter(|l| !l.trim().is_empty()).collect();
     for l in lines.iter().take(3) {
@@ -292,6 +342,10 @@ fn run_detail(r: &Value) -> String {
         } else {
             format!("took {}m{:02}s", t / 60, t % 60)
         });
+    }
+    let blocked = r["blocked"].as_array().map_or(0, Vec::len);
+    if blocked > 0 {
+        meta.push(format!("{blocked} request{} denied", if blocked == 1 { "" } else { "s" }));
     }
     if let Some(n) = r["tools"].as_u64() {
         meta.push(format!("{n} tool call{}", if n == 1 { "" } else { "s" }));

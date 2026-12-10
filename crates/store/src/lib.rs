@@ -349,6 +349,9 @@ pub struct ScheduleRun {
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How a command schedule's command went: its pass or fail summary (DESIGN.md 16.30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// A paired host of the mesh. DESIGN.md section 12.1.
@@ -477,7 +480,8 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
     outcome  TEXT NOT NULL,
     worker   TEXT,
     task     TEXT,
-    note     TEXT
+    note     TEXT,
+    output   TEXT
 );
 CREATE INDEX IF NOT EXISTS schedule_runs_of ON schedule_runs (schedule, id);
 ";
@@ -522,6 +526,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         add("tasks", column, "TEXT")?;
     }
     add("tasks", "max_steps", "INTEGER")?;
+    add("schedule_runs", "output", "TEXT")?;
     for column in ["repo", "branch", "pr", "role"] {
         add("tasks", column, "TEXT")?;
     }
@@ -1726,7 +1731,7 @@ fn schedule_from_row(r: &Row<'_>) -> rusqlite::Result<Schedule> {
     })
 }
 
-const RUN_COLUMNS: &str = "id, schedule, due_at, ran_at, outcome, worker, task, note";
+const RUN_COLUMNS: &str = "id, schedule, due_at, ran_at, outcome, worker, task, note, output";
 
 fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
     Ok(ScheduleRun {
@@ -1741,6 +1746,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         worker: r.get(5)?,
         task: r.get(6)?,
         note: r.get(7)?,
+        output: r.get(8)?,
     })
 }
 
@@ -1847,6 +1853,15 @@ impl Store {
     }
 
     /// Set what a run became; `worker` and `task` are kept when not given.
+    /// Keep how a command run's command went.
+    pub fn set_run_output(&self, id: i64, output: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_runs SET output = ?2 WHERE id = ?1",
+            params![id, output],
+        )?;
+        Ok(())
+    }
+
     pub fn set_run(
         &self,
         id: i64,

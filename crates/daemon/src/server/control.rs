@@ -19,6 +19,9 @@ use super::*;
 const NO_TASK_TO_ASK_FOR: &str = "No task is running, so nobody can approve this. End your \
     turn now; do it in your next task if that one still needs it.";
 
+/// How a scheduled run's denied request starts: nobody watches a run on a timetable.
+const UNATTENDED: &str = "Unattended scheduled run";
+
 /// The time limit of a done check on a task without `wall_s`.
 const CHECK_TIMEOUT_S: u64 = 600;
 
@@ -2131,6 +2134,29 @@ impl Daemon {
                         }
                         Verdict::Ask(why) => held = why,
                     }
+                }
+                // A scheduled run has nobody to answer: deny now rather than wait, so the run
+                // ends and later due times are not skipped behind it (DESIGN.md section 16.30).
+                if let Some(schedule) = self.schedules.run_of(name) {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer {
+                            request,
+                            allow: false,
+                            note: Some(format!(
+                                "{UNATTENDED}: nobody can approve {tool} {detail}. Do without it, or end your turn and say what you needed."
+                            )),
+                        });
+                    }
+                    if self.schedules.blocked().insert(name.to_owned()) {
+                        self.tell_human(&schedule, "blocked", &format!("{name} was denied {tool}: nobody can approve a scheduled run"));
+                    }
+                    self.event(
+                        Some(task),
+                        name,
+                        "approval_blocked",
+                        json!({ "tool": tool, "detail": detail, "held_by_policy": held, "policy": policy_name.as_str() }),
+                    );
+                    return;
                 }
                 let public = Uuid::now_v7().to_string();
                 let mut cwd = None;

@@ -510,11 +510,20 @@ fleetos schedule add "nightly deps check" --kind claude --tier fast \
 fleetos schedules
 nightly-deps-check   ● on
   what   claude (claude-haiku-5-5) in ~/Project/app: "Run cargo update --dry-run and cargo test; report what breaks."
-  how    a new worker each run (claude.nightly-deps-check), ended when its task ends · permissions ask · check: cargo test -q · approvals: you
+  how    a new worker each run (claude.nightly-deps-check), ended when its task ends · permissions worktree · check: cargo test -q · never waits: what they do not allow is denied
   when   at 02:00 on Mon-Fri, UTC+07:00 (cron 0 2 * * 1-5) · next Tue 08 Dec 02:00 (in 16h)
   why    Catch broken dependency updates before I start work
   by     human, Mon 07 Dec 09:40
   runs   Mon 07 Dec 02:00 → done · claude.nightly-deps-check
+```
+
+A run that only needs a command runs no agent and spends no tokens. With `--on-fail`, an agent
+gets that prompt, with what the command printed, only when it fails:
+
+```sh
+fleetos schedule add "shop tests" --cron "every day 14:00" --why "See a break the same day" \
+  --run "python3 -m unittest -q" \
+  --on-fail "The tests failed. Find out why and report; do not change code." --kind claude
 ```
 
 `--cron` takes words: `weekdays 09:00`, `monday 9am`, `weekends 10:00`, `mon, thu 18:30`,
@@ -527,8 +536,14 @@ how long it took, its tool calls and tokens, and the task to read in full with
 `fleetos result <task>`. In `fleetos console --web` a run opens to its whole report, the
 check's output and every step its worker took.
 
-- Each run spawns a new worker named after the schedule and ends it with the task. Its
-  approvals come to you, and `fleetos console` lists schedules under their own heading.
+- Each agent run spawns a new worker named after the schedule and ends it with the task.
+- A run never waits for you: nobody is there at 03:00. A request its permissions do not allow
+  is denied at once, the agent goes on without it, and the run lists what was denied.
+  Permissions default to `worktree` (edits and commands inside its directory).
+- A run that fails, is blocked or was missed tells you: the `[notify]` command when there is
+  one, else a macOS notification. A passing run says nothing.
+- fleetosd stays up while a schedule is on, even when it was started by an agent session that
+  has since closed.
 - `--why` is required and is shown with every run (`fleetos events` shows `scheduled`).
 - An agent's schedule (`fleetos_schedule`) is only proposed: it runs once you approve it with
   `a` in top or `fleetos schedule approve <name>`; `d` rejects it.

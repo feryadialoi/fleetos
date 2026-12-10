@@ -1758,3 +1758,37 @@ check were in its task, which a person could reach only by copying its id into
   `fleetos watch <task>`. The console reads the last 10 runs.
 - In the web console a run opens to its whole report, the check's output, and every event of
   its task drawn as the Events tab draws them (`GET /api/task?id=`: `result` and `watch`).
+
+### 16.30 Schedules that fire and never wait (2026-12-09)
+
+A walkthrough as a new user found that schedules could not be trusted, for two reasons that
+the code confirms. A daemon started by `fleetos mcp` exits `idle_exit_s` (600 s) after the
+last session, and `is_idle` never counted schedules: on the Mac two of four timed runs of one
+schedule started 85 and 729 minutes late. And a run asked its approvals of the human like any
+task, so with `ask` (the default) it stopped at its first tool call, and while it waited every
+later due time was recorded `skipped`.
+
+- **The daemon stays up while a schedule is on.** The loop records whether any schedule is
+  `on` each time it reads them (on every change and at least once a minute) and wakes the idle
+  timer when that changes; `is_idle` is false while one is. `fleetos schedule add` starts the
+  daemon when none answers.
+- **A run never waits.** When a request reaches the approver (the policy did not allow it) and
+  its worker is doing a scheduled run, fleetosd denies it at once: "Unattended scheduled run:
+  nobody can approve <tool> <detail>. Do without it, or end your turn and say what you
+  needed." The task records `approval_blocked`, the run lists it under `blocked`, and the human
+  is told once per run. A run's worker is known as one before its task is dispatched, and is
+  started headless, since its own TUI could wait on a dialog nobody sees.
+- **Permissions of a run** are the schedule's own, else `[policy] default`, else `worktree`; a
+  default of `ask` is no default for a run, since every request would be denied. The console
+  form offers worktree first and says what each means.
+- **Command schedules.** `run` is a shell command a run runs in `cwd` instead of an agent, up
+  to an hour. Its summary (the `fleetos run` summary, now `fleetos_daemon::summary`) is kept in
+  `schedule_runs.output` and the whole output in `$FLEETOS_HOME/runs/<schedule>-<id>.log`. It
+  spends no tokens. With `on_fail`, an agent (`kind`) gets that prompt and the summary only when
+  the command fails, and the run goes on as an agent run that ends `failed` (the command failed)
+  with the agent's report, and tells the human. `prompt` and `run` are one or the other.
+- **The human is told** of a run that ends other than done, is blocked, or was missed: the
+  `[notify]` command with `{"kind": "schedule_run", ...}`, or without one a macOS
+  notification. Nothing is said for a run that passed.
+- A run still waiting on an approval (from before this) shows as "waiting on you", not
+  "running".

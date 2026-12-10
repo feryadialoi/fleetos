@@ -9,6 +9,7 @@
 //! An agent's schedule starts `proposed` and never runs until the human approves it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ const LATE: time::Duration = time::Duration::minutes(2);
 /// Missed due times recorded one by one; more than that are counted in one more record.
 const MISSED_KEPT: usize = 100;
 
+/// Longest a command schedule's command runs before it is stopped.
+const COMMAND_LIMIT: Duration = Duration::from_secs(60 * 60);
+
 /// Runs of each schedule shown by `list` unless asked for more.
 const RUNS_SHOWN: u32 = 5;
 
@@ -45,11 +49,33 @@ pub(super) struct SchedState {
     wake: Notify,
     /// The run each scheduled worker is doing: worker name to (schedule, run id).
     running: Mutex<HashMap<String, (String, i64)>>,
+    /// Some schedule is on: the daemon must be up at its due times, so it does not idle-exit.
+    any_on: AtomicBool,
+    /// Workers of runs that had a request denied: told once, then quiet until the run ends.
+    blocked: Mutex<std::collections::HashSet<String>>,
+    /// Runs whose command failed and whose agent works on it: they end failed, whatever the
+    /// agent's task does, since the command failed.
+    fixing: Mutex<std::collections::HashSet<i64>>,
 }
 
 impl SchedState {
     fn running(&self) -> MutexGuard<'_, HashMap<String, (String, i64)>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The schedule whose run `worker` is doing, if it is doing one.
+    pub(super) fn run_of(&self, worker: &str) -> Option<String> {
+        self.running().get(worker).map(|(schedule, _)| schedule.clone())
+    }
+
+    /// Runs whose worker had a request denied, so the human was told once already.
+    pub(super) fn blocked(&self) -> MutexGuard<'_, std::collections::HashSet<String>> {
+        self.blocked.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether some schedule is on, as the loop last read the store.
+    pub(super) fn any_on(&self) -> bool {
+        self.any_on.load(Ordering::SeqCst)
     }
 }
 
@@ -67,6 +93,10 @@ pub(super) struct ScheduleParams {
     tier: Option<Tier>,
     model: Option<String>,
     prompt: Option<String>,
+    /// A shell command a run runs instead of an agent; with `on_fail`, an agent only when it
+    /// fails.
+    run: Option<String>,
+    on_fail: Option<String>,
     check: Option<String>,
     permissions: Option<String>,
     /// How many runs of each schedule `list` shows.
@@ -83,6 +113,19 @@ fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, RpcError> {
 impl Daemon {
     fn now(&self) -> OffsetDateTime {
         (self.clock)()
+    }
+
+    /// The permissions a run of `spec` gets: its own, else `[policy] default`, else worktree.
+    /// A default of ask is no default for a run: nobody is there to answer, so every request
+    /// would be denied (DESIGN.md section 16.30).
+    fn run_permissions(&self, spec: &Value) -> String {
+        if let Some(own) = spec["permissions"].as_str().filter(|p| !p.is_empty()) {
+            return own.to_owned();
+        }
+        match self.live.get().default {
+            Some(p) if p != fleetos_proto::Permissions::Ask => p.as_str().to_owned(),
+            _ => fleetos_proto::Permissions::Worktree.as_str().to_owned(),
+        }
     }
 
     pub(super) fn schedule(self: &Arc<Self>, p: ScheduleParams) -> RpcResult {
@@ -131,10 +174,36 @@ impl Daemon {
             )));
         }
         let why = need(&p.why, "why")?;
-        let prompt = need(&p.prompt, "prompt")?;
-        let kind = p
-            .kind
-            .ok_or_else(|| RpcError::invalid_params("kind is required"))?;
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let (run, on_fail, prompt) = (clean(&p.run), clean(&p.on_fail), clean(&p.prompt));
+        match (&run, &prompt) {
+            (None, None) => {
+                return Err(RpcError::invalid_params(
+                    "prompt or run is required: what an agent does, or a command to run",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(RpcError::invalid_params(
+                    "prompt or run, not both: give the agent's prompt as on_fail to run it when the command fails",
+                ));
+            }
+            _ => {}
+        }
+        if on_fail.is_some() && run.is_none() {
+            return Err(RpcError::invalid_params("on_fail goes with run"));
+        }
+        // An agent runs for a prompt, or for on_fail when the command fails.
+        let agent = prompt.is_some() || on_fail.is_some();
+        let kind = match (p.kind, agent) {
+            (Some(k), _) => Some(k),
+            (None, true) => return Err(RpcError::invalid_params("kind is required")),
+            (None, false) => None,
+        };
         let cwd = need(&p.cwd, "cwd")?;
         if !std::path::Path::new(cwd).is_dir() {
             return Err(RpcError::invalid_params(format!(
@@ -145,7 +214,9 @@ impl Daemon {
             tier: p.tier,
             model: p.model.clone(),
         };
-        if self.cfg.model_for(kind, &choice).model.is_none() {
+        if let Some(kind) = kind
+            && self.cfg.model_for(kind, &choice).model.is_none()
+        {
             return Err(RpcError::app(
                 "no_model_for_tier",
                 format!(
@@ -153,8 +224,15 @@ impl Daemon {
                 ),
             ));
         }
+        if let Some(perm) = p.permissions.as_deref().filter(|p| !p.is_empty()) {
+            perm.parse::<fleetos_proto::Permissions>()
+                .map_err(|_| RpcError::invalid_params(format!(
+                    "permissions {perm:?}: use worktree, auto, bypass or ask"
+                )))?;
+        }
         let spec = json!({
             "kind": kind, "cwd": cwd, "tier": p.tier, "model": p.model, "prompt": prompt,
+            "run": run, "on_fail": on_fail,
             "check": p.check.as_deref().map(str::trim).filter(|c| !c.is_empty()),
             "permissions": p.permissions,
         });
@@ -264,6 +342,11 @@ impl Daemon {
         };
         let events = store.events(id, 0, 2000).map_err(store_err)?;
         let tools = events.iter().filter(|e| e.kind == "tool").count();
+        let blocked: Vec<Value> = events
+            .iter()
+            .filter(|e| e.kind == "approval_blocked")
+            .map(|e| json!({ "tool": e.data["tool"], "detail": e.data["detail"] }))
+            .collect();
         let check = events.iter().rev().find(|e| e.kind == "check").map(|e| {
             json!({ "passed": e.data["passed"], "code": e.data["code"] })
         });
@@ -281,6 +364,7 @@ impl Daemon {
         fields.insert("task_state".into(), json!(task.state));
         fields.insert("result".into(), json!(task.result));
         fields.insert("tools".into(), json!(tools));
+        fields.insert("blocked".into(), json!(blocked));
         fields.insert("check".into(), json!(check));
         fields.insert("tokens".into(), json!(tokens));
         if finished {
@@ -338,16 +422,22 @@ impl Daemon {
             "what": {
                 "kind": spec["kind"], "tier": spec["tier"], "model": model,
                 "cwd": spec["cwd"], "prompt": spec["prompt"],
+                "run": spec["run"], "on_fail": spec["on_fail"],
             },
             "how": {
-                "spawns": "a new worker for each run, ended when its task ends",
+                "spawns": if spec["run"].is_string() {
+                    if spec["on_fail"].is_string() {
+                        "no agent: the command runs; a new worker only when it fails"
+                    } else {
+                        "no agent: the command runs, and its pass or fail is kept"
+                    }
+                } else {
+                    "a new worker for each run, ended when its task ends"
+                },
                 "worker_name": format!("{}.{}", spec["kind"].as_str().unwrap_or("?"), s.name),
-                "permissions": spec["permissions"].as_str().map_or_else(
-                    || self.live.get().default.unwrap_or_default().as_str().to_owned(),
-                    str::to_owned,
-                ),
+                "permissions": self.run_permissions(spec),
                 "check": spec["check"],
-                "approvals": "you (fleetos console, fleetos approve)",
+                "approvals": "none: nobody watches a run, so a request its permissions do not allow is denied and the run goes on without it",
             },
             "when": {
                 "cron": s.cron,
@@ -410,6 +500,11 @@ impl Daemon {
                 return None;
             }
         };
+        let on = schedules.iter().any(|s| s.state == "on");
+        if self.schedules.any_on.swap(on, Ordering::SeqCst) != on {
+            // The idle timer counts schedules: let it look again.
+            self.activity_ended();
+        }
         let mut soonest: Option<OffsetDateTime> = None;
         for s in schedules.iter().filter(|s| s.state == "on") {
             let Ok(cron) = Cron::parse(&s.cron) else {
@@ -444,6 +539,14 @@ impl Daemon {
                         .store()
                         .add_run(&s.name, m, None, "missed", Some(&note));
                 }
+                if !missed.is_empty() {
+                    let count = missed.len() + more;
+                    self.tell_human(
+                        &s.name,
+                        "missed",
+                        &format!("{count} due times passed while fleetosd was not running; the latest runs now"),
+                    );
+                }
                 let late = now - last;
                 let note = (late > LATE).then(|| {
                     format!(
@@ -473,7 +576,10 @@ impl Daemon {
             .find(|(_, (name, _))| *name == s.name)
             .map(|(worker, _)| worker.clone());
         if let Some(worker) = going {
-            let why = format!("the last run, on {worker}, was still going");
+            let why = match worker.strip_prefix("command:") {
+                Some(_) => "the last run's command was still going".to_owned(),
+                None => format!("the last run, on {worker}, was still going"),
+            };
             let id = self
                 .store()
                 .add_run(&s.name, due, None, "skipped", Some(&why));
@@ -486,21 +592,52 @@ impl Daemon {
             Ok(id) => id,
             Err(e) => return json!({ "outcome": "error", "note": e.to_string() }),
         };
+        if let Some(command) = s.spec["run"].as_str().filter(|c| !c.trim().is_empty()) {
+            self.schedules
+                .running()
+                .insert(command_key(&s.name), (s.name.clone(), id));
+            let _ = self.store().set_run(id, "running", None, None, None);
+            let shown = json!({ "id": id, "outcome": "running", "command": command, "note": note });
+            let d = self.clone();
+            let (s, command) = (s.clone(), command.to_owned());
+            tokio::spawn(async move { d.command_run(s, id, due, command).await });
+            return shown;
+        }
+        let prompt = s.spec["prompt"].as_str().unwrap_or_default().to_owned();
+        self.start_agent(s, id, due, &prompt, note)
+    }
+
+    /// Spawn a worker for run `id` and give it `prompt` with the schedule's check.
+    fn start_agent(
+        self: &Arc<Self>,
+        s: &Schedule,
+        id: i64,
+        due: OffsetDateTime,
+        prompt: &str,
+        note: Option<&str>,
+    ) -> Value {
         let spec = &s.spec;
         let spawn = json!({
             "as": HUMAN, "kind": spec["kind"], "cwd": spec["cwd"], "tier": spec["tier"],
-            "model": spec["model"], "permissions": spec["permissions"], "name": s.name,
+            "model": spec["model"], "permissions": self.run_permissions(spec), "name": s.name,
+            // Headless: a run's own TUI could wait on a dialog nobody sees.
+            "interactive": false,
         });
         let worker = match params(spawn).and_then(|p| self.spawn_worker(p)) {
             Ok(v) => v["name"].as_str().unwrap_or_default().to_owned(),
             Err(e) => return self.run_failed(id, None, &format!("could not spawn: {}", e.message)),
         };
         let dispatch = json!({
-            "as": HUMAN, "worker": worker, "prompt": spec["prompt"], "check": spec["check"],
+            "as": HUMAN, "worker": worker, "prompt": prompt, "check": spec["check"],
         });
+        // Known as a run before its task starts, so its first request is already unattended.
+        self.schedules
+            .running()
+            .insert(worker.clone(), (s.name.clone(), id));
         let task = match params(dispatch).and_then(|p| self.dispatch_task(p)) {
             Ok(v) => v["task"].as_str().unwrap_or_default().to_owned(),
             Err(e) => {
+                self.schedules.running().remove(&worker);
                 let _ = self.kill_worker(KillParams::by_human(&worker));
                 return self.run_failed(
                     id,
@@ -509,9 +646,6 @@ impl Daemon {
                 );
             }
         };
-        self.schedules
-            .running()
-            .insert(worker.clone(), (s.name.clone(), id));
         if let Err(e) = self
             .store()
             .set_run(id, "running", Some(&worker), Some(&task), None)
@@ -528,6 +662,100 @@ impl Daemon {
         json!({ "id": id, "outcome": "running", "worker": worker, "task": task, "note": note })
     }
 
+    /// Run a command schedule's command in its cwd: no model, no tokens. Its summary is kept on
+    /// the run; when it fails and the schedule has `on_fail`, an agent gets that prompt with
+    /// the summary (DESIGN.md section 16.30).
+    async fn command_run(self: Arc<Self>, s: Schedule, id: i64, due: OffsetDateTime, command: String) {
+        let cwd = s.spec["cwd"].as_str().unwrap_or(".").to_owned();
+        self.event(
+            None,
+            &format!("schedule.{}", s.name),
+            "schedule_command",
+            json!({ "schedule": s.name, "command": command, "cwd": cwd }),
+        );
+        let started = std::time::Instant::now();
+        let run = tokio::process::Command::new("sh")
+            .args(["-c", &format!("{command} 2>&1")])
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let (code, text, limit) = match tokio::time::timeout(COMMAND_LIMIT, run).await {
+            Ok(Ok(out)) => (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                false,
+            ),
+            Ok(Err(e)) => (None, format!("could not run sh: {e}"), false),
+            Err(_) => (None, String::new(), true),
+        };
+        let secs = started.elapsed().as_secs_f64();
+        let dir = self.home.join("runs");
+        let log = dir.join(format!("{}-{id}.log", s.name));
+        let kept = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&log, &text));
+        let log_text = match kept {
+            Ok(()) => log.display().to_string(),
+            Err(e) => format!("(not kept: {e})"),
+        };
+        let mut summary = crate::summary::summary(&command, code, secs, &text, 20, 10, &log_text);
+        if limit {
+            summary.insert_str(0, &format!("stopped after {} min\n", COMMAND_LIMIT.as_secs() / 60));
+        }
+        if let Err(e) = self.store().set_run_output(id, &summary) {
+            eprintln!("fleetosd: could not keep the output of run {id}: {e}");
+        }
+        self.schedules.running().remove(&command_key(&s.name));
+        let passed = code == Some(0) && !limit;
+        let on_fail = s.spec["on_fail"].as_str().filter(|p| !p.trim().is_empty());
+        match (passed, on_fail) {
+            (true, _) => {
+                let _ = self.store().set_run(id, "done", None, None, None);
+            }
+            (false, Some(prompt)) => {
+                let prompt = format!(
+                    "{prompt}\n\nThe scheduled command failed. What it printed, in short:\n{summary}"
+                );
+                let note = "the command failed: an agent looks into it";
+                let _ = self.store().set_run(id, "starting", None, None, Some(note));
+                self.schedules
+                    .fixing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id);
+                self.start_agent(&s, id, due, &prompt, Some(note));
+            }
+            (false, None) => {
+                let _ = self.store().set_run(id, "failed", None, None, None);
+                self.tell_human(&s.name, "failed", summary.lines().next().unwrap_or_default());
+            }
+        }
+    }
+
+    /// Tell the human a run went wrong: the `[notify]` command when there is one, else a
+    /// desktop notification on macOS. A run that passed says nothing.
+    pub(super) fn tell_human(&self, schedule: &str, outcome: &str, line: &str) {
+        let text = format!("{schedule}: {outcome}. {line}");
+        if !self.cfg.notify.command.is_empty() {
+            self.notify_human(json!({
+                "kind": "schedule_run", "schedule": schedule, "outcome": outcome, "text": text,
+            }));
+            return;
+        }
+        if cfg!(target_os = "macos") {
+            let quote = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"FleetOS\"",
+                quote(&text)
+            );
+            let _ = tokio::process::Command::new("osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(false)
+                .spawn();
+        }
+    }
+
     fn run_failed(&self, id: i64, worker: Option<&str>, why: &str) -> Value {
         let _ = self.store().set_run(id, "error", worker, None, Some(why));
         json!({ "id": id, "outcome": "error", "note": why })
@@ -535,11 +763,29 @@ impl Daemon {
 
     /// A task ended on `worker`: when it was a scheduled run, record how and end the worker.
     pub(super) fn scheduled_task_ended(self: &Arc<Self>, worker: &str, state: &str) {
-        let Some((_, id)) = self.schedules.running().remove(worker) else {
+        let Some((schedule, id)) = self.schedules.running().remove(worker) else {
             return;
         };
-        if let Err(e) = self.store().set_run(id, state, None, None, None) {
+        let fixing = self
+            .schedules
+            .fixing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        // A command that failed fails the run; the agent's report says what it found.
+        let (outcome, note) = if fixing {
+            let note = format!("the command failed; {worker} looked into it ({state})");
+            ("failed", Some(note))
+        } else {
+            (state, None)
+        };
+        if let Err(e) = self.store().set_run(id, outcome, None, None, note.as_deref()) {
             eprintln!("fleetosd: could not record the end of run {id}: {e}");
+        }
+        let told = self.schedules.blocked().remove(worker);
+        if (outcome != "done" && !told) || fixing {
+            let line = format!("fleetos console shows what {worker} did");
+            self.tell_human(&schedule, outcome, &line);
         }
         // After the caller is done with the worker's slot.
         let d = self.clone();
@@ -554,6 +800,12 @@ impl Daemon {
         let Some((_, id)) = self.schedules.running().remove(worker) else {
             return;
         };
+        self.schedules.blocked().remove(worker);
+        self.schedules
+            .fixing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
         let note = format!("killed by {by} before its task ended");
         let _ = self.store().set_run(id, "killed", None, None, Some(&note));
     }
@@ -570,6 +822,11 @@ impl Daemon {
         }
         self.check_local_caller(caller)
     }
+}
+
+/// The `running` key of a command run, which has no worker: never a worker's name.
+fn command_key(schedule: &str) -> String {
+    format!("command:{schedule}")
 }
 
 /// A time as the CLI and MCP show it: RFC 3339 in the daemon's zone.
