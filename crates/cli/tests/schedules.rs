@@ -45,8 +45,10 @@ impl Drop for Daemon {
 }
 
 /// A claude worker whose every turn asks to use WebFetch, which no policy allows, and ends once
-/// answered. Each answer is kept in `$dir/answers`.
+/// answered. Each answer is kept in `$dir/answers`, and the arguments of each start in
+/// `$dir/args`.
 const ASKS: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> ARGS
 say() { printf '%s\n' "$1"; }
 read -r init
 say '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
@@ -76,7 +78,9 @@ impl Daemon {
         let asks = dir.path().join("claude.sh");
         common::write_script(
             &asks,
-            &ASKS.replace("ANSWERS", &dir.path().join("answers").display().to_string()),
+            &ASKS
+                .replace("ANSWERS", &dir.path().join("answers").display().to_string())
+                .replace("ARGS", &dir.path().join("args").display().to_string()),
         );
         // What the human is told, one JSON line each, instead of a desktop notification.
         let told = dir.path().join("told");
@@ -106,6 +110,12 @@ impl Daemon {
     /// What the human was told so far.
     fn told(&self) -> String {
         std::fs::read_to_string(self._dir.path().join("told")).unwrap_or_default()
+    }
+
+    /// The arguments of each claude started, one line each.
+    fn args(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self._dir.path().join("args")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
     }
 
     fn answers(&self) -> String {
@@ -404,4 +414,40 @@ fn a_scheduled_run_never_waits_for_an_answer() {
     let open = d.call("approvals", json!({ "as": "human" }));
     assert_eq!(open, json!([]), "nothing waits on the human");
     wait_for("the human being told", || d.told().contains("fetcher: blocked"));
+}
+
+#[test]
+fn a_schedule_can_give_its_runs_every_mcp_server_of_the_users_session() {
+    let d = Daemon::start();
+    let added = d.call(
+        "schedule",
+        json!({ "as": "human", "op": "add", "name": "standup", "cron": "0 9 * * 1-5",
+                "kind": "claude", "tier": "fast", "cwd": d.cwd, "prompt": "write the update",
+                "why": "the daily update" }),
+    );
+    assert!(added["how"]["mcp"].as_str().unwrap_or("").starts_with("only [workers] mcp"), "{added}");
+    let run_once = |n: usize| {
+        d.call("schedule", json!({ "as": "human", "op": "run", "name": "standup" }));
+        wait_for("the run ending", || {
+            let runs = d.list()[0]["runs"].clone();
+            runs.as_array().is_some_and(|r| r.len() == n) && runs[0]["outcome"] == "done"
+        });
+    };
+    run_once(1);
+    assert!(d.args()[0].contains("--strict-mcp-config"), "{:?}", d.args());
+
+    // Not for an agent to change: what a run reaches is the human's to say.
+    let agent = d.call("spawn", json!({ "as": "human", "kind": "pi", "cwd": d.cwd }))["name"]
+        .as_str()
+        .expect("a name")
+        .to_owned();
+    let refused = d.refused(json!({ "as": agent, "op": "mcp", "name": "standup", "mcp": "all" }));
+    assert!(refused.contains("only the human"), "{refused}");
+    let bad = d.refused(json!({ "as": "human", "op": "mcp", "name": "standup", "mcp": "some" }));
+    assert!(bad.contains("all") && bad.contains("config"), "{bad}");
+
+    let set = d.call("schedule", json!({ "as": "human", "op": "mcp", "name": "standup", "mcp": "all" }));
+    assert!(set["how"]["mcp"].as_str().unwrap_or("").starts_with("all of your own"), "{set}");
+    run_once(2);
+    assert!(!d.args()[1].contains("--strict-mcp-config"), "{:?}", d.args());
 }

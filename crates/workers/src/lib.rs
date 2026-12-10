@@ -58,6 +58,9 @@ pub struct UserMcp {
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub user_mcp: UserMcp,
+    /// claude starts every MCP server of the user's own session, plugins' and claude.ai's
+    /// included: no `--strict-mcp-config` (spawn `mcp: "all"`).
+    pub mcp_all: bool,
     /// The worker's name, which its process and all it runs get as `FLEETOS_WORKER`.
     pub name: String,
     pub kind: AgentKind,
@@ -700,6 +703,7 @@ mod tests {
     fn only_the_chosen_mcp_servers_of_the_users_start() {
         let told = |kind, user_mcp| {
             let spec = Spec {
+                mcp_all: false,
                 user_mcp,
                 ..spec(kind)
             };
@@ -717,6 +721,14 @@ mod tests {
         let (args, _) = told(AgentKind::Claude, UserMcp::default());
         assert!(args.contains("--strict-mcp-config"), "{args}");
         assert!(!args.contains("--mcp-config"), "{args}");
+        // `mcp: "all"`: every server of the user's session, claude.ai connectors too.
+        let all = protocol(&Spec {
+            mcp_all: true,
+            ..spec(AgentKind::Claude)
+        })
+        .args()
+        .join(" ");
+        assert!(!all.contains("--strict-mcp-config"), "{all}");
         let (args, _) = told(AgentKind::Claude, kept());
         assert!(args.contains("--mcp-config /h/worker-mcp/w.json"), "{args}");
         assert!(!args.contains("mcp__jira"), "{args}");
@@ -794,6 +806,7 @@ mod tests {
 
     pub(crate) fn spec(kind: AgentKind) -> Spec {
         Spec {
+            mcp_all: false,
             name: format!("{kind}.w.w1"),
             kind,
             program: kind.as_str().into(),

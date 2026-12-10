@@ -43,6 +43,8 @@ pub(super) struct WorkerSlot {
     lineage: Vec<String>,
     /// The tier and model asked for at spawn, for a successor of the same kind.
     choice: ModelChoice,
+    /// It starts every MCP server of the user's session, as [`fleetos_store::Worker::mcp_all`].
+    mcp_all: bool,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
     /// Set once it is to be stopped, which may be after the workers under it.
@@ -428,6 +430,10 @@ pub(super) struct SpawnParams {
     /// Run its real TUI in a terminal (true) or headless (false), whatever config
     /// `[workers] terminal` says. claude and agy only (DESIGN.md section 16.27).
     interactive: Option<bool>,
+    /// `"all"`: start every MCP server the user's own session has, claude.ai connectors
+    /// included, instead of only `[workers] mcp` (DESIGN.md section 16.32).
+    #[serde(default)]
+    mcp: Option<String>,
 }
 
 /// The longest name a spawn may give, in words.
@@ -1496,6 +1502,15 @@ impl Daemon {
                 p.kind
             )));
         }
+        let mcp_all = match p.mcp.as_deref() {
+            None | Some("") | Some("config") => false,
+            Some("all") => true,
+            Some(other) => {
+                return Err(RpcError::invalid_params(format!(
+                    "mcp: \"all\" (every server of your own session) or \"config\" ([workers] mcp), not {other:?}"
+                )));
+            }
+        };
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model,
@@ -1533,7 +1548,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
@@ -1598,6 +1613,7 @@ impl Daemon {
         mode: Mode,
         named: Option<String>,
         terminal: Option<bool>,
+        mcp_all: bool,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1634,6 +1650,7 @@ impl Daemon {
             permissions: mode.permissions,
             hold: mode.hold,
             terminal,
+            mcp_all,
             supervisor,
             lineage,
             session: None,
@@ -1885,16 +1902,23 @@ impl Daemon {
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
         let var = |name: &str| std::env::var_os(name);
-        let (user_mcp, missing) = user_mcp::plan(
-            &user_mcp::Env { var: &var },
-            row.kind,
-            std::path::Path::new(&row.cwd),
-            &self.cfg.workers.mcp,
-            self.cfg.workers.mcp_allow,
-            &Paths::new(&self.home).worker_mcp(&row.name),
-        )
+        let env = user_mcp::Env { var: &var };
+        let cwd = std::path::Path::new(&row.cwd);
+        let (user_mcp, missing) = if row.mcp_all {
+            user_mcp::all(&env, row.kind, cwd, self.cfg.workers.mcp_allow)
+        } else {
+            user_mcp::plan(
+                &env,
+                row.kind,
+                cwd,
+                &self.cfg.workers.mcp,
+                self.cfg.workers.mcp_allow,
+                &Paths::new(&self.home).worker_mcp(&row.name),
+            )
+        }
         .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
         let spec = Spec {
+            mcp_all: row.mcp_all,
             user_mcp,
             name: row.name.clone(),
             kind: row.kind,
@@ -1972,6 +1996,7 @@ impl Daemon {
                 approvals: HashMap::new(),
                 lineage: row.lineage.clone(),
                 choice,
+                mcp_all: row.mcp_all,
                 wrapping: None,
                 stopping: false,
                 retries: 0,
@@ -2509,7 +2534,7 @@ impl Daemon {
     /// under its supervisor, so the next task starts a new session there. Returns the new
     /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
     fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
-        let (kind, cwd, choice, lineage, mode, terminal) = {
+        let (kind, cwd, choice, lineage, mode, terminal, mcp_all) = {
             let workers = self.workers();
             let w = workers
                 .get(old)
@@ -2534,6 +2559,7 @@ impl Daemon {
                 w.lineage.clone(),
                 w.info.mode(),
                 w.info.terminal,
+                w.mcp_all,
             )
         };
         // A fresh session runs as the old one did: in a terminal or headless.
@@ -2547,6 +2573,7 @@ impl Daemon {
             mode,
             None,
             Some(terminal),
+            mcp_all,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -2732,9 +2759,19 @@ impl Daemon {
     /// One task as stored, without its prompt: the whole final text and `result_json`, so a
     /// supervisor never needs the event log to read a report.
     pub(super) fn task_result(&self, p: ResultParams) -> RpcResult {
-        let mut task = to_value(self.task_row(p.task)?)?;
+        let row = self.task_row(p.task)?;
+        // Where its worker works, so the paths it reported can be shown from there. The store
+        // keeps a worker that has ended, as a scheduled run's has.
+        // One lock at a time: the workers' is let go before the store's is taken.
+        let live = self.workers().get(&row.worker).map(|w| w.info.cwd.clone());
+        let cwd = live.or_else(|| {
+            let all = self.store().workers().ok()?;
+            all.into_iter().find(|w| w.name == row.worker).map(|w| w.cwd)
+        });
+        let mut task = to_value(row)?;
         if let Some(fields) = task.as_object_mut() {
             fields.remove("prompt");
+            fields.insert("cwd".into(), json!(cwd));
         }
         Ok(task)
     }
@@ -3484,7 +3521,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, false)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -4005,6 +4042,7 @@ mod tests {
             Mode::default(),
             None,
             None,
+            false,
         )
             .map(|w| w.name)
     }
@@ -4054,6 +4092,7 @@ mod tests {
             approvals: HashMap::new(),
             lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
+            mcp_all: false,
             wrapping: None,
             stopping: false,
             retries: 0,
@@ -4492,6 +4531,7 @@ mod tests {
             permissions: Permissions::default(),
             hold: true,
             terminal: None,
+            mcp_all: false,
             supervisor: supervisor.into(),
             lineage: lineage.iter().map(|s| s.to_string()).collect(),
             session: None,

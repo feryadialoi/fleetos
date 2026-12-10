@@ -305,6 +305,7 @@ impl Daemon {
                 .map(|(plan, _missing)| plan)
                 .unwrap_or_default();
                 let spec = Spec {
+                    mcp_all: false,
                     user_mcp,
                     name: job.endpoint.clone(),
                     kind: job.kind,

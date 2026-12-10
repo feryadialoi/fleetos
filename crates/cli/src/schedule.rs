@@ -55,6 +55,10 @@ pub enum ScheduleCmd {
         /// ask or unset. With ask every request is denied, since nobody answers a run.
         #[arg(long)]
         permissions: Option<String>,
+        /// Which MCP servers a run's agent starts: config (only [workers] mcp, the default) or
+        /// all (every one your own claude session has, claude.ai connectors such as Slack too).
+        #[arg(long, value_parser = ["config", "all"])]
+        mcp: Option<String>,
     },
     /// Every schedule: what, how, when, why, who made it, and its last runs.
     List {
@@ -74,6 +78,13 @@ pub enum ScheduleCmd {
     Remove { name: String },
     /// Start one run now, whatever its state.
     Run { name: String },
+    /// Which MCP servers its runs' agents start from now on: all (every one your own claude
+    /// session has, claude.ai connectors such as Slack too) or config (only [workers] mcp).
+    Mcp {
+        name: String,
+        #[arg(value_parser = ["all", "config"])]
+        servers: String,
+    },
 }
 
 pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset) -> ExitCode {
@@ -99,6 +110,7 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             model,
             check,
             permissions,
+            mcp,
         } => {
             let cwd = cwd.or_else(|| {
                 std::env::current_dir()
@@ -109,7 +121,8 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
                 json!({ "as": caller, "op": "add", "name": name, "cron": cron, "why": why,
                         "kind": kind, "prompt": prompt, "run": run, "on_fail": on_fail,
                         "cwd": cwd, "tier": tier,
-                        "model": model, "check": check, "permissions": permissions }),
+                        "model": model, "check": check, "permissions": permissions,
+                        "mcp": mcp }),
                 None,
             )
         }
@@ -126,6 +139,10 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             (json!({ "as": caller, "op": "remove", "name": name }), None)
         }
         ScheduleCmd::Run { name } => (json!({ "as": caller, "op": "run", "name": name }), None),
+        ScheduleCmd::Mcp { name, servers } => (
+            json!({ "as": caller, "op": "mcp", "name": name, "mcp": servers }),
+            None,
+        ),
     };
     match client.call("schedule", p).await {
         Ok(v) if list == Some(true) => {
@@ -249,6 +266,7 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
                 s(&how["worker_name"]),
                 s(&how["permissions"])
             ));
+            out.push_str(&format!("  mcp    {}\n", s(&how["mcp"])));
         }
     }
     let when = &v["when"];

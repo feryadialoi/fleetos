@@ -1814,3 +1814,36 @@ log, and only a schedule's run (16.29) opened to more. 兴来大人: "I see it b
   `GET /api/task?id=`, which now answers with the work. Each worker row carries `work_task`.
   The stream says which tasks its events are of, and an open view reads its task again.
 - Both consoles' event feeds leave out events with no badge of their own.
+
+### 16.32 A worker with every MCP server, and a web console that holds still (2026-12-10)
+
+`daily-standup` on 兴来大人's other laptop answered "the tools it needs are not available" on
+every run, at 160k to 300k tokens each, and the run still read `done`. Its skill needs
+`amartha-workbench` and the claude.ai Slack connector. A claude worker starts with
+`--strict-mcp-config` (9.9), so it had only `[workers] mcp` (`memoryos`, `gateos`). A claude.ai
+connector can never be named there: a test on 2026-12-10 showed `claude -p` loads claude.ai's
+servers only without `--strict-mcp-config`.
+
+- **`mcp: "all"`** on spawn (`fleetos spawn --mcp all`) and on a schedule (`schedule add --mcp
+  all`, `fleetos schedule mcp <name> all|config`, human only): the worker starts without
+  `--strict-mcp-config`, so it has every server the user's own session has, plugins' and
+  claude.ai's included. Other kinds start all of theirs already, so nothing is left out. Kept on
+  the worker row (`mcp_all`), so a restart or `fresh` keeps it.
+- With `[workers] mcp_allow`, every tool of each server it knows of is allowed
+  (`--allowedTools mcp__<server>`, connectors as `mcp__claude_ai_<Name>`), so an unattended run
+  (16.30) is not denied them. The default stays `config`: every server costs each spawn its start
+  and each turn its tool definitions.
+- `result` gives the worker's `cwd`, from the store when the worker has ended, so the work view
+  (16.31) shows paths from there.
+
+The web console redrew its whole page and drawer on every event, so a selection was wiped, the
+drawer jumped back to its top, and a press could land on a node that was gone. Rows were
+`<button>`s, whose text cannot be selected. Now:
+
+- A redraw builds the new view and patches the page to it: a node that did not change stays,
+  with its selection, scroll and focus. No redraw lands while the mouse is down; it follows on
+  release.
+- Rows are plain elements with `role=button`, opened by a click or Enter. A click that ends a
+  text selection selects; it opens nothing. Ages tick by changing their text only when it
+  changes.
+- Reads of one task's work never overlap: events during a read make one more read after it.

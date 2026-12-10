@@ -182,6 +182,10 @@ pub struct Worker {
     /// follow config `[workers] terminal`.
     #[serde(default)]
     pub terminal: Option<bool>,
+    /// Whether it starts every MCP server the user's own session has, claude.ai connectors
+    /// included, instead of only `[workers] mcp` (spawn `mcp: "all"`, DESIGN.md 16.32).
+    #[serde(default)]
+    pub mcp_all: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -521,6 +525,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "permissions", "TEXT")?;
     add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
     add("workers", "terminal", "INTEGER")?;
+    add("workers", "mcp_all", "INTEGER")?;
     add("tasks", "hold", "INTEGER")?;
     for column in ["done_when", "expects", "shape", "result_json"] {
         add("tasks", column, "TEXT")?;
@@ -607,7 +612,7 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from)])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal,mcp_all) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from),w.mcp_all as i64])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -721,6 +726,7 @@ impl Store {
                         .unwrap_or_default(),
                     hold: r.get::<_, i64>("hold")? != 0,
                     terminal: r.get::<_, Option<i64>>("terminal")?.map(|v| v != 0),
+                    mcp_all: r.get::<_, Option<i64>>("mcp_all")?.unwrap_or(0) != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1803,6 +1809,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Replace what a schedule's runs are (its `spec` JSON).
+    pub fn set_schedule_spec(&self, name: &str, spec: &serde_json::Value) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE schedules SET spec = ?2 WHERE name = ?1",
+            params![name, spec.to_string()],
+        )? > 0)
+    }
+
     /// Set a schedule's state; `approved_at` is set when it is given. `handled_until` moves
     /// with it, so turning a schedule on never counts the time it was off as missed.
     pub fn set_schedule_state(
@@ -1920,6 +1934,7 @@ mod tests {
             permissions: Permissions::Ask,
             hold: true,
             terminal: None,
+            mcp_all: false,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -2090,6 +2105,7 @@ mod tests {
             permissions: Permissions::Auto,
             hold: false,
             terminal: None,
+            mcp_all: false,
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");

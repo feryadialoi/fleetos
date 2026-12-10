@@ -62,6 +62,7 @@ async fn exercise(kind: AgentKind, root: std::path::PathBuf) -> Result<String, S
     let cwd = root.join(kind.as_str());
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
     let mut h = spawn(&Spec {
+        mcp_all: false,
         name: format!("{kind}.live.w1"),
         kind,
         program: kind.as_str().into(),
@@ -167,6 +168,7 @@ async fn resume_keeps_context_for_each_real_cli() {
         let cwd = dir.path().join(kind.as_str());
         std::fs::create_dir_all(&cwd).expect("create worker cwd");
         let spec = |resume| Spec {
+            mcp_all: false,
             name: format!("{kind}.live.w1"),
             kind,
             program: kind.as_str().into(),

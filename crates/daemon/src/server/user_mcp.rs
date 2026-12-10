@@ -119,6 +119,41 @@ pub(super) fn plan(
     Ok((plan, missing))
 }
 
+/// What a worker of `kind` is told when it is to start every MCP server of the user's own
+/// session (spawn `mcp: "all"`, DESIGN.md 16.32): nothing is left out, and a claude worker
+/// starts without `--strict-mcp-config`, so it gets plugins' and claude.ai's servers too. With
+/// `allow` (`[workers] mcp_allow`), every tool of each server it knows of is allowed, so an
+/// unattended run is not denied them.
+pub(super) fn all(
+    env: &Env,
+    kind: AgentKind,
+    cwd: &Path,
+    allow: bool,
+) -> std::io::Result<(UserMcp, Vec<String>)> {
+    let mut plan = UserMcp::default();
+    if kind == AgentKind::Claude && allow {
+        let (servers, connectors) = claude_servers(env, cwd);
+        let mut tools: BTreeSet<String> = servers.into_keys().filter(|n| n != "fleetos").collect();
+        // A claude.ai connector's tools are named mcp__claude_ai_<name, spaces as _>.
+        tools.extend(connectors.iter().map(|c| format!("claude_ai_{}", connector_tool_name(c))));
+        plan.allow = tools.into_iter().collect();
+    }
+    Ok((plan, Vec::new()))
+}
+
+/// `google calendar` as claude names its tools: `Google_Calendar`, from the name as the user's
+/// config spells it, lowercased here, so each word's first letter goes up again.
+fn connector_tool_name(lower: &str) -> String {
+    lower
+        .split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// Why `name` of `[workers] mcp` is not given to a worker of `kind`. Names only: nothing of a
 /// server's definition goes into a message.
 fn why_missing(kind: AgentKind, name: &str, connectors: &BTreeSet<String>) -> String {
@@ -381,6 +416,32 @@ mod tests {
       "projects": { "$HOME/work": { "mcpServers": { "jira": { "url": "u" } } },
         "/elsewhere": { "mcpServers": { "other": { "command": "o" } } } }
     }"#;
+
+    #[test]
+    fn all_leaves_nothing_out_and_allows_every_server_and_connector() {
+        let home = tempfile::tempdir().expect("home");
+        let at = home.path().display().to_string();
+        let config = CLAUDE.replace("$HOME", &at).replacen(
+            "{\n",
+            "{ \"claudeAiMcpEverConnected\": [\"claude.ai Slack\", \"claude.ai Google Calendar\"],\n",
+            1,
+        );
+        std::fs::write(home.path().join(".claude.json"), config).expect("write");
+        std::fs::create_dir_all(home.path().join("work/sub")).expect("dir");
+        let var = |name: &str| (name == "HOME").then(|| OsString::from(&at));
+        let cwd = home.path().join("work/sub");
+        let (plan, missing) = all(&Env { var: &var }, AgentKind::Claude, &cwd, true).expect("all");
+        assert!(missing.is_empty());
+        assert_eq!(plan.config, None, "no file of kept servers: it starts its own");
+        assert_eq!(
+            plan.allow,
+            ["claude_ai_Google_Calendar", "claude_ai_Slack", "discord", "jira", "memoryos"]
+        );
+        let (plan, _) = all(&Env { var: &var }, AgentKind::Claude, &cwd, false).expect("all");
+        assert_eq!(plan, UserMcp::default(), "without mcp_allow its tools are asked");
+        let (plan, _) = all(&Env { var: &var }, AgentKind::Codex, &cwd, true).expect("all");
+        assert_eq!(plan.off, Vec::<String>::new(), "another kind keeps every server");
+    }
 
     #[test]
     fn claude_gets_only_the_named_servers_in_a_private_file() {

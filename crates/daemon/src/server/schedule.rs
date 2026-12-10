@@ -99,8 +99,22 @@ pub(super) struct ScheduleParams {
     on_fail: Option<String>,
     check: Option<String>,
     permissions: Option<String>,
+    /// `"all"`: a run's worker starts every MCP server of the user's own session, claude.ai
+    /// connectors included; `"config"` (or none): only `[workers] mcp`. DESIGN.md 16.32.
+    mcp: Option<String>,
     /// How many runs of each schedule `list` shows.
     runs: Option<u32>,
+}
+
+/// A schedule's `mcp`: `"all"`, or `"config"` for none given.
+fn mcp_choice(mcp: Option<&str>) -> Result<&'static str, RpcError> {
+    match mcp.map(str::trim) {
+        None | Some("") | Some("config") => Ok("config"),
+        Some("all") => Ok("all"),
+        Some(other) => Err(RpcError::invalid_params(format!(
+            "mcp {other:?}: all (every server of your own session, claude.ai connectors too) or config ([workers] mcp)"
+        ))),
+    }
 }
 
 fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, RpcError> {
@@ -133,7 +147,7 @@ impl Daemon {
         match p.op.as_str() {
             "add" => self.schedule_add(p),
             "list" => self.schedule_list(p.runs.unwrap_or(RUNS_SHOWN)),
-            "approve" | "on" | "off" | "remove" | "run" => {
+            "approve" | "on" | "off" | "remove" | "run" | "mcp" => {
                 let name = need(&p.name, "name")?.to_owned();
                 let s = self
                     .store()
@@ -153,10 +167,13 @@ impl Daemon {
                         ),
                     ));
                 }
+                if p.op == "mcp" {
+                    return self.schedule_mcp(s, p.mcp.as_deref());
+                }
                 self.schedule_change(&p.op, s)
             }
             other => Err(RpcError::invalid_params(format!(
-                "op {other:?}: use add, list, approve, on, off, remove or run"
+                "op {other:?}: use add, list, approve, on, off, remove, run or mcp"
             ))),
         }
     }
@@ -235,6 +252,7 @@ impl Daemon {
             "run": run, "on_fail": on_fail,
             "check": p.check.as_deref().map(str::trim).filter(|c| !c.is_empty()),
             "permissions": p.permissions,
+            "mcp": mcp_choice(p.mcp.as_deref())?,
         });
         let proposed = p.caller != HUMAN;
         let s = Schedule {
@@ -263,6 +281,24 @@ impl Daemon {
         );
         self.schedules.wake.notify_one();
         self.view(&s, RUNS_SHOWN)
+    }
+
+    /// Which MCP servers the runs of `s` start from now on: `all` or `config`.
+    fn schedule_mcp(self: &Arc<Self>, s: Schedule, mcp: Option<&str>) -> RpcResult {
+        let mut spec = s.spec.clone();
+        spec["mcp"] = json!(mcp_choice(mcp)?);
+        self.store().set_schedule_spec(&s.name, &spec).map_err(store_err)?;
+        self.event(
+            None,
+            &format!("schedule.{}", s.name),
+            "schedule_mcp",
+            json!({ "by": HUMAN, "mcp": spec["mcp"] }),
+        );
+        let now_s = self.store().schedule(&s.name).map_err(store_err)?;
+        match now_s {
+            Some(s) => self.view(&s, RUNS_SHOWN),
+            None => to_value(json!({ "removed": s.name })),
+        }
     }
 
     fn schedule_change(self: &Arc<Self>, op: &str, s: Schedule) -> RpcResult {
@@ -437,6 +473,11 @@ impl Daemon {
                 "worker_name": format!("{}.{}", spec["kind"].as_str().unwrap_or("?"), s.name),
                 "permissions": self.run_permissions(spec),
                 "check": spec["check"],
+                "mcp": if spec["mcp"] == "all" {
+                    "all of your own session's, claude.ai connectors too"
+                } else {
+                    "only [workers] mcp of config.toml (fleetos schedule mcp <name> all gives it every one)"
+                },
                 "approvals": "none: nobody watches a run, so a request its permissions do not allow is denied and the run goes on without it",
             },
             "when": {
@@ -622,6 +663,7 @@ impl Daemon {
             "model": spec["model"], "permissions": self.run_permissions(spec), "name": s.name,
             // Headless: a run's own TUI could wait on a dialog nobody sees.
             "interactive": false,
+            "mcp": spec["mcp"],
         });
         let worker = match params(spawn).and_then(|p| self.spawn_worker(p)) {
             Ok(v) => v["name"].as_str().unwrap_or_default().to_owned(),
