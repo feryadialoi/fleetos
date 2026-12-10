@@ -401,7 +401,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         .unwrap_or(Value::Null);
     for e in first["events"].as_array().into_iter().flatten() {
         act.add(e);
-        feed.push_back(e.clone());
+        if !crate::events::quiet(e) {
+            feed.push_back(e.clone());
+        }
     }
     let (wake_tx, mut wake) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -428,6 +430,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
     let mut fleet = read(&client).await;
     let mut tab = Tab::Workers;
     let mut form: Option<Form> = None;
+    // A task's work, open full screen over the tab (DESIGN.md 16.31), and how far it is scrolled.
+    let mut work: Option<(String, crate::work::Work)> = None;
+    let mut work_scroll = 0usize;
     let mut sel_worker: Option<String> = None;
     let mut sel_schedule: Option<String> = None;
     let mut sel_approval: Option<String> = None;
@@ -455,6 +460,7 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
             .collect();
         let f = fleet.as_ref().unwrap_or(&empty);
         let schedules = f.schedules.clone();
+        let tasks = f.tasks.clone();
         let approvals = f.approvals.clone();
         let names = |v: &[Value], key: &str| -> Vec<String> {
             v.iter()
@@ -484,6 +490,11 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         frame.push(String::new());
         let body: Vec<String> = match (&form, tab) {
             (Some(form), _) => form.lines(width),
+            (None, _) if work.is_some() => {
+                let lines = work.as_ref().map(|(_, w)| w.lines(width)).unwrap_or_default();
+                work_scroll = work_scroll.min(lines.len().saturating_sub(room));
+                lines.into_iter().skip(work_scroll).collect()
+            }
             (None, Tab::Workers) => {
                 let lines = view::lines(&rows, sel_worker.as_deref(), width, true);
                 if lines.is_empty() && fleet.is_ok() {
@@ -525,6 +536,8 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         frame.push(view::fit(&message, width));
         let (tab_keys, all_keys) = if form.is_some() {
             ("", "")
+        } else if work.is_some() {
+            ("esc back · ↑↓ scroll · A attach", "it follows the task as it goes")
         } else {
             (
                 tab.keys(),
@@ -551,6 +564,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                 while let Ok(batch) = ev_rx.try_recv() {
                     for e in batch {
                         act.add(&e);
+                        if crate::events::quiet(&e) {
+                            continue;
+                        }
                         feed.push_back(e);
                         if scroll > 0 {
                             scroll += 1;
@@ -561,8 +577,16 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                     feed.pop_front();
                 }
                 fleet = read(&client).await;
+                if let Some((task, _)) = &work
+                    && let Ok((row, events)) = crate::work::load(&client, task).await
+                {
+                    let task = task.clone();
+                    work = Some((task, crate::work::Work::from(&row, &events, zone)));
+                }
             }
             Wake::Key(bytes) => {
+                // Set by A: joined once the keys are read, after the borrows of this frame.
+                let mut attach_now: Option<String> = None;
                 for input in console::inputs(&bytes) {
                     if let Some(open) = &mut form {
                         match open.key(&input) {
@@ -586,6 +610,20 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                         continue;
                     }
                     message.clear();
+                    if let Some((_, w)) = &work {
+                        match input {
+                            Input::Esc | Input::Char('q') | Input::Enter => work = None,
+                            Input::Interrupt => return ExitCode::SUCCESS,
+                            Input::Up | Input::Char('k') => work_scroll = work_scroll.saturating_sub(1),
+                            Input::Down | Input::Char('j') => work_scroll += 1,
+                            Input::Char('A') => {
+                                let name = w.worker.clone();
+                                attach_now = Some(name);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     let pending = confirm.take();
                     match input {
                         Input::Interrupt | Input::Char('q') => return ExitCode::SUCCESS,
@@ -637,37 +675,34 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                         }
                         Input::Char('G') if tab == Tab::Events => scroll = 0,
                         Input::Enter if tab == Tab::Workers => {
-                            let current = workers
-                                .iter()
-                                .find(|w| Some(&w.name) == sel_worker.as_ref())
-                                .cloned();
-                            let Some(w) = current else { continue };
-                            if w.standing == view::Standing::Peer {
-                                message = peer_note(&w.name);
-                            } else if w.name.contains('@') {
-                                message = format!("{} is on another host: attach there", w.name);
-                            } else if !w.terminal {
-                                let kind = w.what.split(' ').next().unwrap_or("claude");
-                                message = format!(
-                                    "{} runs headless; [workers] terminal = [\"{kind}\"] starts new ones in a terminal",
-                                    w.name
-                                );
-                            } else {
-                                keys.stop();
-                                screen.leave();
-                                let ended = attach::attach(&paths, &w.name).await;
-                                screen = Screen::enter();
-                                (keys, keys_rx) = Keys::start();
-                                drawn.clear();
-                                message = match ended {
-                                    Ok(attach::Ended::Detached) => {
-                                        format!("detached from {}; it keeps running", w.name)
-                                    }
-                                    Ok(attach::Ended::WorkerGone) => format!("{} ended", w.name),
-                                    Err(e) => format!("attach {}: {e}", w.name),
-                                };
-                                fleet = read(&client).await;
+                            let Some(name) = sel_worker.clone() else { continue };
+                            match last_task(&tasks, &workers, &name) {
+                                Some(task) => {
+                                    message = open_work(&client, &task, zone, &mut work).await;
+                                    work_scroll = 0;
+                                }
+                                None => message = format!("{name} has had no task: t gives one"),
                             }
+                        }
+                        Input::Enter if tab == Tab::Schedules => {
+                            let run = schedules
+                                .iter()
+                                .find(|s| s["name"].as_str() == sel_schedule.as_deref())
+                                .and_then(|s| s["runs"].as_array().and_then(|r| r.first()).cloned());
+                            match run.as_ref().and_then(|r| r["task"].as_str()) {
+                                Some(task) => {
+                                    message = open_work(&client, task, zone, &mut work).await;
+                                    work_scroll = 0;
+                                }
+                                None if run.is_some() => {
+                                    message = "its last run ran a command: what it printed is below".into()
+                                }
+                                None => message = "no runs yet: x runs it now".into(),
+                            }
+                        }
+                        Input::Char('A') if tab == Tab::Workers => {
+                            let Some(name) = sel_worker.clone() else { continue };
+                            attach_now = Some(name);
                         }
                         Input::Char(c) => match tab {
                             Tab::Workers => {
@@ -783,7 +818,85 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                         _ => {}
                     }
                 }
+                if let Some(name) = attach_now {
+                    if let Some(why) = cannot_attach(&workers, &name) {
+                        message = why;
+                        continue;
+                    }
+                    keys.stop();
+                    screen.leave();
+                    let ended = attach::attach(&paths, &name).await;
+                    screen = Screen::enter();
+                    (keys, keys_rx) = Keys::start();
+                    drawn.clear();
+                    message = match ended {
+                        Ok(attach::Ended::Detached) => {
+                            format!("detached from {name}; it keeps running")
+                        }
+                        Ok(attach::Ended::WorkerGone) => format!("{name} ended"),
+                        Err(e) => format!("attach {name}: {e}"),
+                    };
+                    fleet = read(&client).await;
+                }
             }
         }
     }
+}
+
+/// The task to show for worker `name`: the one it runs, else its latest.
+fn last_task(tasks: &[Value], workers: &[view::WorkerRow], name: &str) -> Option<String> {
+    workers
+        .iter()
+        .find(|w| w.name == name)
+        .and_then(|w| w.task.clone())
+        .or_else(|| latest_task(tasks, name))
+}
+
+/// Worker `name`'s latest task in `tasks`, as `tasks` gives them.
+pub(crate) fn latest_task(tasks: &[Value], name: &str) -> Option<String> {
+    tasks
+        .iter()
+        .filter(|t| t["worker"].as_str() == Some(name))
+        .max_by(|a, b| {
+            let at = |t: &Value| t["created_at"].as_str().unwrap_or("").to_owned();
+            at(a).cmp(&at(b))
+        })
+        .and_then(|t| t["id"].as_str().map(str::to_owned))
+}
+
+/// Open `task`'s work; what to say about it.
+async fn open_work(
+    client: &Client,
+    task: &str,
+    zone: time::UtcOffset,
+    work: &mut Option<(String, crate::work::Work)>,
+) -> String {
+    match crate::work::load(client, task).await {
+        Ok((row, events)) => {
+            *work = Some((task.to_owned(), crate::work::Work::from(&row, &events, zone)));
+            String::new()
+        }
+        Err(e) => format!("could not read task {task}: {e}"),
+    }
+}
+
+/// Why worker `name`'s terminal cannot be joined from here, or `None` when it can.
+fn cannot_attach(workers: &[view::WorkerRow], name: &str) -> Option<String> {
+    let Some(w) = workers.iter().find(|w| w.name == name) else {
+        return Some(format!("{name} is gone"));
+    };
+    if w.standing == view::Standing::Peer {
+        return Some(peer_note(&w.name));
+    }
+    if w.name.contains('@') {
+        return Some(format!("{} is on another host: attach there", w.name));
+    }
+    if !w.terminal {
+        let kind = w.what.split(' ').next().unwrap_or("claude");
+        return Some(format!(
+            "{} runs headless, so there is no terminal to join; [workers] terminal = [\"{kind}\"] starts new ones in one",
+            w.name
+        ));
+    }
+    None
 }

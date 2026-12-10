@@ -145,7 +145,7 @@ pub struct WorkerRow {
     pub title: String,
     /// The last thing worth knowing: what it does, wants, or how it ended.
     pub note: String,
-    /// It runs in a terminal fleetosd holds: enter attaches.
+    /// It runs in a terminal fleetosd holds: A attaches.
     pub terminal: bool,
     /// Its current task, to cancel.
     pub task: Option<String>,
@@ -626,7 +626,7 @@ pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
 const NOTE_MIN: usize = 34;
 const TITLE_MAX: usize = 26;
 
-pub const KEYS: &str = "↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit";
+pub const KEYS: &str = "↑↓ select · enter its work · A attach · a allow · d deny · c cancel · r reload · q quit";
 
 /// The rows as lines of at most `width` columns, the `selected` worker marked. With `color`,
 /// states are colored and the selection is shown reversed.

@@ -1792,3 +1792,25 @@ later due time was recorded `skipped`.
   notification. Nothing is said for a run that passed.
 - A run still waiting on an approval (from before this) shows as "waiting on you", not
   "running".
+
+### 16.31 The work of a task, in both consoles (2026-12-09)
+
+The consoles listed workers and schedules but not the work: a worker's row said "done · check
+passed", its report was reachable only through `fleetos result <uuid>`, the Events tab was a raw
+log, and only a schedule's run (16.29) opened to more. 兴来大人: "I see it but I don't see it".
+
+- **One work view of a task** (`crates/cli/src/work.rs`), read from `result` and every page of
+  `watch`: a headline (worker, model, state and time, check, tokens), TASK (the prompt, from
+  its `dispatched` event), DOING while it runs (its latest step, or "waiting on you: <call>"),
+  RESULT in full, CHECK output when it failed, FILES it wrote or edited, and STEPS: one line per
+  tool call in a plain verb (`ran`, `wrote`, `edited`, `read`, `searched`, `web`, `agent`,
+  `used`) with who let it through ("you allowed", "denied: nobody to answer"), plus what it
+  said, steers, stalls, the check and the end. `ready`, `started` and the like are left out.
+- **Terminal console:** `enter` on a worker opens the work of the task it runs, else its latest;
+  on Schedules, of the last run. Full screen, up and down scroll, Esc goes back. It reads the
+  task again on each change the events feed brings, so it follows the task as it goes.
+  Attaching to a terminal worker moves to `A`.
+- **Web console:** a worker's panel and a schedule's run draw the same view from
+  `GET /api/task?id=`, which now answers with the work. Each worker row carries `work_task`.
+  The stream says which tasks its events are of, and an open view reads its task again.
+- Both consoles' event feeds leave out events with no badge of their own.

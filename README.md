@@ -375,23 +375,28 @@ FleetOS · mac · 5 workers · 1 working · 1 needs you · 1 stalled
 ▾ claude.site · claude-opus-5-5
   └─   pi.site.w9        pi                 ○ idle
 
-n new · t task · s steer · enter attach · a allow · d deny · D deny+note · c cancel · K kill
+enter its work · n new · t task · s steer · A attach · a allow · d deny · D deny+note · c cancel · K kill
 1-6 or Tab: tabs · ↑↓ select · r reload · q quit
 ```
 
 | Tab | Shows | Keys |
 |---|---|---|
-| Workers | the supervision tree | `n` new worker (kind, tier, name, directory, permissions), `t` give a task (prompt, check), `s` steer its task, `enter` attach, `a`/`d` answer what it waits on, `D` deny with a note, `c` cancel, `K` twice kills |
-| Schedules | each schedule, then the selected one's what, how, when, why and last runs | `n` new schedule, `a` approve a proposed one, `d` reject it (twice to remove one that runs), `o` off or on, `x` run now |
+| Workers | the supervision tree | `n` new worker (kind, tier, name, directory, permissions), `t` give a task (prompt, check), `s` steer its task, `enter` its work, `A` attach, `a`/`d` answer what it waits on, `D` deny with a note, `c` cancel, `K` twice kills |
+| Schedules | each schedule, then the selected one's what, how, when, why and last runs | `enter` its last run's work, `n` new schedule, `a` approve a proposed one, `d` reject it (twice to remove one that runs), `o` off or on, `x` run now |
 | Approvals | every open request with all of what it would do | `a` allow, `d` deny, `D` deny with a note |
 | Events | the `fleetos events` feed, live | `↑↓` scroll, `G` newest |
 | Hosts | this machine's fingerprint and each paired host | |
 | Stats | `fleetos stats` for the last day | `r` reloads |
 
+`enter` opens a worker's work, full screen: what it was asked, what it is doing now, its
+result, the files it wrote, and every step in plain verbs (`ran`, `wrote`, `edited`, `read`), each
+with who let it through. It follows the task as it goes; Esc goes back. On Schedules, `enter`
+opens the last run's work. In `fleetos console --web` a worker's panel and a run show the same.
+
 A form takes Tab or ↓ to the next field, ← → to change a choice, Enter to go on and, on the last
 field, to send; it says what is missing, and Esc drops it. The tab bar counts what waits on you.
 
-`▣` marks a terminal worker: `enter` joins its screen as `fleetos attach` does, and Ctrl-] comes
+`▣` marks a terminal worker: `A` joins its screen as `fleetos attach` does, and Ctrl-] comes
 back. `a` and `d` answer what the selected worker waits on, `c` cancels its task. `stalled` is a
 worker that made many tool calls without changing a file (`[workers] max_steps_without_change`);
 `done` says whether its check passed. A root that is an agent session shows the model it runs.

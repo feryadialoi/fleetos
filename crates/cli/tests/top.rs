@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "↑↓ select · enter attach · a allow · d deny · c cancel · r reload · q quit";
+const KEYS: &str = "↑↓ select · enter its work · A attach · a allow · d deny · c cancel · r reload · q quit";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));

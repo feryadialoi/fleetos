@@ -56,7 +56,7 @@ pub(crate) fn agent(worker: &str) -> (&'static str, Color) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Color {
     Plain,
     Green,
@@ -287,6 +287,12 @@ pub(crate) fn one_line(text: &str) -> String {
             c => Some(c),
         })
         .collect()
+}
+
+/// An event the consoles leave out of their feed: one with no badge of its own (`ready`,
+/// `started`, `note`, ...), which says nothing a person acts on (DESIGN.md 16.31).
+pub(crate) fn quiet(event: &Value) -> bool {
+    describe(event["kind"].as_str().unwrap_or(""), &event["data"]).0 == "event"
 }
 
 /// The badge, its color and the detail of an event.

@@ -181,7 +181,7 @@ impl Web {
 }
 
 /// A feed color for the page: a class name, or a 256-color palette entry as `#rrggbb`.
-fn color_name(c: Color) -> String {
+pub(crate) fn color_name(c: Color) -> String {
     match c {
         Color::Plain => String::new(),
         Color::Green => "green".into(),
@@ -241,10 +241,19 @@ fn follow(web: Arc<Web>, since: Option<i64>, kinds: Vec<&'static str>) {
                     if got.is_empty() {
                         continue;
                     }
-                    let drawn: Vec<Value> = got.iter().map(|e| web.event_json(e)).collect();
+                    let drawn: Vec<Value> = got
+                        .iter()
+                        .filter(|e| !events::quiet(e))
+                        .map(|e| web.event_json(e))
+                        .collect();
+                    // The tasks these events are of: an open work view of one reads it again.
+                    let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(|t| t.is_string()).collect();
                     if let Ok(mut live) = web.live.lock() {
                         for e in got {
                             live.act.add(&e);
+                            if events::quiet(&e) {
+                                continue;
+                            }
                             live.feed.push_back(e);
                         }
                         while live.feed.len() > FEED_KEPT {
@@ -252,7 +261,7 @@ fn follow(web: Arc<Web>, since: Option<i64>, kinds: Vec<&'static str>) {
                         }
                     }
                     // No page open is no error.
-                    let _ = web.changed.send(json!({ "events": drawn }));
+                    let _ = web.changed.send(json!({ "events": drawn, "tasks": tasks }));
                 }
                 Err(_) => {
                     let _ = web.changed.send(json!({ "events": [] }));
@@ -334,7 +343,18 @@ async fn fleet(State(web): Shared, headers: HeaderMap) -> Response {
     };
     let workers: Vec<Value> = crate::top::console::worker_rows(rows.clone())
         .iter()
-        .map(row_json)
+        .map(|r| {
+            let mut v = row_json(r);
+            // The task its work view opens: the one it runs, else its latest (DESIGN.md 16.31).
+            if let Row::Worker(w) = r {
+                v["work_task"] = json!(
+                    w.task
+                        .clone()
+                        .or_else(|| crate::top::latest_task(&fleet.tasks, &w.name))
+                );
+            }
+            v
+        })
         .collect();
     let now = OffsetDateTime::now_utc().to_offset(web.zone);
     let schedules: Vec<Value> = fleet
@@ -422,32 +442,18 @@ struct TaskQuery {
     id: String,
 }
 
-/// One task in full, for a schedule's run: its report, the check's output, and every event
-/// drawn as the Events tab draws it.
+/// One task's work, for a worker or a schedule's run: what it was asked, is doing, produced,
+/// and every step it took (DESIGN.md section 16.31).
 async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
     if let Err(code) = web.check(&headers, None, true) {
         return code.into_response();
     }
-    let result = match web.client.call("result", json!({ "task": q.id })).await {
-        Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_GATEWAY, e.to_string()),
-    };
-    let watched = match web
-        .client
-        .call("watch", json!({ "task": q.id, "since": 0, "timeout_s": 0 }))
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_GATEWAY, e.to_string()),
-    };
-    let events = watched["events"].as_array().cloned().unwrap_or_default();
-    let check = events
-        .iter()
-        .rev()
-        .find(|e| e["kind"] == "check")
-        .map(|e| e["data"].clone());
-    let lines: Vec<Value> = events.iter().map(|e| web.event_json(e)).collect();
-    Json(json!({ "result": result, "check": check, "events": lines })).into_response()
+    match crate::work::load(&web.client, &q.id).await {
+        Ok((row, events)) => {
+            Json(crate::work::Work::from(&row, &events, web.zone).json()).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -708,7 +714,9 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
     if let Ok(mut live) = web.live.lock() {
         for e in first["events"].as_array().into_iter().flatten() {
             live.act.add(e);
-            live.feed.push_back(e.clone());
+            if !events::quiet(e) {
+                live.feed.push_back(e.clone());
+            }
         }
     }
     follow(web.clone(), first["cursor"].as_i64(), kinds);

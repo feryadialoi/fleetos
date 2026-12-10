@@ -261,6 +261,8 @@ button.stat:hover { border-color: var(--line-strong); }
 .chain-item.clickable:hover { background: var(--panel-2); }
 .run-result { color: var(--ink); font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; }
 .run-detail { cursor: auto; margin-top: 8px; display: grid; gap: 6px; }
+.work-head { font-weight: 600; font-size: 13px; }
+.section-text.waiting { color: var(--amber); }
 .run-label { color: var(--ink-3); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 4px; }
 .run-text { margin: 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
 .run-feed { max-height: 320px; overflow: auto; }
