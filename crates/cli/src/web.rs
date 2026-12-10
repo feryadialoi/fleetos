@@ -658,6 +658,10 @@ pub fn run(port: Option<u16>, open: bool) -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return crate::fail(e),
     };
+    // Started here as the terminal console does (DESIGN.md 16.33).
+    if let Err(e) = rt.block_on(crate::start_daemon(&paths)) {
+        eprintln!("fleetos: could not start fleetosd: {e}");
+    }
     rt.block_on(serve(paths, port, open, zone))
 }
 

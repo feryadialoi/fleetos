@@ -1847,3 +1847,35 @@ drawer jumped back to its top, and a press could land on a node that was gone. R
   text selection selects; it opens nothing. Ages tick by changing their text only when it
   changes.
 - Reads of one task's work never overlap: events during a read make one more read after it.
+
+### 16.33 Done means it worked, and the first five minutes (2026-12-10)
+
+A run whose agent wrote "the daily update didn't run, none of the tools it needs are available"
+was recorded `done`: a task's outcome was its CLI's, and a CLI ends a turn as a success whatever
+the turn achieved.
+
+- **NOT DONE.** Every task's prompt now ends: "If you could not do what was asked, end your final
+  message with one line: `NOT DONE: <why, in one sentence>`" (for a task that expects JSON, in
+  place of the JSON). A turn that ends so is `failed`, its check does not run, and a scheduled
+  run tells the human (16.30). The line is read from the last three non-empty lines, with
+  markdown marks around it allowed. The stored prompt stays as given; only what the worker
+  reads has the line.
+
+The rest is PR 3 of the 2026-12-09 plan (16.30), from the new-user walkthrough:
+
+- **`fleetos` alone** opens the console in a terminal, and prints the help elsewhere. Both
+  consoles start fleetosd if it is not running, as `schedule add` does; `console --once` still
+  never starts it.
+- **Help** lists the everyday commands first (console, spawn, dispatch, status, tasks, result,
+  watch, approvals, approve, cancel, kill, attach, schedule, schedules, events, stats, update).
+  Those for agents and setup are left out of the list and named under it; all still run.
+- **`spawn --task "..." [--check ...]`** spawns and dispatches in one step. Its answer carries the
+  dispatch's as `dispatched`. `spawn` starts fleetosd if it is not running, as `hosts` does, so a
+  first spawn on a machine works.
+- **Words, then JSON.** In a terminal, `spawn`, `dispatch` and `tasks` answer in words with the
+  next command (`fleetos watch <task>`, `fleetos result <task>`); `--json`, or a stdout that is
+  no terminal, prints the JSON as before, so scripts, tests and agents read the same.
+- **Allow for this task.** `fleetos approve <id> --allow --for-task`, `A` on the console's
+  Approvals tab and "Allow for this task" in the web console allow the call and the rest of the
+  task's calls of the same tool, without asking. Kept on the worker in memory, never stored,
+  and cleared when a task starts or ends.

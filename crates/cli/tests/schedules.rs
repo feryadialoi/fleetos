@@ -22,6 +22,9 @@ read -r state
 say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"claude-haiku-5-5","provider":"opencode-go"}}}'
 while read -r line; do
   case "$line" in
+    *'cannot-do'*)
+      say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"I looked for the tools.\n\nNOT DONE: the tools it needs are not loaded."}],"usage":{"input":10,"output":2}}}'
+      say '{"type":"agent_settled","aborted":false}' ;;
     *'"type":"prompt"'*)
       say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"checked"}],"usage":{"input":10,"output":2}}}'
       say '{"type":"agent_settled","aborted":false}' ;;
@@ -450,4 +453,24 @@ fn a_schedule_can_give_its_runs_every_mcp_server_of_the_users_session() {
     assert!(set["how"]["mcp"].as_str().unwrap_or("").starts_with("all of your own"), "{set}");
     run_once(2);
     assert!(!d.args()[1].contains("--strict-mcp-config"), "{:?}", d.args());
+}
+
+#[test]
+fn a_run_whose_agent_could_not_do_it_fails_and_says_so() {
+    let d = Daemon::start();
+    d.call(
+        "schedule",
+        json!({ "as": "human", "op": "add", "name": "standup", "cron": "0 9 * * 1-5",
+                "kind": "pi", "tier": "fast", "cwd": d.cwd, "prompt": "cannot-do the update",
+                "why": "the daily update", "check": "true" }),
+    );
+    d.call("schedule", json!({ "as": "human", "op": "run", "name": "standup" }));
+    wait_for("the run ending", || {
+        let o = &d.list()[0]["runs"][0]["outcome"];
+        o != "running" && !o.is_null()
+    });
+    let r = d.list()[0]["runs"][0].clone();
+    assert_eq!(r["outcome"], "failed", "not done is no done: {r}");
+    assert_eq!(r["task_state"], "failed", "{r}");
+    wait_for("the human being told", || d.told().contains("standup: failed"));
 }

@@ -45,6 +45,10 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// It starts every MCP server of the user's session, as [`fleetos_store::Worker::mcp_all`].
     mcp_all: bool,
+    /// Tools its supervisor allowed for the rest of the current task (approve `for_task`):
+    /// their later requests in this task are allowed without asking. Cleared when a task
+    /// starts or ends (DESIGN.md 16.33).
+    task_tools: std::collections::HashSet<String>,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
     /// Set once it is to be stopped, which may be after the workers under it.
@@ -611,6 +615,9 @@ pub(super) struct ApproveParams {
     request_id: String,
     allow: bool,
     note: Option<String>,
+    /// With `allow`: allow the same tool for the rest of this task without asking.
+    #[serde(default)]
+    for_task: bool,
 }
 
 #[derive(Deserialize)]
@@ -1997,6 +2004,7 @@ impl Daemon {
                 lineage: row.lineage.clone(),
                 choice,
                 mcp_all: row.mcp_all,
+                task_tools: Default::default(),
                 wrapping: None,
                 stopping: false,
                 retries: 0,
@@ -2116,6 +2124,20 @@ impl Daemon {
                     self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
+                // Its supervisor allowed this tool for the rest of the task.
+                let for_task = self.workers().get(name).and_then(|w| {
+                    w.task_tools.contains(&tool).then(|| (w.commands.clone(), w.info.cwd.clone()))
+                });
+                if let Some((commands, cwd)) = for_task {
+                    let _ = commands.send(Command::Answer { request, allow: true, note: None });
+                    self.event(
+                        Some(task),
+                        name,
+                        "approval_auto",
+                        json!({ "tool": tool, "detail": detail, "rule": "allowed for this task", "cwd": cwd }),
+                    );
+                    return;
+                }
                 let task_row = self.store().task(task).ok().flatten();
                 // Why the policy left this one to the supervisor, shown in the mail.
                 let mut held = None;
@@ -2261,6 +2283,11 @@ impl Daemon {
                     && self.retry_later(name, task, &text)
                 {
                     return;
+                }
+                // The worker said it could not do it: failed, whatever its CLI reports, and no
+                // check runs (DESIGN.md 16.33).
+                if outcome == Outcome::Done && result::not_done(&text).is_some() {
+                    outcome = Outcome::Failed;
                 }
                 // A statement of its own, so the store is unlocked before the next step.
                 let row = self.store().task(task).ok().flatten();
@@ -2498,6 +2525,7 @@ impl Daemon {
                 w.info.done_when = None;
                 w.info.state = "idle";
                 w.approvals.clear();
+                w.task_tools.clear();
                 w.check = None;
                 w.retries = 0;
             }
@@ -2664,6 +2692,7 @@ impl Daemon {
             && w.info.current_task == Some(task)
         {
             w.info.done_when = row.done_when.clone();
+            w.task_tools.clear();
             w.steps = steps::StepGuard::new(row.max_steps.unwrap_or(0));
             w.background_waits = 0;
         }
@@ -3155,10 +3184,11 @@ impl Daemon {
                     w.commands.clone(),
                     json!({ "tool": a.tool, "detail": a.detail, "cwd": w.info.cwd }),
                     a.held.clone(),
+                    a.tool.clone(),
                 )
             })
         });
-        let (worker, request, task, commands, asked, held) = found.ok_or_else(|| {
+        let (worker, request, task, commands, asked, held, tool) = found.ok_or_else(|| {
             RpcError::app(
                 "unknown_request",
                 format!("no open approval {}", p.request_id),
@@ -3172,8 +3202,12 @@ impl Daemon {
                 "this task's approvals go to the human: `fleetos approve` on the CLI",
             ));
         }
+        let for_task = p.allow && p.for_task;
         if let Some(w) = self.workers().get_mut(&worker) {
             w.approvals.remove(&p.request_id);
+            if for_task && w.info.current_task == Some(task) {
+                w.task_tools.insert(tool.clone());
+            }
             if w.approvals.is_empty() && w.info.state == "awaiting_approval" {
                 w.info.state = "busy";
             }
@@ -3193,6 +3227,9 @@ impl Daemon {
         data["allow"] = json!(p.allow);
         data["by"] = json!(p.caller);
         data["note"] = json!(note);
+        if for_task {
+            data["for_task"] = json!(true);
+        }
         self.event(Some(task), &worker, "approval_answered", data);
         Ok(json!({ "ok": true }))
     }
@@ -4093,6 +4130,7 @@ mod tests {
             lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
             mcp_all: false,
+            task_tools: Default::default(),
             wrapping: None,
             stopping: false,
             retries: 0,

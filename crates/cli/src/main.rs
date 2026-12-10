@@ -29,16 +29,23 @@ const VERSION: &str = match option_env!("FLEETOS_VERSION") {
 #[command(
     name = "fleetos",
     version = VERSION,
-    about = "Messaging, orchestration and control mesh for coding agents"
+    about = "Messaging, orchestration and control mesh for coding agents",
+    long_about = "Messaging, orchestration and control mesh for coding agents.\n\n\
+`fleetos` alone opens the console, and starts fleetosd if it is not running.",
+    after_help = "For agents and setup, also: daemon, mcp, hook, peers, hosts, pair, unpair, run, \
+log, remark, handover, adopt, screen, prune, bench, restart, config, kinds, parse. \
+`fleetos help <command>` explains each.\n\n`fleetos` alone opens the console."
 )]
 struct Cli {
+    /// None: the console, in a terminal; the help, elsewhere (DESIGN.md 16.33).
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Run fleetosd in the foreground. `fleetos mcp` starts it on demand.
+    #[command(hide = true)]
     Daemon {
         /// Exit cleanly after this many seconds with no connections, live workers, or running
         /// wakes (0 disables). Omit when running by hand or under a service manager.
@@ -46,6 +53,7 @@ enum Cmd {
         idle_exit: Option<u64>,
     },
     /// Stdio MCP server for one agent session. Register it in each agent's MCP config.
+    #[command(hide = true)]
     Mcp {
         /// Which agent runs this server.
         #[arg(long)]
@@ -55,6 +63,7 @@ enum Cmd {
         project: Option<String>,
     },
     /// Run by an agent's hooks: hand this session its unread mail (DESIGN.md section 8).
+    #[command(hide = true)]
     Hook {
         /// Which agent runs this hook; picks the output form its hook system reads.
         #[arg(long)]
@@ -73,14 +82,17 @@ enum Cmd {
         model: Option<String>,
     },
     /// List endpoints known to the daemon, or to a paired host.
+    #[command(hide = true)]
     Peers {
         #[arg(long)]
         host: Option<String>,
     },
     /// This machine's mesh fingerprint and the paired hosts.
+    #[command(hide = true)]
     Hosts,
     /// Pair a host: trust its fingerprint and call it LABEL in addresses (pi@@LABEL).
     /// Run it on both machines, each with the other's fingerprint from `fleetos hosts`.
+    #[command(hide = true)]
     Pair {
         label: String,
         fingerprint: String,
@@ -93,9 +105,11 @@ enum Cmd {
         control: bool,
     },
     /// Forget a paired host and drop what is queued for it.
+    #[command(hide = true)]
     Unpair { label: String },
     /// Run a command and print only how it went: pass or fail, the failing lines and the last
     /// few. The whole output is kept in a file. For agents, so a test log costs few tokens.
+    #[command(hide = true)]
     Run {
         /// Most failing lines shown.
         #[arg(long, default_value_t = 40)]
@@ -108,6 +122,7 @@ enum Cmd {
         command: Vec<String>,
     },
     /// Print recent messages, or one thread.
+    #[command(hide = true)]
     Log {
         #[arg(long)]
         thread: Option<String>,
@@ -122,6 +137,7 @@ enum Cmd {
     /// opens beside yours in Rex or tmux, and `fleetos attach <worker>` joins it from any
     /// terminal (Ctrl-] detaches). It is still supervised: its tasks, approvals and end reach
     /// its supervisor. Other kinds run headless and show only in `fleetos console`.
+    #[command(display_order = 2)]
     Spawn {
         #[arg(long)]
         kind: AgentKind,
@@ -178,10 +194,21 @@ enum Cmd {
         /// one your own claude session has, claude.ai connectors such as Slack too).
         #[arg(long, value_parser = ["config", "all"])]
         mcp: Option<String>,
+        /// Give it this task as soon as it is up: spawn and dispatch in one.
+        #[arg(long)]
+        task: Option<String>,
+        /// With --task: a shell command that must exit 0 for the task to count as done.
+        #[arg(long, requires = "task")]
+        check: Option<String>,
+        /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
+    #[command(hide = true)]
     Remark,
     /// Give a worker (<worker>@<host> on a paired host) a task.
+    #[command(display_order = 3)]
     Dispatch {
         worker: String,
         prompt: String,
@@ -226,22 +253,31 @@ enum Cmd {
         /// implementer or reviewer, on that pull request.
         #[arg(long)]
         role: Option<String>,
+        /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// Workers and their state.
+    #[command(display_order = 4)]
     Status {
         /// On this paired host.
         #[arg(long)]
         host: Option<String>,
     },
     /// Recent tasks and their results.
+    #[command(display_order = 5)]
     Tasks {
         #[arg(long, default_value_t = 50)]
         limit: u32,
         /// On this paired host.
         #[arg(long)]
         host: Option<String>,
+        /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// A task's whole final report, its JSON result and finish condition.
+    #[command(display_order = 6)]
     Result {
         task: String,
         /// The paired host the task runs on.
@@ -252,6 +288,7 @@ enum Cmd {
         json: bool,
     },
     /// Open permission requests of all workers.
+    #[command(display_order = 8)]
     Approvals {
         /// Print JSON instead of a table.
         #[arg(long)]
@@ -259,6 +296,7 @@ enum Cmd {
     },
     /// What the workers do, across all tasks: tasks given, tool calls, what they say, approvals,
     /// checks, ends and exits.
+    #[command(display_order = 15)]
     Events {
         /// Keep printing new events as they come.
         #[arg(long)]
@@ -273,6 +311,7 @@ enum Cmd {
     /// The console for all of FleetOS: workers, schedules, approvals, events, hosts and stats,
     /// with forms to act on them. `fleetos top` still opens it.
     #[command(alias = "top")]
+    #[command(display_order = 1)]
     Console {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
@@ -293,6 +332,7 @@ enum Cmd {
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
+    #[command(display_order = 16)]
     Stats {
         /// How far back: a number and s, m, h or d, such as 1h, 24h or 7d. Default 24h.
         #[arg(long)]
@@ -302,6 +342,7 @@ enum Cmd {
         json: bool,
     },
     /// Follow a task's events until it finishes.
+    #[command(display_order = 7)]
     Watch {
         task: String,
         /// The paired host the task runs on.
@@ -309,12 +350,16 @@ enum Cmd {
         host: Option<String>,
     },
     /// Answer a worker's permission request.
+    #[command(display_order = 9)]
     Approve {
         request_id: String,
         #[arg(long, conflicts_with = "deny")]
         allow: bool,
         #[arg(long)]
         deny: bool,
+        /// With --allow: also allow the rest of this task's calls of the same tool.
+        #[arg(long, requires = "allow")]
+        for_task: bool,
         #[arg(long)]
         note: Option<String>,
         /// The paired host of the worker that asked.
@@ -322,6 +367,7 @@ enum Cmd {
         host: Option<String>,
     },
     /// Cancel a task.
+    #[command(display_order = 10)]
     Cancel {
         task: String,
         /// First have the worker commit its work in progress and write a handoff note.
@@ -332,6 +378,7 @@ enum Cmd {
         host: Option<String>,
     },
     /// Move an unfinished task to another worker, with a handoff note.
+    #[command(hide = true)]
     Handover {
         task: String,
         /// An agent kind, which spawns a worker in the same directory, or a worker name.
@@ -345,11 +392,13 @@ enum Cmd {
         host: Option<String>,
     },
     /// Stop a worker.
+    #[command(display_order = 11)]
     Kill { worker: String },
     /// Move a running worker, with the workers below it, under another supervisor: a worker,
     /// a live agent session (see `fleetos peers`) or `human`. Its process, session, pane and
     /// running task go on; its unfinished tasks and open approvals go to the new supervisor.
     /// Only from your own terminal.
+    #[command(hide = true)]
     Adopt {
         worker: String,
         /// The new supervisor.
@@ -358,11 +407,13 @@ enum Cmd {
     },
     /// Work on a timetable: each schedule says what it runs, how, when and why, and keeps
     /// every run, missed ones too.
+    #[command(display_order = 13)]
     Schedule {
         #[command(subcommand)]
         cmd: schedule::ScheduleCmd,
     },
     /// Every schedule with its last runs: `fleetos schedule list`.
+    #[command(display_order = 14)]
     Schedules {
         #[arg(long, default_value_t = 5)]
         runs: u32,
@@ -371,19 +422,23 @@ enum Cmd {
     },
     /// Join a terminal worker's live screen from this terminal: watch it, type to it, answer
     /// its dialogs. Ctrl-] detaches and leaves it running.
+    #[command(display_order = 12)]
     Attach { worker: String },
     /// Print a terminal worker's screen as it is now.
+    #[command(hide = true)]
     Screen { worker: String },
     /// Run by a terminal worker's hooks (fleetosd sets them up).
     #[command(hide = true)]
     TerminalHook { event: String },
     /// Forget exited workers, their finished tasks and events; `stats` totals stay.
+    #[command(hide = true)]
     Prune {
         /// Only those that exited longer ago than this, such as 30m, 24h or 7d.
         #[arg(long, value_name = "DUR")]
         older_than: Option<String>,
     },
     /// Update FleetOS and restart the daemon when it is safe.
+    #[command(display_order = 17)]
     Update {
         /// Run <checkout>/install.sh instead of downloading install.sh.
         #[arg(long, value_name = "CHECKOUT")]
@@ -397,6 +452,7 @@ enum Cmd {
     },
     /// Developer measurement on a temp home: ask to reply round trip between two `fleetos mcp`
     /// processes, and the bytes of each tool result and of tools/list.
+    #[command(hide = true)]
     Bench {
         #[arg(long, default_value_t = 200)]
         rounds: u32,
@@ -410,6 +466,7 @@ enum Cmd {
     },
     /// Restart fleetosd so it reads all of config.toml again ([limits] and [policy] apply
     /// without one). Refuses while a worker is busy, awaiting approval or checking.
+    #[command(hide = true)]
     Restart {
         /// Wait until no worker is busy, then restart.
         #[arg(long, conflicts_with = "force")]
@@ -419,13 +476,16 @@ enum Cmd {
         force: bool,
     },
     /// Check config.toml: what fleetosd would refuse or warn about, before it reads it.
+    #[command(hide = true)]
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
     /// List the agent kinds FleetOS knows.
+    #[command(hide = true)]
     Kinds,
     /// Parse an address and print how it resolves.
+    #[command(hide = true)]
     Parse { address: String },
 }
 
@@ -443,7 +503,16 @@ fn main() -> ExitCode {
     // Read while the process has one thread, as it can only be read safely then. The daemon's
     // day of the token budget starts at this zone's midnight.
     let zone = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-    match cli.cmd {
+    let _ = ZONE.set(zone);
+    let Some(cmd) = cli.cmd else {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            return top::run(false, None);
+        }
+        let _ = <Cli as clap::CommandFactory>::command().print_help();
+        return ExitCode::SUCCESS;
+    };
+    match cmd {
         Cmd::Kinds => {
             for k in AgentKind::ALL {
                 println!("{k}");
@@ -655,6 +724,9 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             interactive,
             headless,
             mcp,
+            task,
+            check,
+            json,
         } => {
             let interactive = if interactive {
                 Some(true)
@@ -673,11 +745,28 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .map(|c| c.display().to_string())
             });
             let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
-            let mut spawned = Client::new(paths).call("spawn", p).await;
+            // A spawn needs fleetosd: the first one on a machine starts it (DESIGN.md 16.33).
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            let client = Client::new(paths);
+            let mut spawned = client.call("spawn", p).await;
             if let Ok(v) = &mut spawned {
                 show(v, no_pane);
             }
-            print(spawned)
+            // Spawn and dispatch in one: the task goes to the worker just started.
+            if let (Ok(v), Some(prompt)) = (&mut spawned, task) {
+                let worker = v["name"].as_str().unwrap_or_default().to_owned();
+                let d = json!({ "as": caller(), "worker": worker, "prompt": prompt, "check": check });
+                match client.call("dispatch", d).await {
+                    Ok(given) => v["dispatched"] = given,
+                    Err(e) => {
+                        eprintln!("fleetos: {worker} is up, but the task was not given: {e}");
+                        v["dispatched"] = Value::Null;
+                    }
+                }
+            }
+            say(spawned, json, said_spawned)
         }
         Cmd::Dispatch {
             worker,
@@ -696,10 +785,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             shape,
             pr,
             role,
+            json,
         } => {
             let hold = no_hold.then_some(false);
             let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
-            print(Client::new(paths).call("dispatch", p).await)
+            say(Client::new(paths).call("dispatch", p).await, json, said_dispatched)
         }
         Cmd::Adopt { worker, to } => print(
             Client::new(paths)
@@ -717,10 +807,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             }
             print(client.call("status", json!({ "host": host })).await)
         }
-        Cmd::Tasks { limit, host } => print(
+        Cmd::Tasks { limit, host, json } => say(
             Client::new(paths)
                 .call("tasks", json!({ "limit": limit, "host": host }))
                 .await,
+            json,
+            said_tasks,
         ),
         Cmd::Events {
             follow,
@@ -755,13 +847,14 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             request_id,
             allow,
             deny,
+            for_task,
             note,
             host,
         } => {
             if allow == deny {
                 return fail("pass exactly one of --allow or --deny");
             }
-            let p = json!({ "as": caller(), "request_id": request_id, "allow": allow, "note": note, "host": host });
+            let p = json!({ "as": caller(), "request_id": request_id, "allow": allow, "for_task": for_task, "note": note, "host": host });
             print(Client::new(paths).call("approve", p).await)
         }
         Cmd::Cancel {
@@ -979,6 +1072,109 @@ fn show(spawned: &mut Value, no_pane: bool) {
         Ok(at) => json!(at),
         Err(why) => json!(format!("none: {why}")),
     };
+}
+
+/// An answer for a person in a terminal, in words with what to do next; JSON with `--json` or
+/// when stdout is no terminal, so scripts and agents read it as before (DESIGN.md 16.33).
+fn say(
+    r: Result<Value, fleetos_daemon::client::ClientError>,
+    json: bool,
+    words: fn(&Value) -> String,
+) -> ExitCode {
+    use std::io::IsTerminal;
+    if json || !std::io::stdout().is_terminal() {
+        return print(r);
+    }
+    match r {
+        Ok(v) => {
+            print!("{}", words(&v));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn said_spawned(v: &Value) -> String {
+    let name = v["name"].as_str().unwrap_or("?");
+    let model = v["model"].as_str().map(|m| format!(" ({m})")).unwrap_or_default();
+    let cwd = v["cwd"].as_str().unwrap_or_default();
+    let mut out = format!("{name}{model} is up in {cwd}\n");
+    if let Some(pane) = v["pane"].as_str() {
+        out.push_str(&format!("  its screen: {pane}\n"));
+    }
+    match v.get("dispatched") {
+        Some(Value::Object(_)) => out.push_str(&said_dispatched(&v["dispatched"])),
+        Some(_) => {}
+        None => out.push_str(&format!(
+            "  give it a task: fleetos dispatch {name} \"...\"  (or spawn with --task)\n"
+        )),
+    }
+    if let Some(note) = v["note"].as_str() {
+        out.push_str(&format!("  note: {note}\n"));
+    }
+    out
+}
+
+fn said_dispatched(v: &Value) -> String {
+    let task = v["task"].as_str().unwrap_or("?");
+    let worker = v["worker"].as_str().unwrap_or("?");
+    let mut out = format!(
+        "task {task} given to {worker}\n  follow it: fleetos watch {task}\n  its report: fleetos result {task}\n  or all of it: fleetos\n"
+    );
+    if let Some(w) = v["warning"].as_str() {
+        out.push_str(&format!("  warning: {w}\n"));
+    }
+    out
+}
+
+/// This machine's zone, read in `main` while the process has one thread.
+static ZONE: std::sync::OnceLock<time::UtcOffset> = std::sync::OnceLock::new();
+
+/// An RFC 3339 time as `Thu 10 Dec 14:51` in this machine's zone.
+fn local_minute(at: &str) -> String {
+    let zone = ZONE.get().copied().unwrap_or(time::UtcOffset::UTC);
+    let format = time::macros::format_description!(
+        "[weekday repr:short] [day] [month repr:short] [hour]:[minute]"
+    );
+    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .and_then(|t| t.to_offset(zone).format(&format).ok())
+        .unwrap_or_else(|| at.to_owned())
+}
+
+fn said_tasks(v: &Value) -> String {
+    let tasks = v.as_array().cloned().unwrap_or_default();
+    if tasks.is_empty() {
+        return "no tasks yet: fleetos spawn --kind claude --task \"...\"\n".into();
+    }
+    let mut out = String::new();
+    for t in &tasks {
+        let first = |k: &str| {
+            t[k].as_str()
+                .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(|l| {
+                    let cut: String = l.chars().take(70).collect();
+                    if cut.len() < l.len() { format!("{cut}…") } else { cut }
+                })
+                .unwrap_or_default()
+        };
+        let when = local_minute(t["created_at"].as_str().unwrap_or_default());
+        let state = match t["state"].as_str().unwrap_or("?") {
+            "awaiting_approval" => "waiting on you",
+            "running" => "working",
+            other => other,
+        };
+        let said = match first("result") {
+            r if !r.is_empty() => format!("→ {r}"),
+            _ => first("prompt"),
+        };
+        out.push_str(&format!(
+            "{state:<15} {:<28} {when}\n  {said}\n  fleetos result {}\n",
+            t["worker"].as_str().unwrap_or("?"),
+            t["id"].as_str().unwrap_or("?"),
+        ));
+    }
+    out
 }
 
 fn print(r: Result<Value, fleetos_daemon::client::ClientError>) -> ExitCode {

@@ -168,6 +168,11 @@ pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if once {
         rt.block_on(print_once(paths, focus))
     } else {
+        // The console is where a person starts: it starts fleetosd rather than show that it
+        // is not running (DESIGN.md 16.33). One that cannot start shows why, as before.
+        if let Err(e) = rt.block_on(crate::start_daemon(&paths)) {
+            eprintln!("fleetos: could not start fleetosd: {e}");
+        }
         rt.block_on(live(paths, focus, zone))
     }
 }
@@ -792,15 +797,21 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                     a["tool"].as_str().unwrap_or("?")
                                 );
                                 match c {
-                                    'a' | 'd' => {
-                                        let allow = c == 'a';
+                                    'a' | 'd' | 'A' => {
+                                        let allow = c != 'd';
+                                        // A: this call and the rest of this task's calls of
+                                        // the same tool (DESIGN.md 16.33).
+                                        let for_task = c == 'A';
                                         message = match client
                                             .call(
                                                 "approve",
-                                                json!({ "as": "human", "request_id": request, "allow": allow }),
+                                                json!({ "as": "human", "request_id": request, "allow": allow, "for_task": for_task }),
                                             )
                                             .await
                                         {
+                                            Ok(_) if for_task => format!(
+                                                "allowed {what} for the rest of this task"
+                                            ),
                                             Ok(_) => format!(
                                                 "{} {what}",
                                                 if allow { "allowed" } else { "denied" }

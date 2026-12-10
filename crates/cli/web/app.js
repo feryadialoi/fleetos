@@ -610,6 +610,7 @@ function renderApprovals(body) {
       h('div', { class: 'quote code' }, full),
       h('div', { class: 'actions' },
         btn('Allow', () => call('approve', { request_id: a.request_id, allow: true }, `Allowed ${what}.`), 'primary'),
+        btn('Allow for this task', () => call('approve', { request_id: a.request_id, allow: true, for_task: true }, `Allowed ${what} for the rest of this task.`)),
         btn('Deny', () => call('approve', { request_id: a.request_id, allow: false }, `Denied ${what}.`)),
         btn('Deny with note', () => showForm('deny', { request: a.request_id, what })))));
   }
@@ -729,6 +730,7 @@ function workerDrawer(w) {
     body.push(h('div', { class: 'notice' }, h('b', {}, 'Waits on you'), h('span', {}, w.note)),
       h('div', { class: 'actions' },
         btn('Allow', () => call('approve', { request_id: w.approval, allow: true }, `Allowed: ${w.note}`), 'primary'),
+        btn('Allow for this task', () => call('approve', { request_id: w.approval, allow: true, for_task: true }, `Allowed for the rest of this task: ${w.note}`)),
         btn('Deny', () => call('approve', { request_id: w.approval, allow: false }, `Denied: ${w.note}`)),
         btn('Deny with note', () => showForm('deny', { request: w.approval, what: w.note }))));
   }

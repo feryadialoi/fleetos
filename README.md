@@ -275,9 +275,14 @@ fleetosd knows who calls by the calling process, not by what it claims: `fleetos
 worker's shell is that worker, and in an agent session's shell that session (a spawn there is
 the agent's worker). Only your own terminal acts as the human.
 
-From the terminal, as the human supervisor:
+From the terminal, as the human supervisor. `fleetos` alone opens the console (and starts
+fleetosd if it is not running); `fleetos --help` lists the everyday commands first. In a
+terminal, `spawn`, `dispatch` and `tasks` answer in words with the next command to run; with
+`--json`, or piped, they print JSON as before.
 
 ```sh
+fleetos                                                    # the console
+fleetos spawn --kind claude --task "add tests for parse()" --check "cargo test"   # spawn and give the task in one
 fleetos spawn --kind pi --tier fast --worktree --base origin/dev   # -> pi.myproject.w1
 fleetos spawn --kind claude --name "add receipt function"   # -> claude.add-receipt-function
 fleetos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
@@ -289,6 +294,7 @@ fleetos console                                            # who works, who is s
 fleetos attach claude.myproject.w1                         # join a terminal worker; Ctrl-] leaves
 fleetos approvals                                          # open permission requests
 fleetos approve <request_id> --allow                       # or --deny --note "why"   (also answers an agent's fleetos_request_approval)
+fleetos approve <request_id> --allow --for-task            # and the rest of this task's calls of that tool
 fleetos handover <task> --to claude --kill-old
 fleetos spawn --kind claude --supervisor claude.myproject.1   # put it under an agent session
 fleetos adopt pi.myproject.w1 --to claude.myproject.1      # move a running worker under another supervisor
@@ -383,7 +389,7 @@ enter its work · n new · t task · s steer · A attach · a allow · d deny ·
 |---|---|---|
 | Workers | the supervision tree | `n` new worker (kind, tier, name, directory, permissions), `t` give a task (prompt, check), `s` steer its task, `enter` its work, `A` attach, `a`/`d` answer what it waits on, `D` deny with a note, `c` cancel, `K` twice kills |
 | Schedules | each schedule, then the selected one's what, how, when, why and last runs | `enter` its last run's work, `n` new schedule, `a` approve a proposed one, `d` reject it (twice to remove one that runs), `o` off or on, `x` run now |
-| Approvals | every open request with all of what it would do | `a` allow, `d` deny, `D` deny with a note |
+| Approvals | every open request with all of what it would do | `a` allow, `A` allow it for the rest of this task, `d` deny, `D` deny with a note |
 | Events | the `fleetos events` feed, live | `↑↓` scroll, `G` newest |
 | Hosts | this machine's fingerprint and each paired host | |
 | Stats | `fleetos stats` for the last day | `r` reloads |
