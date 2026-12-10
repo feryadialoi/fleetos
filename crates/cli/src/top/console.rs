@@ -44,9 +44,9 @@ impl Tab {
     pub fn keys(self) -> &'static str {
         match self {
             Tab::Workers => {
-                "n new · t task · s steer · enter attach · a allow · d deny · D deny+note · c cancel · K kill"
+                "enter its work · n new · t task · s steer · A attach · a allow · d deny · D deny+note · c cancel · K kill"
             }
-            Tab::Schedules => "n new · a approve · d remove · o on/off · x run now",
+            Tab::Schedules => "enter last run's work · n new · a approve · d remove · o on/off · x run now",
             Tab::Approvals => "a allow · d deny · D deny+note",
             Tab::Events => "↑↓ scroll · G newest",
             Tab::Hosts | Tab::Stats => "",

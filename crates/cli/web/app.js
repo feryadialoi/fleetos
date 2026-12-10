@@ -194,6 +194,8 @@ function follow() {
   };
   source.onmessage = (m) => {
     const got = JSON.parse(m.data);
+    // An open work view follows its task as it goes.
+    for (const task of got.tasks || []) if (WORK[task] && S.openWork === task) loadWork(task, true);
     if (got.events.length) {
       S.events.push(...got.events);
       S.events.splice(0, Math.max(0, S.events.length - EVENTS_KEPT));
@@ -646,9 +648,15 @@ function workerDrawer(w) {
         btn('Deny', () => call('approve', { request_id: w.approval, allow: false }, `Denied: ${w.note}`)),
         btn('Deny with note', () => showForm('deny', { request: w.approval, what: w.note }))));
   }
-  if (w.title) body.push(section('Task', h('p', { class: 'section-text' }, w.title)));
-  if (w.note && !w.approval) body.push(section('Latest', h('p', { class: 'section-text' }, w.note)));
-  body.push(section('Numbers', fields([['Tokens', w.tokens.toLocaleString()], ['Task', w.task ? h('code', {}, w.task) : 'none running']])));
+  if (w.work_task) {
+    if (S.openWork !== w.work_task) {
+      S.openWork = w.work_task;
+      loadWork(w.work_task);
+    }
+    body.push(workView(w.work_task));
+  } else {
+    body.push(section('Work', h('p', { class: 'section-text dim' }, 'No task yet: Give task starts one.')));
+  }
   const actions = [];
   if (w.terminal && !w.name.includes('@')) actions.push(btn('Attach', () => openTerminal(w.name), 'primary', ICONS.terminal));
   actions.push(btn('Give task', () => showForm('dispatch', { worker: w.name })));
@@ -676,7 +684,7 @@ function runMeta(r) {
 // One run of a schedule: when and how it ended, the start of its result, and, opened, the
 // whole report, the check's output and everything its worker did.
 function runItem(r, s, tone) {
-  const open = r.task && S.openRun === r.task;
+  const open = r.task && S.openWork === r.task;
   const first = (r.result || r.output || '').split('\n').find((l) => l.trim()) || '';
   const waiting = r.outcome === 'running' && r.task_state === 'awaiting_approval';
   const outcome = waiting ? 'waiting on you' : r.outcome;
@@ -685,34 +693,36 @@ function runItem(r, s, tone) {
     title: r.task ? (open ? 'Click to close' : 'Click for the whole report and what it did') : '',
     onclick: (ev) => {
       if (!r.task || ev.target.closest('.run-detail')) return;
-      S.openRun = open ? null : r.task;
+      S.openWork = open ? null : r.task;
       renderDrawer();
-      if (!open) loadRun(r.task);
+      if (!open) loadWork(r.task);
     },
   },
   h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, outcome)),
   first ? h('div', { class: 'run-result' }, first) : null,
   r.output && (!r.task || open) ? h('pre', { class: 'run-text' }, r.output.trim()) : null,
   r.worker || r.note || r.task ? h('div', { class: 'chain-note' }, [r.worker, r.note, runMeta(r)].filter(Boolean).join(' · ')) : null);
-  if (open) item.append(runDetail(r.task));
+  if (open) item.append(workView(r.task));
   return item;
 }
 
-const RUNS = {};
+const WORK = {};
 
-async function loadRun(task) {
-  if (RUNS[task]) return;
-  RUNS[task] = { loading: true };
+// Read a task's work; `again` reads it anew, as its events come in.
+async function loadWork(task, again) {
+  if (WORK[task] && !again) return;
+  if (!WORK[task]) WORK[task] = { loading: true };
   try {
-    RUNS[task] = await api(`/api/task?${new URLSearchParams({ id: task })}`);
+    WORK[task] = await api(`/api/task?${new URLSearchParams({ id: task })}`);
   } catch (e) {
-    RUNS[task] = { error: e.message };
+    WORK[task] = { error: e.message };
   }
-  if (S.openRun === task) renderDrawer();
+  if (S.openWork === task) renderDrawer();
 }
 
-function runDetail(task) {
-  const d = RUNS[task];
+// A task's work (DESIGN.md 16.31): what it was asked, is doing, produced, and its steps.
+function workView(task) {
+  const d = WORK[task];
   const box = h('div', { class: 'run-detail' });
   if (!d || d.loading) {
     box.append(h('p', { class: 'section-text dim' }, 'Reading…'));
@@ -722,15 +732,20 @@ function runDetail(task) {
     box.append(h('p', { class: 'section-text bad' }, d.error));
     return box;
   }
-  const report = d.result.result || d.result.error || '';
-  box.append(h('div', { class: 'run-label' }, 'Result'),
-    h('pre', { class: 'run-text' }, report || 'No report.'));
-  if (d.check) {
-    box.append(h('div', { class: 'run-label' }, `Check · ${d.check.passed ? 'passed' : `failed, exit ${d.check.code}`}`),
-      h('pre', { class: 'run-text' }, (d.check.output || '').trim() || 'No output.'));
+  box.append(h('div', { class: 'work-head' }, d.headline));
+  if (d.prompt) box.append(h('div', { class: 'run-label' }, 'Task'), h('pre', { class: 'run-text' }, d.prompt));
+  if (d.doing) box.append(h('div', { class: 'run-label' }, 'Doing'), h('p', { class: 'section-text waiting' }, d.doing));
+  if (d.result) box.append(h('div', { class: 'run-label' }, 'Result'), h('pre', { class: 'run-text' }, d.result));
+  if (d.check && !d.check.passed) {
+    box.append(h('div', { class: 'run-label' }, 'Check failed'), h('pre', { class: 'run-text' }, (d.check.output || '').trim() || 'No output.'));
   }
-  box.append(h('div', { class: 'run-label' }, 'What it did'),
-    d.events.length ? h('div', { class: 'feed run-feed' }, d.events.map(feedLine)) : h('p', { class: 'section-text dim' }, 'No events.'),
+  if (d.files.length) box.append(h('div', { class: 'run-label' }, 'Files'), h('p', { class: 'section-text' }, d.files.map((f) => h('code', {}, f)).flatMap((c, i) => (i ? [', ', c] : [c]))));
+  box.append(h('div', { class: 'run-label' }, 'Steps'),
+    d.steps.length
+      ? h('div', { class: 'feed run-feed' }, d.steps.map((s) => feedLine([
+        [s.at, 'dim'], [`  ${s.verb.padEnd(12)} `, s.color], [s.text, s.color === 'dim' ? 'dim' : ''],
+        [s.note ? `  (${s.note})` : '', 'dim']])))
+      : h('p', { class: 'section-text dim' }, 'Nothing yet.'),
     h('div', { class: 'run-label dim' }, h('code', {}, `fleetos result ${task}`)));
   return box;
 }

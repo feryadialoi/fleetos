@@ -10,6 +10,7 @@ mod stats;
 mod top;
 mod update;
 mod web;
+mod work;
 
 use std::process::ExitCode;
 

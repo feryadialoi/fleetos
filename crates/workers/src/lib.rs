@@ -588,7 +588,20 @@ fn text_of(v: &Value) -> String {
 }
 
 fn compact(v: &Value) -> String {
-    let s = text_of(v);
+    let mut s = text_of(v);
+    // Too long to keep whole: short fields first, so the path or command of a call survives the
+    // cut and a file's whole content does not push it out (DESIGN.md 16.31). Still JSON.
+    if s.chars().count() > 300
+        && let Value::Object(m) = v
+    {
+        let mut fields: Vec<(String, String)> = m
+            .iter()
+            .map(|(k, v)| (Value::String(k.clone()).to_string(), v.to_string()))
+            .collect();
+        fields.sort_by_key(|(_, v)| v.len());
+        let inner: Vec<String> = fields.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        s = format!("{{{}}}", inner.join(","));
+    }
     if s.chars().count() > 300 {
         let cut: String = s.chars().take(300).collect();
         format!("{cut}...")
@@ -604,6 +617,16 @@ fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_call_keeps_its_path_through_the_cut() {
+        use serde_json::json;
+        let input = json!({ "content": "x".repeat(1000), "file_path": "/p/wc.py" });
+        let detail = compact(&input);
+        assert!(detail.starts_with("{\"file_path\":\"/p/wc.py\","), "{detail}");
+        let small = json!({ "description": "list", "command": "ls" });
+        assert_eq!(compact(&small), small.to_string(), "a short one stays as it was");
+    }
 
     /// Feed a protocol and collect everything it produced.
     pub(crate) fn run(p: &mut dyn Protocol, steps: Vec<Step>) -> (Vec<Value>, Vec<Event>) {
