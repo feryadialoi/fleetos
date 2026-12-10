@@ -556,6 +556,11 @@ check's output and every step its worker took.
   `missed` while fleetosd was down or the machine slept. After such a gap the latest one runs
   once, late, and says how late.
 - `fleetos schedule run <name>` starts one now; `off`, `on` and `remove` change it.
+- A run's agent starts only the MCP servers `[workers] mcp` names. When its task needs what your
+  own claude session has, such as a claude.ai connector (Slack, Gmail) or a project's server,
+  give it all of them: `--mcp all` on `schedule add`, or `fleetos schedule mcp <name> all` for
+  one that exists. With `[workers] mcp_allow = true` their tools are allowed, so the run is not
+  denied them. `fleetos spawn --mcp all` does the same for one worker.
 
 ## Across machines
 

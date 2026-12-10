@@ -532,7 +532,9 @@ fn args(spec: &Spec, exe: &Path) -> Vec<String> {
         a.extend(["--effort".into(), e.clone()]);
     }
     a.extend(["--settings".into(), hook_settings(exe).to_string()]);
-    a.push("--strict-mcp-config".into());
+    if !spec.mcp_all {
+        a.push("--strict-mcp-config".into());
+    }
     a.extend(crate::claude::mcp_args(
         spec.mcp.as_ref(),
         spec.user_mcp.config.as_deref(),

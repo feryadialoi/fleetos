@@ -174,6 +174,10 @@ enum Cmd {
         /// Run it headless even when config `[workers] terminal` lists its kind.
         #[arg(long)]
         headless: bool,
+        /// Which MCP servers it starts: config (only [workers] mcp, the default) or all (every
+        /// one your own claude session has, claude.ai connectors such as Slack too).
+        #[arg(long, value_parser = ["config", "all"])]
+        mcp: Option<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     Remark,
@@ -650,6 +654,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             supervisor,
             interactive,
             headless,
+            mcp,
         } => {
             let interactive = if interactive {
                 Some(true)
@@ -667,7 +672,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
             let mut spawned = Client::new(paths).call("spawn", p).await;
             if let Ok(v) = &mut spawned {
                 show(v, no_pane);

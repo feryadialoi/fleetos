@@ -37,6 +37,8 @@ use crate::{
 pub struct Claude {
     model: Option<String>,
     bypass: bool,
+    /// No `--strict-mcp-config`: every server of the user's own session.
+    mcp_all: bool,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     user_mcp: Option<std::path::PathBuf>,
@@ -69,6 +71,7 @@ impl Claude {
         Claude {
             model: spec.model.clone(),
             bypass: spec.bypass,
+            mcp_all: spec.mcp_all,
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             user_mcp: spec.user_mcp.config.clone(),
@@ -232,12 +235,15 @@ impl Protocol for Claude {
             "stream-json",
             "--verbose",
             "--replay-user-messages",
-            // None of the user's, plugins' or claude.ai's servers: only those given here.
-            "--strict-mcp-config",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        // None of the user's, plugins' or claude.ai's servers: only those given here. Unless it
+        // is to have them all.
+        if !self.mcp_all {
+            a.push("--strict-mcp-config".into());
+        }
         if self.bypass {
             a.push("--dangerously-skip-permissions".into());
         } else {

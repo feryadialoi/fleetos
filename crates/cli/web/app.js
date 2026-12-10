@@ -58,7 +58,7 @@ function h(tag, attrs = {}, ...kids) {
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
     if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k.startsWith('on')) e[k] = v;
     else e.setAttribute(k, v === true ? '' : v);
   }
   for (const k of kids.flat()) {
@@ -66,6 +66,74 @@ function h(tag, attrs = {}, ...kids) {
     e.append(typeof k === 'string' || typeof k === 'number' ? document.createTextNode(String(k)) : k);
   }
   return e;
+}
+
+// --- Patching ---------------------------------------------------------------------------------
+// A redraw builds the new view, then patches the page to it: what did not change stays the same
+// node, so a selection, a scroll position and focus survive the stream's updates.
+
+const HANDLERS = ['onclick', 'ondblclick', 'onkeydown', 'oninput', 'onchange', 'onsubmit'];
+
+function sameKind(a, b) {
+  return a.nodeType === b.nodeType && (a.nodeType !== 1 || (a.namespaceURI === b.namespaceURI && a.tagName === b.tagName));
+}
+
+function patchNode(from, to) {
+  if (from.nodeType !== 1) {
+    if (from.data !== to.data) from.data = to.data;
+    return;
+  }
+  for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
+  for (const a of to.attributes) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
+  for (const k of HANDLERS) if (from[k] !== to[k]) from[k] = to[k];
+  patchChildren(from, to);
+}
+
+// Make `from`'s children those of `to`, keeping every node that can stay.
+function patchChildren(from, to) {
+  const was = [...from.childNodes];
+  const now = [...to.childNodes];
+  now.forEach((node, i) => {
+    const old = was[i];
+    if (!old) from.append(node);
+    else if (sameKind(old, node)) patchNode(old, node);
+    else from.replaceChild(node, old);
+  });
+  for (const old of was.slice(now.length)) old.remove();
+}
+
+// Fill `el` the way `build(el)` would fill an empty one, by patching.
+function patchInto(el, build) {
+  const next = el.cloneNode(false);
+  build(next);
+  patchChildren(el, next);
+}
+
+// True while a person is selecting: a press not yet let go, or text selected on the page.
+function selecting() {
+  const sel = window.getSelection();
+  return pressed || (sel && !sel.isCollapsed && sel.toString().trim() !== '');
+}
+
+let pressed = false;
+let renderLater = false;
+document.addEventListener('pointerdown', () => { pressed = true; });
+document.addEventListener('pointerup', () => {
+  pressed = false;
+  // An update that came in during the drag is drawn now; the patch keeps the new selection.
+  if (renderLater) {
+    renderLater = false;
+    render();
+  }
+});
+
+// A click that ends a text selection is a selection, not a click on the row.
+function clicked(fn) {
+  return (ev) => {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim() !== '') return;
+    fn(ev);
+  };
 }
 
 function icon(paths) {
@@ -398,14 +466,18 @@ function counts() {
 }
 
 function render() {
+  if (pressed) {
+    renderLater = true;
+    return;
+  }
   const c = counts();
   const badge = { schedules: c.proposed, approvals: c.approvals };
   const count = { workers: c.workers, schedules: c.schedules };
-  $('nav').replaceChildren(...TABS.map((t) => h('button', {
+  patchInto($('nav'), (nav) => nav.append(...TABS.map((t) => h('button', {
     class: 'space', type: 'button', 'aria-current': String(S.tab === t.key), onclick: () => pick(t.key),
   }, icon(t.icon), h('span', { class: 'space-name' }, t.title),
   badge[t.key] ? h('span', { class: 'space-badge' }, badge[t.key])
-    : count[t.key] !== undefined ? h('span', { class: 'space-count' }, count[t.key]) : null)));
+    : count[t.key] !== undefined ? h('span', { class: 'space-count' }, count[t.key]) : null))));
   $('mobile-nav').replaceChildren(...TABS.map((t) => h('option', { value: t.key, selected: S.tab === t.key }, t.title)));
   const tab = TABS.find((t) => t.key === S.tab);
   $('title').textContent = tab.title;
@@ -413,21 +485,25 @@ function render() {
   document.title = waiting ? `(${waiting}) FleetOS` : 'FleetOS';
   $('host').textContent = S.fleet ? S.fleet.header.split(' · ')[1] : '';
   const stat = (value, label, cls, go) => h(go ? 'button' : 'div', { class: `stat${cls ? ` ${cls}` : ''}`, type: go ? 'button' : undefined, onclick: go }, h('div', { class: 'stat-value' }, value), h('div', { class: 'stat-label' }, label));
-  $('stats').replaceChildren(
+  patchInto($('stats'), (stats) => stats.append(
     stat(c.workers, 'workers'),
     stat(c.working, 'working'),
     stat(c.approvals, 'waiting on you', c.approvals ? 'attention' : '', c.approvals ? () => pick('approvals') : null),
     stat(c.stalled, 'stalled', c.stalled ? 'alarm' : ''),
     stat(c.tokens, 'tokens today'),
-  );
+  ));
   renderRailFoot();
   const body = $('body');
-  body.replaceChildren();
-  if (!S.fleet && ['workers', 'schedules', 'approvals'].includes(S.tab)) {
-    body.append(empty('No answer from fleetosd', 'Start it with fleetos daemon, or open the URL fleetos console --web printed.'));
-  } else {
-    ({ workers: renderWorkers, schedules: renderSchedules, approvals: renderApprovals, events: renderEvents, hosts: renderHosts, stats: renderStats })[S.tab](body);
-  }
+  const atEnd = !body.dataset.scrolled;
+  patchInto(body, (next) => {
+    if (!S.fleet && ['workers', 'schedules', 'approvals'].includes(S.tab)) {
+      next.append(empty('No answer from fleetosd', 'Start it with fleetos daemon, or open the URL fleetos console --web printed.'));
+    } else {
+      ({ workers: renderWorkers, schedules: renderSchedules, approvals: renderApprovals, events: renderEvents, hosts: renderHosts, stats: renderStats })[S.tab](next);
+    }
+  });
+  // Events follow the newest lines unless scrolled back to read.
+  if (S.tab === 'events' && atEnd) body.scrollTop = body.scrollHeight;
   renderDrawer();
 }
 
@@ -461,9 +537,10 @@ function renderWorkers(body) {
       continue;
     }
     const depth = Math.max(0, Math.round([...r.prefix].length / 3) - 1);
-    list.append(h('button', {
-      class: 'row', type: 'button', 'aria-current': String(S.open?.[0] === 'workers' && S.open[1] === r.name),
-      onclick: () => openItem('workers', r.name),
+    list.append(h('div', {
+      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'workers' && S.open[1] === r.name),
+      onclick: clicked(() => openItem('workers', r.name)),
+      onkeydown: (ev) => ev.key === 'Enter' && openItem('workers', r.name),
       ondblclick: () => r.terminal && !r.peer && !r.name.includes('@') && openTerminal(r.name),
     },
     depth ? h('span', { class: 'indent' }, `${'  '.repeat(depth - 1)}└`) : null,
@@ -494,9 +571,10 @@ function renderSchedules(body) {
   body.append(h('div', { class: 'list' }, f.schedules.map((s) => {
     const [cls, label] = SCHEDULE_STATE[s.state] || ['', s.state];
     const next = s.when.next && s.when.next[0];
-    return h('button', {
-      class: 'row', type: 'button', 'aria-current': String(S.open?.[0] === 'schedules' && S.open[1] === s.name),
-      onclick: () => openItem('schedules', s.name),
+    return h('div', {
+      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'schedules' && S.open[1] === s.name),
+      onclick: clicked(() => openItem('schedules', s.name)),
+      onkeydown: (ev) => ev.key === 'Enter' && openItem('schedules', s.name),
     },
     h('div', { class: 'row-main' },
       h('div', { class: 'row-top' },
@@ -552,10 +630,7 @@ function renderEvents(body) {
     body.append(empty('No events yet', 'Tasks given, tool calls, replies and approvals show here as they happen.'));
     return;
   }
-  const atEnd = !body.dataset.scrolled;
   body.append(h('div', { class: 'feed' }, S.events.map(feedLine)));
-  // Follow the newest lines unless scrolled back to read.
-  if (atEnd) body.scrollTop = body.scrollHeight;
 }
 
 function renderHosts(body) {
@@ -602,6 +677,10 @@ function fields(pairs) {
 }
 
 function renderDrawer() {
+  if (pressed) {
+    renderLater = true;
+    return;
+  }
   const drawer = $('drawer');
   const f = S.fleet;
   const [tab, key] = S.open || [];
@@ -613,10 +692,15 @@ function renderDrawer() {
     return;
   }
   const content = tab === 'workers' ? workerDrawer(item) : scheduleDrawer(item);
-  drawer.replaceChildren(
+  // Another item starts at its top; the same one keeps where it was read to.
+  const shown = `${tab}:${key}`;
+  const again = drawer.dataset.shown === shown;
+  drawer.dataset.shown = shown;
+  patchInto(drawer, (next) => next.append(
     h('div', { class: 'drawer-head' }, content.status, h('span', { class: 'spacer' }),
       h('button', { class: 'icon-btn', type: 'button', title: 'Close (Esc)', onclick: closeDrawer }, icon(ICONS.close))),
-    h('div', { class: 'drawer-body' }, content.body));
+    h('div', { class: 'drawer-body' }, content.body)));
+  if (!again) drawer.querySelector('.drawer-body').scrollTop = 0;
   drawer.hidden = false;
 }
 
@@ -691,12 +775,12 @@ function runItem(r, s, tone) {
   const item = h('div', {
     class: `chain-item ${tone[r.outcome] || ''}${r.task ? ' clickable' : ''}`,
     title: r.task ? (open ? 'Click to close' : 'Click for the whole report and what it did') : '',
-    onclick: (ev) => {
+    onclick: clicked((ev) => {
       if (!r.task || ev.target.closest('.run-detail')) return;
       S.openWork = open ? null : r.task;
       renderDrawer();
       if (!open) loadWork(r.task);
-    },
+    }),
   },
   h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, outcome)),
   first ? h('div', { class: 'run-result' }, first) : null,
@@ -708,16 +792,26 @@ function runItem(r, s, tone) {
 
 const WORK = {};
 
-// Read a task's work; `again` reads it anew, as its events come in.
+// Read a task's work; `again` reads it anew, as its events come in. Reads of one task never
+// overlap: events that come in during a read make one more read after it.
+const READING_WORK = new Map();
 async function loadWork(task, again) {
   if (WORK[task] && !again) return;
+  if (READING_WORK.has(task)) {
+    READING_WORK.set(task, true);
+    return;
+  }
+  READING_WORK.set(task, false);
   if (!WORK[task]) WORK[task] = { loading: true };
   try {
     WORK[task] = await api(`/api/task?${new URLSearchParams({ id: task })}`);
   } catch (e) {
-    WORK[task] = { error: e.message };
+    if (!WORK[task] || WORK[task].loading) WORK[task] = { error: e.message };
   }
+  const more = READING_WORK.get(task);
+  READING_WORK.delete(task);
   if (S.openWork === task) renderDrawer();
+  if (more) loadWork(task, true);
 }
 
 // A task's work (DESIGN.md 16.31): what it was asked, is doing, produced, and its steps.
@@ -746,7 +840,7 @@ function workView(task) {
         [s.at, 'dim'], [`  ${s.verb.padEnd(12)} `, s.color], [s.text, s.color === 'dim' ? 'dim' : ''],
         [s.note ? `  (${s.note})` : '', 'dim']])))
       : h('p', { class: 'section-text dim' }, 'Nothing yet.'),
-    h('div', { class: 'run-label dim' }, h('code', {}, `fleetos result ${task}`)));
+    h('div', { class: 'work-ref' }, h('code', {}, `fleetos result ${task}`)));
   return box;
 }
 
@@ -844,7 +938,10 @@ document.addEventListener('keydown', (e) => {
 // Ages move on with the clock, without asking fleetosd anything; only their text changes.
 setInterval(() => {
   const lapsed = Date.now() - S.fetchedAt;
-  for (const el of document.querySelectorAll('[data-since]')) el.textContent = age(Number(el.dataset.since) + lapsed);
+  for (const el of document.querySelectorAll('[data-since]')) {
+    const text = age(Number(el.dataset.since) + lapsed);
+    if (el.textContent !== text) el.textContent = text;
+  }
 }, 1000);
 
 render();

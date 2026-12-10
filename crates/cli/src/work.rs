@@ -139,12 +139,13 @@ impl Work {
                 }
                 "tool" => {
                     let tool = text("name").to_owned();
-                    let call = json!({ "tool": tool, "detail": text("detail"), "cwd": data["cwd"] });
+                    let cwd = if data["cwd"].is_string() { &data["cwd"] } else { &row["cwd"] };
+                    let call = json!({ "tool": tool, "detail": text("detail"), "cwd": cwd });
                     if let Subject::Paths(paths) = subject(&tool, text("detail"))
                         && matches!(verb(&tool), "wrote" | "edited")
                     {
                         for p in paths {
-                            let shown = call_text(&json!({ "tool": tool, "detail": format!("{{\"file_path\":{}}}", json!(p)), "cwd": data["cwd"] }));
+                            let shown = call_text(&json!({ "tool": tool, "detail": format!("{{\"file_path\":{}}}", json!(p)), "cwd": cwd }));
                             if !w.files.contains(&shown) {
                                 w.files.push(shown);
                             }
@@ -397,5 +398,15 @@ mod tests {
         let row = json!({ "id": "t2", "worker": "w", "state": "awaiting_approval" });
         let w = Work::from(&row, &events, UtcOffset::UTC);
         assert_eq!(w.doing.as_deref(), Some("waiting on you: rm -rf target"));
+    }
+
+    #[test]
+    fn paths_show_from_the_workers_directory() {
+        let row = json!({ "id": "t3", "worker": "w", "state": "done", "cwd": "/p" });
+        let events = vec![ev("tool", "00:01", json!({ "name": "Write",
+            "detail": "{\"file_path\":\"/p/notes/a.md\",\"content\":\"x\"}" }))];
+        let w = Work::from(&row, &events, UtcOffset::UTC);
+        assert_eq!(w.files, ["notes/a.md"]);
+        assert_eq!(w.steps[0].text, "notes/a.md");
     }
 }
