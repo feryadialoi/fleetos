@@ -1879,3 +1879,88 @@ The rest is PR 3 of the 2026-12-09 plan (16.30), from the new-user walkthrough:
   Approvals tab and "Allow for this task" in the web console allow the call and the rest of the
   task's calls of the same tool, without asking. Kept on the worker in memory, never stored,
   and cleared when a task starts or ends.
+
+### 16.34 Code mode: a supervisor's plan as one script (proposed 2026-12-13, not built)
+
+A supervisor drives workers one tool call at a time: three workers on three jobs is three
+`fleetos_spawn`, three `fleetos_dispatch`, `fleetos_wait` until each ends and three
+`fleetos_result`, about ten calls, and every report lands whole in the supervisor's context
+whether it needs it or not. Orchestration is already a small program (fan out, wait, branch,
+retry), and code mode (GateOS ADR-0010, Claude Code's Workflow tool) lets an agent write it as
+one: the agent sends a script, the host runs it, and only what the script returns comes back.
+
+```
+Today (about 10 tool calls)          Code mode (1 tool call)
+---------------------------          -----------------------
+fleetos_spawn  claude "api"          fleetos_run(`
+fleetos_spawn  claude "ui"             const jobs = ["api", "ui", "tests"];
+fleetos_spawn  claude "tests"          const ws = await Promise.all(jobs.map(j =>
+fleetos_dispatch api  "..."              fleetos.spawn({ kind: "claude", name: j })));
+fleetos_dispatch ui   "..."            const done = await Promise.all(ws.map((w, i) =>
+fleetos_dispatch tests "..."             fleetos.dispatch({ worker: w.name, prompt: prompts[i] })
+fleetos_wait ...  (repeat)                 .then(t => fleetos.wait(t.task))));
+fleetos_result api   (whole report)    const failed = done.filter(r => r.state !== "done");
+fleetos_result ui    (whole report)    return { failed: failed.map(r => r.worker),
+fleetos_result tests (whole report)             summary: done.map(r => r.result.slice(0, 200)) };
+                                     `)
+```
+
+**`fleetos_run`** (MCP; `fleetos run-script <file>` on the CLI, so as not to clash with the
+`fleetos run` command summary) takes `code`, `wait_s?` (max 50, as `fleetos_ask`) and `host?`.
+It answers at once with a run id and `state`; with `wait_s`, the script's return value too when
+it ends within that time. A run that ends later sends its return value as mail on thread = run
+id, the way a task's end does (9.6), so `fleetos_wait` reads it with no polling.
+
+- **Where it runs.** Inside fleetosd, in an embedded QuickJS (`rquickjs`, as GateOS), in a new
+  `daemon/src/script.rs`. A run can outlive the agent turn and the MCP call that started it,
+  and its waits are the daemon's own task-end events, not `fleetos_wait` calls bounded by 50 s.
+- **The `fleetos` object** has one async function per MCP tool, the same names without the
+  prefix (`spawn`, `dispatch`, `wait`, `result`, `status`, `steer`, `cancel`, `kill`, `ask`,
+  `send`, `peers`, ...), taking the tool's arguments as one object. Each calls the same control
+  method the MCP tool calls (`crates/mcp/src/lib.rs`, `call_tool`), so there is one
+  implementation and the two cannot drift. `fleetos.wait(task)` resolves when the task ends,
+  with what `fleetos_result` gives. `fleetos_run`'s description carries TypeScript declarations
+  generated from the tool schemas, as GateOS's `declaration` does.
+- **Who it acts as.** The caller, as 16.24 names it: the agent session or worker that called
+  `fleetos_run`, or `human` from a terminal. Every call goes through the same checks as a tool
+  call of that caller: limits (section 10), the token budget, hold rules and who may control
+  whom. Workers a script spawns are the caller's workers, and outlive the run.
+- **Approvals stay with the caller.** `approve` is not in the `fleetos` object. A worker's
+  request reaches the caller as mail as it does today, and the caller answers it with
+  `fleetos_approve` while the script waits. A script that approved its own workers' requests
+  would be the caller allowing everything without reading it.
+- **Limits**, in `[limits]`: CPU time per run (`script_cpu_ms`, default 10 000), `fleetos`
+  calls per run (`script_calls`, default 200), wall time (`script_wall`, default 4 h), live runs
+  per caller (`script_runs`, default 3), heap 64 MiB and return value 100 KiB (as GateOS). The
+  interrupt handler counts CPU time only: time spent awaiting a worker costs no CPU and does not
+  count, which is the one real difference from GateOS's 30 s wall limit. A breach ends the run
+  `failed`, naming the limit; workers it spawned keep running.
+- **Seen in the consoles.** A run is listed with its caller, state, age and calls made. Its work
+  view (16.31) shows the code, each `fleetos` call and its answer in one line, `console.log`
+  lines, and the return value or error. `fleetos cancel <run>` ends a run; its workers are left
+  as they are.
+- **A daemon restart** ends a running script `interrupted` and tells its caller; the workers it
+  spawned are restored as any worker is. A script is not resumed halfway, as its JavaScript
+  state is not saved.
+
+**Schedules as scripts.** A schedule has `prompt` (an agent) or `run` (a command, with
+`on_fail`) (16.30). `script` becomes the third: the run executes the script as `human`'s
+scheduled run, under 16.30's rules (approval requests of its workers are denied at once), so a
+script can run a check, spawn a worker only when it fails, and spend no tokens on a day nothing
+breaks. `run` with `on_fail` stays, as the common case needs no code. An agent's script schedule
+starts `proposed`, as any agent's schedule does (16.20).
+
+**Not in FleetOS: code mode for a worker's own tools.** A worker that needs many MCP tools
+(`mcp: "all"`, 16.32) gets code mode from GateOS with `tool_exposure` set to code: GateOS is
+already one of `[workers] mcp`. FleetOS does not build that a second time.
+
+**To decide before building:**
+
+1. The name: `fleetos_run` (short, but next to the `fleetos run` CLI command) or
+   `fleetos_script`.
+2. Whether `approve` stays out of scripts (recommended above), or is allowed for `human`'s
+   scheduled scripts only.
+3. The default limits above.
+4. Unverified: `rquickjs` with its futures support resolving a promise from a tokio task that
+   waits hours. GateOS runs scripts synchronously (`run_blocking`), so this has not been tried
+   in either repo; a spike comes first.
