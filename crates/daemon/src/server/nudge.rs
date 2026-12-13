@@ -159,6 +159,15 @@ pub(super) struct NudgeParams {
     model: Option<String>,
 }
 
+
+
+#[derive(Deserialize)]
+pub(super) struct PushParams {
+    #[serde(rename = "as")]
+    caller: String,
+    timeout_s: Option<u64>,
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -340,6 +349,39 @@ impl Daemon {
                         armed.remove(&name);
                     }
                     return Ok(json!({ "endpoint": name, "messages": [] }));
+                }
+            }
+        }
+    }
+
+    /// A channel session's mail (specs/messaging.md R-007): waits, without polling, until mail
+    /// that needs the caller arrives or `timeout_s` passes, and returns it marked read with its
+    /// text. Its `fleetos mcp` pushes that into the session at once.
+    pub(super) async fn push(self: &Arc<Self>, p: PushParams) -> RpcResult {
+        self.check_caller(&self.store(), &p.caller)?;
+        let timeout = p.timeout_s.unwrap_or(MAX_IDLE_S).min(MAX_IDLE_S);
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (msgs, collapsed) = self.take_mail(&p.caller)?;
+            if !msgs.is_empty() {
+                let values: Vec<Value> = msgs
+                    .iter()
+                    .filter_map(|m| serde_json::to_value(m).ok())
+                    .collect();
+                let collapsed = collapsed_json(&collapsed);
+                let text = crate::mailtext::text(
+                    &values,
+                    collapsed.as_array().map(Vec::as_slice).unwrap_or(&[]),
+                );
+                return Ok(json!({ "messages": values, "text": text }));
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(json!({ "messages": [], "text": "" }));
                 }
             }
         }

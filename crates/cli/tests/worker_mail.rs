@@ -26,6 +26,9 @@ while read -r line; do
       read -r answer
       printf '%s\n' "$answer" >> lines.log
       say '{"type":"result","subtype":"success","is_error":false,"result":"approved work done"}' ;;
+    *"SELF-REPLY"*)
+      sleep 2
+      say '{"type":"result","subtype":"success","is_error":false,"result":"late final text"}' ;;
     *"research"*)
       say '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git log -5"}}]}}' ;;
     *)
@@ -212,4 +215,69 @@ fn a_progress_note_from_its_own_worker_does_not_steer_a_lead() {
     peer.tool("fleetos_send", json!({ "to": lead, "text": "PING-4 hello" }));
     until("the peer's message", &mut || log(&lead_cwd).contains("PING-4"));
     assert!(!log(&lead_cwd).contains("PROGRESS-1"), "{}", log(&lead_cwd));
+}
+
+impl Setup {
+    /// A claude worker whose agent never starts a `fleetos mcp`, as a pi worker runs.
+    fn worker_without_endpoint(&mut self, name: &str) -> (String, PathBuf) {
+        let cwd = self.home.parent().expect("dir").join(name);
+        std::fs::create_dir_all(&cwd).expect("work");
+        let worker = self.sup.tool("fleetos_spawn", json!({ "kind": "claude", "cwd": cwd }))["name"]
+            .as_str()
+            .expect("name")
+            .to_owned();
+        (worker, cwd)
+    }
+}
+
+/// Replies on `thread` for the asker, waiting up to `rounds` times 2 s for more.
+fn replies(peer: &mut Mcp, thread: &Value, rounds: u32) -> Vec<Value> {
+    let mut got = Vec::new();
+    for _ in 0..rounds {
+        let w = peer.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 2 }));
+        if let Some(msgs) = w["messages"].as_array() {
+            got.extend(msgs.iter().filter(|m| m["kind"] == json!("reply")).cloned());
+        }
+    }
+    got
+}
+
+// spec: messaging.AC-011
+// spec: messaging.AC-012
+#[test]
+fn a_worker_without_an_endpoint_gets_mail_and_its_final_text_answers_an_ask() {
+    let mut s = setup();
+    let (worker, cwd) = s.worker_without_endpoint("noep");
+    until("the worker idle", &mut || s.state(&worker) == json!("idle"));
+    let (mut peer, _) = s.peer("q");
+    peer.tool("fleetos_send", json!({ "to": worker, "text": "PING-5 by name" }));
+    until("the tell reaching it", &mut || log(&cwd).contains("PING-5"));
+    until("the worker idle again", &mut || s.state(&worker) == json!("idle"));
+
+    let asked = peer.tool("fleetos_ask", json!({ "to": worker, "text": "PING-6 status?" }));
+    let got = replies(&mut peer, &asked["thread"], 5);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["text"], json!("got it"), "{got:?}");
+}
+
+// spec: messaging.AC-013
+#[test]
+fn an_ask_the_worker_answered_itself_gets_no_second_reply() {
+    let mut s = setup();
+    let (worker, cwd, mut own) = s.worker(None, "self");
+    until("the worker idle", &mut || s.state(&worker) == json!("idle"));
+    let (mut peer, _) = s.peer("q");
+    let asked = peer.tool("fleetos_ask", json!({ "to": worker, "text": "SELF-REPLY please" }));
+    until("the ask reaching it", &mut || log(&cwd).contains("SELF-REPLY"));
+    let id = log(&cwd)
+        .split("fleetos_reply message_id ")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next())
+        .expect("message id")
+        .to_owned();
+    own.tool("fleetos_reply", json!({ "message_id": id, "text": "my own answer" }));
+    until("the task ending", &mut || s.state(&worker) == json!("idle"));
+    let got = replies(&mut peer, &asked["thread"], 3);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["text"], json!("my own answer"), "{got:?}");
 }

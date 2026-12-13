@@ -34,6 +34,38 @@ message said it came from a peer, even one 兴来大人 sent.
   - AC-006: Given a progress tell from a supervised worker, when it is delivered, then the
     supervisor worker is not steered.
 
+- R-007: A Claude session started with channels on (`fleetos claude`, which sets
+  `FLEETOS_CHANNEL=1` and Claude Code's channel flag for the fleetos server) gets each message
+  pushed into it the moment it arrives, as a `notifications/claude/channel` from its
+  `fleetos mcp`, with no hook and no prompt from the user.
+  Why: hooks run only at turn boundaries, so an idle session saw its mail late or never.
+  - AC-007: Given a `fleetos mcp` with `FLEETOS_CHANNEL=1`, when it starts, then it declares the
+    `claude/channel` capability.
+  - AC-008: Given that session idle, when an agent sends it a tell, then within 2 s its
+    `fleetos mcp` writes a `notifications/claude/channel` whose content is the message text,
+    and the message is marked read.
+- R-008: A session without `FLEETOS_CHANNEL` is never pushed to, so mail is not marked read
+  where nothing shows it; its hooks deliver it as before.
+  - AC-009: Given a `fleetos mcp` without `FLEETOS_CHANNEL`, when an agent sends it a tell,
+    then it writes no channel notification and the message stays unread.
+- R-009: `fleetos claude [args]` starts Claude Code with the args given, channels on for the
+  fleetos server.
+  - AC-010: Given `fleetos claude --model x`, when it starts Claude, then Claude gets
+    `--dangerously-load-development-channels server:fleetos --model x` and
+    `FLEETOS_CHANNEL=1` in its environment.
+
+- R-010: A message addressed to a FleetOS worker by name reaches it even when the worker has no
+  endpoint of its own (pi runs with MCP off, so it never registers one).
+  - AC-011: Given a worker whose agent registered no endpoint, when an agent sends it a tell by
+    its name, then the send succeeds and the worker gets the message.
+- R-011: An ask handed to a worker as a task is answered with the task's final text when the
+  task ends, unless the worker answered it itself with fleetos_reply. So every kind answers,
+  with or without the fleetos tools, and the asker never gets two replies.
+  - AC-012: Given an ask given to an idle worker as a task, when the task ends without a
+    fleetos_reply, then the asker gets a reply holding the task's final text.
+  - AC-013: Given such an ask the worker answered itself, when the task ends, then the asker
+    gets no second reply.
+
 ## Assumptions
 
 - AS-001: Every worker kind accepts a steer (in place, or by interrupt), as `fleetos_steer` does.

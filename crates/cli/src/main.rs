@@ -26,6 +26,19 @@ use serde_json::{Value, json};
 /// What `fleetos --version` says, made by build.rs (specs/version.md).
 const VERSION: &str = env!("FLEETOS_BUILD_VERSION");
 
+
+
+/// How `fleetos claude` starts Claude Code (specs/messaging.md R-009): with the channel of the
+/// fleetos MCP server loaded, and `FLEETOS_CHANNEL=1` so that server pushes mail into it.
+fn claude_command(args: &[String]) -> (String, Vec<String>, Vec<(&'static str, &'static str)>) {
+    let mut argv = vec![
+        "--dangerously-load-development-channels".to_owned(),
+        "server:fleetos".to_owned(),
+    ];
+    argv.extend(args.iter().cloned());
+    ("claude".to_owned(), argv, vec![("FLEETOS_CHANNEL", "1")])
+}
+
 #[derive(Parser)]
 #[command(
     name = "fleetos",
@@ -449,6 +462,13 @@ enum Cmd {
     /// its dialogs. Ctrl-] detaches and leaves it running.
     #[command(display_order = 12)]
     Attach { worker: String },
+    /// Start Claude Code with FleetOS messages pushed into it the moment they arrive (a Claude
+    /// Code channel), instead of at its next turn. The args go to claude as they are.
+    #[command(display_order = 13)]
+    Claude {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print a terminal worker's screen as it is now.
     #[command(hide = true)]
     Screen { worker: String },
@@ -921,6 +941,17 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             let cmd = schedule::ScheduleCmd::List { runs, json };
             schedule::run(paths, caller(), cmd, zone).await
         }
+        Cmd::Claude { args } => {
+            use std::os::unix::process::CommandExt;
+            let (program, argv, env) = claude_command(&args);
+            // Replaced by claude: it owns the terminal from here.
+            let err = std::process::Command::new(&program)
+                .args(&argv)
+                .envs(env)
+                .exec();
+            eprintln!("fleetos claude: could not start {program}: {err}");
+            ExitCode::FAILURE
+        }
         Cmd::Attach { worker } => match attach::attach(&paths, &worker).await {
             Ok(attach::Ended::Detached) => {
                 println!("detached from {worker}; it keeps running");
@@ -1222,6 +1253,18 @@ fn print(r: Result<Value, fleetos_daemon::client::ClientError>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::remark;
+
+    // spec: messaging.AC-010
+    #[test]
+    fn fleetos_claude_starts_claude_with_the_fleetos_channel() {
+        let (program, argv, env) = super::claude_command(&["--model".into(), "x".into()]);
+        assert_eq!(program, "claude");
+        assert_eq!(
+            argv,
+            ["--dangerously-load-development-channels", "server:fleetos", "--model", "x"]
+        );
+        assert_eq!(env, [("FLEETOS_CHANNEL", "1")]);
+    }
 
     #[test]
     fn remark_formats_provider_and_model() {

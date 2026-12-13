@@ -2563,6 +2563,7 @@ impl Daemon {
         let _ = self
             .store()
             .set_task_state(task, state, Some(&text), OffsetDateTime::now_utc());
+        self.answer_mail_asks(name, task, &text);
         let mut data = json!({ "outcome": state, "text": text, "usage": usage });
         // A task asked to end with a JSON object: it is stored and mailed whole, or the mail
         // says it was missing or invalid; the outcome stays as it is.
@@ -2687,6 +2688,39 @@ impl Daemon {
         true
     }
 
+    /// `task`, given to `worker` for mail, ended with `text`: each ask it held that is still
+    /// open gets `text` as its reply (specs/messaging.md R-011). One the worker answered with
+    /// fleetos_reply is closed already, so the asker never gets two replies.
+    fn answer_mail_asks(self: &Arc<Self>, worker: &str, task: Uuid, text: &str) {
+        let asks = self
+            .mail_asks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&task);
+        let Some(asks) = asks else {
+            return;
+        };
+        let from = Address::Endpoint {
+            name: worker.to_owned(),
+            host: None,
+        };
+        for ask in asks {
+            if self.ask_ended(ask.id) {
+                continue;
+            }
+            let mut reply = ask.reply(from.clone(), text.to_owned());
+            exchange::settle(&ask, &mut reply);
+            self.post_reply(&ask, &reply);
+        }
+    }
+
+    /// Whether `name` is a worker of this daemon that has not exited.
+    pub(super) fn is_live_worker(&self, name: &str) -> bool {
+        self.workers()
+            .get(name)
+            .is_some_and(|w| w.info.state != "exited")
+    }
+
     /// Mail to a FleetOS worker, handed to it at once (specs/messaging.md): a worker has no
     /// hooks, so mail it is not given is never seen. A busy worker is steered with it; an idle
     /// one gets it as a task from its supervisor. A worker starting or waiting on an approval
@@ -2731,16 +2765,37 @@ impl Daemon {
                 );
             }
             Way::Task(supervisor) => {
+                // A worker without the fleetos tools (pi) can still answer (R-011).
+                let text = if msgs.iter().any(|m| m.envelope.kind == MessageKind::Ask) {
+                    format!(
+                        "{text}\n\nWithout a fleetos_reply tool, just answer in your final \
+                         message: FleetOS sends it back as your reply."
+                    )
+                } else {
+                    text
+                };
                 let params = json!({ "as": supervisor, "worker": name, "prompt": text });
                 match serde_json::from_value(params).map_err(|e| e.to_string()).and_then(|p| {
                     self.dispatch_task(p).map_err(|e| e.to_string())
                 }) {
-                    Ok(v) => self.event(
-                        v["task"].as_str().and_then(|t| Uuid::parse_str(t).ok()),
-                        name,
-                        "mail_delivered",
-                        json!({ "how": "task", "from": from }),
-                    ),
+                    Ok(v) => {
+                        let task = v["task"].as_str().and_then(|t| Uuid::parse_str(t).ok());
+                        // The task's final text answers each ask the worker does not answer.
+                        let asks: Vec<Envelope> = msgs
+                            .iter()
+                            .filter(|m| m.envelope.kind == MessageKind::Ask)
+                            .map(|m| m.envelope.clone())
+                            .collect();
+                        if let Some(task) = task
+                            && !asks.is_empty()
+                        {
+                            self.mail_asks
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(task, asks);
+                        }
+                        self.event(task, name, "mail_delivered", json!({ "how": "task", "from": from }));
+                    }
                     Err(e) => eprintln!("fleetosd: could not hand mail to {name}: {e}"),
                 }
             }
@@ -4095,6 +4150,7 @@ pub(super) mod tests {
             exe: "fleetos".into(),
             wakes_per_thread: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
+            mail_asks: Mutex::new(HashMap::new()),
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
