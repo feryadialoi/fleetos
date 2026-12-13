@@ -26,6 +26,7 @@ const TABS = [
   { key: 'events', title: 'Events', icon: ['M3 12h4l3-8 4 16 3-8h4'] },
   { key: 'hosts', title: 'Hosts', icon: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M8 8h.01', 'M8 16h.01'] },
   { key: 'stats', title: 'Stats', icon: ['M5 20V10', 'M12 20V4', 'M19 20v-7'] },
+  { key: 'scripts', title: 'Scripts', icon: ['M8 7l-5 5 5 5', 'M16 7l5 5-5 5'] },
 ];
 const ICONS = {
   close: ['M6 6l12 12', 'M18 6L6 18'],
@@ -264,6 +265,8 @@ function follow() {
     const got = JSON.parse(m.data);
     // An open work view follows its task as it goes.
     for (const task of got.tasks || []) if (WORK[task] && S.openWork === task) loadWork(task, true);
+    // An open script follows its run: its events carry the run id as their task.
+    for (const task of got.tasks || []) if (S.open?.[0] === 'scripts' && S.open[1] === task) loadScript(task, true);
     if (got.events.length) {
       S.events.push(...got.events);
       S.events.splice(0, Math.max(0, S.events.length - EVENTS_KEPT));
@@ -461,6 +464,7 @@ function counts() {
     proposed: f ? f.schedules.filter((s) => s.state === 'proposed').length : 0,
     schedules: f ? f.schedules.length : 0,
     approvals: f ? f.approvals.length : 0,
+    scripts: f ? (f.scripts || []).filter((r) => r.state === 'running').length : 0,
     tokens: tokens || '0',
   };
 }
@@ -472,7 +476,7 @@ function render() {
   }
   const c = counts();
   const badge = { schedules: c.proposed, approvals: c.approvals };
-  const count = { workers: c.workers, schedules: c.schedules };
+  const count = { workers: c.workers, schedules: c.schedules, scripts: c.scripts };
   patchInto($('nav'), (nav) => nav.append(...TABS.map((t) => h('button', {
     class: 'space', type: 'button', 'aria-current': String(S.tab === t.key), onclick: () => pick(t.key),
   }, icon(t.icon), h('span', { class: 'space-name' }, t.title),
@@ -496,10 +500,10 @@ function render() {
   const body = $('body');
   const atEnd = !body.dataset.scrolled;
   patchInto(body, (next) => {
-    if (!S.fleet && ['workers', 'schedules', 'approvals'].includes(S.tab)) {
+    if (!S.fleet && ['workers', 'schedules', 'approvals', 'scripts'].includes(S.tab)) {
       next.append(empty('No answer from fleetosd', 'Start it with fleetos daemon, or open the URL fleetos console --web printed.'));
     } else {
-      ({ workers: renderWorkers, schedules: renderSchedules, approvals: renderApprovals, events: renderEvents, hosts: renderHosts, stats: renderStats })[S.tab](next);
+      ({ workers: renderWorkers, schedules: renderSchedules, approvals: renderApprovals, events: renderEvents, hosts: renderHosts, stats: renderStats, scripts: renderScripts })[S.tab](next);
     }
   });
   // Events follow the newest lines unless scrolled back to read.
@@ -586,6 +590,79 @@ function renderSchedules(body) {
       pill(cls, label),
       next ? h('span', { class: 'age' }, `next ${relative(next)}`) : null));
   })));
+}
+
+// --- Scripts (DESIGN.md 16.34) ----------------------------------------------------------------
+
+const SCRIPT_STATE = { running: ['working', '● running'], done: ['done', '✓ done'], failed: ['failed', '✕ failed'], cancelled: ['scheduleoff', '○ cancelled'], interrupted: ['failed', '✕ interrupted'] };
+const SCRIPTS = {};
+const READING_SCRIPT = new Map();
+
+function renderScripts(body) {
+  const runs = S.fleet.scripts || [];
+  body.append(h('div', { class: 'toolbar' },
+    h('span', { class: 'toolbar-note' }, 'A script is a plan an agent sent as one program: it calls fleetos and returns only what it needs.')));
+  if (!runs.length) {
+    body.append(empty('No scripts yet', 'An agent runs one with fleetos_run; you, with fleetos run-script <file>.'));
+    return;
+  }
+  body.append(h('div', { class: 'list' }, runs.map((r) => {
+    const [cls, label] = SCRIPT_STATE[r.state] || ['', r.state];
+    return h('div', {
+      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'scripts' && S.open[1] === r.run),
+      onclick: clicked(() => { openItem('scripts', r.run); loadScript(r.run); }),
+      onkeydown: (ev) => { if (ev.key === 'Enter') { openItem('scripts', r.run); loadScript(r.run); } },
+    },
+    h('div', { class: 'row-main' },
+      h('div', { class: 'row-top' }, h('span', { class: 'row-name' }, r.caller), h('span', { class: 'chip' }, `${r.calls} calls`)),
+      h('div', { class: 'row-title' }, h('code', {}, r.code_head || '')),
+      h('div', { class: 'meta' }, h('span', { class: 'note' }, r.error || ''))),
+    h('div', { class: 'row-side' }, pill(cls, label), h('span', { class: 'age' }, relative(r.created_at))));
+  })));
+}
+
+// Read a run with its code and steps; `again` reads it anew. Reads of one run never overlap.
+async function loadScript(run, again) {
+  if (SCRIPTS[run] && !again) return;
+  if (READING_SCRIPT.has(run)) {
+    READING_SCRIPT.set(run, true);
+    return;
+  }
+  READING_SCRIPT.set(run, false);
+  if (!SCRIPTS[run]) SCRIPTS[run] = { loading: true };
+  try {
+    SCRIPTS[run] = await api(`/api/script?${new URLSearchParams({ id: run })}`);
+  } catch (e) {
+    if (!SCRIPTS[run] || SCRIPTS[run].loading) SCRIPTS[run] = { unread: e.message };
+  }
+  const more = READING_SCRIPT.get(run);
+  READING_SCRIPT.delete(run);
+  if (S.open?.[0] === 'scripts' && S.open[1] === run) renderDrawer();
+  if (more) loadScript(run, true);
+}
+
+function scriptDrawer(r) {
+  const [cls, label] = SCRIPT_STATE[r.state] || ['', r.state];
+  const d = SCRIPTS[r.run] || { loading: true };
+  const body = [h('div', { class: 'drawer-title' }, `Script by ${r.caller}`),
+    h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, `${r.calls} calls · ${r.cpu_ms} ms CPU`))];
+  if (d.unread) body.push(h('p', { class: 'section-text' }, `Could not read it: ${d.unread}`));
+  if (d.loading) body.push(h('p', { class: 'section-text dim' }, 'Reading...'));
+  if (d.code !== undefined) {
+    body.push(section('Code', h('pre', { class: 'run-text' }, d.code)));
+    body.push(section('Steps', d.steps && d.steps.length
+      ? h('div', { class: 'feed run-feed' }, d.steps.map((s) => feedLine([
+        [`  ${s.kind.padEnd(5)} `, s.kind === 'end' ? (d.state === 'done' ? 'green' : 'red') : 'dim'], [s.text, '']])))
+      : h('p', { class: 'section-text dim' }, 'Nothing yet.')));
+    if (d.error) body.push(section('Error', h('pre', { class: 'run-text' }, d.error)));
+    if (d.result !== undefined && d.result !== null) body.push(section('Returned', h('pre', { class: 'run-text' }, JSON.stringify(d.result, null, 2))));
+  }
+  if (r.state === 'running') {
+    body.push(section('Actions', h('div', { class: 'actions' },
+      armedBtn(`cancel:${r.run}`, 'Cancel', () => call('cancel', { task: r.run }, 'Cancelled the script; its workers keep running.')))));
+  }
+  body.push(h('div', { class: 'work-ref' }, h('code', {}, `fleetos scripts ${r.run}`)));
+  return { status: pill(cls, label), body };
 }
 
 function renderApprovals(body) {
@@ -687,12 +764,13 @@ function renderDrawer() {
   const [tab, key] = S.open || [];
   const item = !f || tab !== S.tab ? null
     : tab === 'workers' ? f.rows.find((r) => !r.root && r.name === key)
-      : tab === 'schedules' ? f.schedules.find((s) => s.name === key) : null;
+      : tab === 'schedules' ? f.schedules.find((s) => s.name === key)
+        : tab === 'scripts' ? (f.scripts || []).find((r) => r.run === key) : null;
   if (!item) {
     drawer.hidden = true;
     return;
   }
-  const content = tab === 'workers' ? workerDrawer(item) : scheduleDrawer(item);
+  const content = tab === 'workers' ? workerDrawer(item) : tab === 'scripts' ? scriptDrawer(item) : scheduleDrawer(item);
   // Another item starts at its top; the same one keeps where it was read to.
   const shown = `${tab}:${key}`;
   const again = drawer.dataset.shown === shown;
@@ -858,7 +936,12 @@ function scheduleDrawer(s) {
   }
   body.push(
     section('Why', h('p', { class: 'section-text' }, s.why)),
-    s.what.run
+    s.what.script
+      ? section('What', fields([
+        ['Script', h('pre', { class: 'run-text' }, s.what.script)],
+        ['Directory', h('code', {}, s.what.cwd)],
+      ]))
+      : s.what.run
       ? section('What', fields([
         ['Command', h('code', {}, s.what.run)],
         ['Directory', h('code', {}, s.what.cwd)],
@@ -874,7 +957,7 @@ function scheduleDrawer(s) {
     section('How', fields([
       ['Each run', s.how.spawns],
       ['Permissions', s.what.run && !s.what.on_fail ? null : s.how.permissions],
-      ['Check', s.what.run ? null : s.how.check ? h('code', {}, s.how.check) : 'none'],
+      ['Check', s.what.run || s.what.script ? null : s.how.check ? h('code', {}, s.how.check) : 'none'],
       ['Approvals', 'never waits: a request its permissions do not allow is denied, and you are told'],
     ])),
     section('When', fields([

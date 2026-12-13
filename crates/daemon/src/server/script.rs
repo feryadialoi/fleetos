@@ -199,7 +199,8 @@ fn run_js(code: &str, tx: mpsc::UnboundedSender<HostCall>, stop: watch::Receiver
             Ok(c) => c,
             Err(e) => return failed(format!("could not start QuickJS: {e}")),
         };
-        let program = format!("{}\n(async () => {{\n{code}\n}})().then(v => v === undefined ? \"null\" : JSON.stringify(v))", prelude());
+        // The wrapper opens on the script's first line, so an error's line is the script's own.
+        let program = format!("(async () => {{ {code}\n}})().then(v => v === undefined ? \"null\" : JSON.stringify(v))");
         let js = ctx.async_with(async |ctx| {
             let call_tx = tx.clone();
             let call = Function::new(ctx.clone(), move |name: String, args: String| {
@@ -227,6 +228,7 @@ fn run_js(code: &str, tx: mpsc::UnboundedSender<HostCall>, stop: watch::Receiver
             .map_err(|e| e.to_string())?;
             ctx.globals().set("__call", call).catch(&ctx).map_err(|e| e.to_string())?;
             ctx.globals().set("__log", log).catch(&ctx).map_err(|e| e.to_string())?;
+            ctx.eval::<(), _>(prelude()).catch(&ctx).map_err(|e| e.to_string())?;
             let promise: Promise = ctx.eval(program).catch(&ctx).map_err(|e| e.to_string())?;
             let out: String = promise.into_future().await.catch(&ctx).map_err(|e| e.to_string())?;
             Ok::<String, String>(out)
@@ -321,7 +323,12 @@ impl Daemon {
             self.store()
                 .add_script(&id, caller, code, OffsetDateTime::now_utc())
                 .map_err(store_err)?;
+            let schedule = scheduled.as_ref().map(|s| s.schedule.clone());
             live.insert(id.clone(), LiveRun { caller: caller.to_owned(), stop, scheduled });
+            drop(live);
+            // An event, so the consoles and `fleetos events` see it (DESIGN.md 16.34).
+            let head = cut(code.trim().lines().next().unwrap_or(""), 80);
+            self.script_event(&id, "script_started", json!({ "run": id, "caller": caller, "code_head": head, "schedule": schedule }));
         }
         self.note_activity();
         self.clone().start_script(id.clone(), caller.to_owned(), code.to_owned(), limits, stopped);
@@ -476,12 +483,21 @@ impl Daemon {
         }
     }
 
-    fn script_step(&self, id: &str, kind: &str, text: &str) {
+    fn script_step(self: &Arc<Self>, id: &str, kind: &str, text: &str) {
         let text = cut(text, MAX_STEP_CHARS * 2);
         if let Err(e) = self.store().add_script_step(id, kind, &text, OffsetDateTime::now_utc()) {
             eprintln!("fleetosd: could not record a step of script {id}: {e}");
         }
+        // Wakes a console that shows this run; `script_ended` says the end.
+        if kind != "end" {
+            self.script_event(id, "script_step", json!({ "run": id, "step": kind }));
+        }
         self.notify.notify_waiters();
+    }
+
+    /// An event of a run, under the name `script`, its task the run id.
+    fn script_event(self: &Arc<Self>, id: &str, kind: &str, data: Value) {
+        self.event_of(Uuid::parse_str(id).ok(), "script", None, kind, data);
     }
 
     /// Stop a running script from outside its JavaScript; the first reason given stands.
@@ -498,34 +514,37 @@ impl Daemon {
     }
 
     fn end_script(self: &Arc<Self>, id: &str, caller: &str, o: Outcome, calls: u32) {
-        let now = OffsetDateTime::now_utc();
-        let ended = self
-            .store()
-            .end_script(id, o.state, o.result.as_deref(), o.error.as_deref(), calls, o.cpu_ms, now);
-        if let Err(e) = ended {
-            eprintln!("fleetosd: could not record the end of script {id}: {e}");
-        }
-        self.script_step(id, "end", &match (&o.result, &o.error) {
-            (_, Some(e)) => format!("{}: {e}", o.state),
-            (Some(r), None) => format!("{}: {r}", o.state),
-            (None, None) => o.state.to_owned(),
-        });
+        let said = match (&o.result, &o.error) {
+            (_, Some(e)) => e.clone(),
+            (Some(r), None) => r.clone(),
+            (None, None) => String::new(),
+        };
+        // Its effects first, the run's end last: whoever sees the run ended sees them too.
         let scheduled = self.scripts.lock().remove(id).and_then(|r| r.scheduled);
-        if let Some(s) = scheduled {
+        if let Some(s) = &scheduled {
             for w in &s.workers {
                 let _ = self.kill_worker(super::control::KillParams::by_human(w));
             }
-            let said = match (&o.result, &o.error) {
-                (_, Some(e)) => e.clone(),
-                (Some(r), None) => r.clone(),
-                (None, None) => String::new(),
-            };
             self.scheduled_script_ended(&s.schedule, s.id, o.state, &cut(&said, MAX_STEP_CHARS * 5));
-            self.notify.notify_waiters();
-            self.activity_ended();
-            return;
         }
-        self.tell_script_end(id, caller, o.state, o.result.as_deref(), o.error.as_deref());
+        let ended = self.store().end_script(
+            id,
+            o.state,
+            o.result.as_deref(),
+            o.error.as_deref(),
+            calls,
+            o.cpu_ms,
+            OffsetDateTime::now_utc(),
+        );
+        if let Err(e) = ended {
+            eprintln!("fleetosd: could not record the end of script {id}: {e}");
+        }
+        let step = if said.is_empty() { o.state.to_owned() } else { format!("{}: {said}", o.state) };
+        self.script_step(id, "end", &step);
+        self.script_event(id, "script_ended", json!({ "run": id, "caller": caller, "state": o.state, "text": cut(&said, 200) }));
+        if scheduled.is_none() {
+            self.tell_script_end(id, caller, o.state, o.result.as_deref(), o.error.as_deref());
+        }
         self.notify.notify_waiters();
         self.activity_ended();
     }

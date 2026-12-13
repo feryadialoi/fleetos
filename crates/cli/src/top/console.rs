@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use super::view::{self, Activity, Fleet, Row};
 use crate::events;
 
-/// The parts of FleetOS, one tab each, picked with 1 to 6 or Tab.
+/// The parts of FleetOS, one tab each, picked with 1 to 7 or Tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Workers,
@@ -17,15 +17,17 @@ pub enum Tab {
     Events,
     Hosts,
     Stats,
+    Scripts,
 }
 
-pub const TABS: [Tab; 6] = [
+pub const TABS: [Tab; 7] = [
     Tab::Workers,
     Tab::Schedules,
     Tab::Approvals,
     Tab::Events,
     Tab::Hosts,
     Tab::Stats,
+    Tab::Scripts,
 ];
 
 impl Tab {
@@ -37,6 +39,7 @@ impl Tab {
             Tab::Events => "Events",
             Tab::Hosts => "Hosts",
             Tab::Stats => "Stats",
+            Tab::Scripts => "Scripts",
         }
     }
 
@@ -50,6 +53,7 @@ impl Tab {
             Tab::Approvals => "a allow · A allow for this task · d deny · D deny+note",
             Tab::Events => "↑↓ scroll · G newest",
             Tab::Hosts | Tab::Stats => "",
+            Tab::Scripts => "enter its steps · c cancel",
         }
     }
 
@@ -490,6 +494,7 @@ pub fn tab_bar(tab: Tab, fleet: Option<&Fleet>) -> String {
                 .iter()
                 .filter(|s| s["state"] == "proposed")
                 .count(),
+            Tab::Scripts => f.scripts.iter().filter(|s| s["state"] == "running").count(),
             _ => 0,
         }
     };
@@ -554,6 +559,86 @@ pub fn schedule_lines(
                 .lines()
                 .map(|l| view::fit(l, width)),
         );
+    }
+    out
+}
+
+/// The Scripts tab (DESIGN.md 16.34): one line a run, newest first, with when, how it went,
+/// whose it is, its calls and its first line.
+pub fn script_lines(fleet: &Fleet, selected: Option<&str>, zone: time::UtcOffset, width: usize) -> Vec<String> {
+    if fleet.scripts.is_empty() {
+        return vec!["no scripts yet: an agent runs one with fleetos_run, you with fleetos run-script <file>".into()];
+    }
+    fleet
+        .scripts
+        .iter()
+        .map(|r| {
+            let id = r["run"].as_str().unwrap_or("");
+            let when = r["created_at"]
+                .as_str()
+                .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+                .map(|t| {
+                    let t = t.to_offset(zone);
+                    format!("{:02}:{:02}", t.hour(), t.minute())
+                })
+                .unwrap_or_else(|| "--:--".into());
+            let line = format!(
+                "{when}  {:<11} {:<22} {:>3} calls  {}",
+                r["state"].as_str().unwrap_or("?"),
+                r["caller"].as_str().unwrap_or("?"),
+                r["calls"].as_u64().unwrap_or(0),
+                r["code_head"].as_str().unwrap_or(""),
+            );
+            let line = view::fit(&line, width.saturating_sub(2));
+            if Some(id) == selected {
+                format!("\x1b[7m› {line}\x1b[0m")
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect()
+}
+
+/// One run full screen: its state, code, every step and what it returned.
+pub fn script_view(run: &Value, width: usize) -> Vec<String> {
+    let mut out = vec![
+        view::fit(
+            &format!(
+                "script {} · {} · by {} · {} calls · {} ms CPU",
+                run["run"].as_str().unwrap_or("?"),
+                run["state"].as_str().unwrap_or("?"),
+                run["caller"].as_str().unwrap_or("?"),
+                run["calls"].as_u64().unwrap_or(0),
+                run["cpu_ms"].as_u64().unwrap_or(0)
+            ),
+            width,
+        ),
+        String::new(),
+        "CODE".into(),
+    ];
+    for l in run["code"].as_str().unwrap_or("").lines() {
+        out.push(view::fit(&format!("  {l}"), width));
+    }
+    out.push(String::new());
+    out.push("STEPS".into());
+    for step in run["steps"].as_array().into_iter().flatten() {
+        let kind = step["kind"].as_str().unwrap_or("");
+        let text = step["text"].as_str().unwrap_or("");
+        out.push(view::fit(&format!("  {kind:<4}  {text}"), width));
+    }
+    if let Some(e) = run["error"].as_str() {
+        out.push(String::new());
+        out.push("ERROR".into());
+        for l in e.lines() {
+            out.push(view::fit(&format!("  {l}"), width));
+        }
+    }
+    if let Some(r) = run.get("result").filter(|r| !r.is_null()) {
+        out.push(String::new());
+        out.push("RETURNED".into());
+        for l in serde_json::to_string_pretty(r).unwrap_or_default().lines() {
+            out.push(view::fit(&format!("  {l}"), width));
+        }
     }
     out
 }
@@ -795,6 +880,7 @@ mod tests {
         assert!(bar.contains(" 2 Schedules (1) "), "{bar}");
         assert!(bar.contains(" 3 Approvals (2) "), "{bar}");
         assert_eq!(Tab::by_digit('4'), Some(Tab::Events));
-        assert_eq!(Tab::Stats.step(1), Tab::Workers);
+        assert_eq!(Tab::Stats.step(1), Tab::Scripts);
+        assert_eq!(Tab::Scripts.step(1), Tab::Workers);
     }
 }
