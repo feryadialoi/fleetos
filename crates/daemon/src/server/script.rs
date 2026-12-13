@@ -48,6 +48,18 @@ pub(super) struct ScriptState {
 struct LiveRun {
     caller: String,
     stop: watch::Sender<Stop>,
+    /// The schedule run this script is (DESIGN.md 16.30): nobody attends it.
+    scheduled: Option<Scheduled>,
+}
+
+#[derive(Clone)]
+struct Scheduled {
+    schedule: String,
+    id: i64,
+    /// What its workers run with: the schedule's permissions.
+    permissions: String,
+    /// The workers it spawned: denied every approval, stopped when it ends.
+    workers: Vec<String>,
 }
 
 impl ScriptState {
@@ -58,6 +70,14 @@ impl ScriptState {
     /// Whether any script is running: the daemon stays up for it.
     pub(super) fn any(&self) -> bool {
         !self.lock().is_empty()
+    }
+
+    /// The schedule whose scripted run spawned `worker`, if one did.
+    pub(super) fn scheduled_run_of(&self, worker: &str) -> Option<String> {
+        self.lock().values().find_map(|r| {
+            let s = r.scheduled.as_ref()?;
+            s.workers.iter().any(|w| w == worker).then(|| s.schedule.clone())
+        })
     }
 }
 
@@ -269,32 +289,43 @@ impl Daemon {
             return Err(RpcError::app("no_code", "the script is empty".to_owned()));
         }
         self.actor(&p.caller)?;
+        let id = self.begin_script(&p.caller, &p.code, None)?;
+        if p.wait_s > 0 {
+            self.until_script_ends(&id, p.wait_s).await;
+        }
+        self.script_view(&id, false)
+    }
+
+    /// A schedule's run of a script, as the human (DESIGN.md 16.34). Returns the run id.
+    pub(super) fn start_scheduled_script(self: &Arc<Self>, schedule: &str, id: i64, code: &str, permissions: String) -> Result<String, RpcError> {
+        let scheduled = Scheduled { schedule: schedule.to_owned(), id, permissions, workers: Vec::new() };
+        self.begin_script(HUMAN, code, Some(scheduled))
+    }
+
+    fn begin_script(self: &Arc<Self>, caller: &str, code: &str, scheduled: Option<Scheduled>) -> Result<String, RpcError> {
         let limits = self.live.get().limits;
         let id = Uuid::now_v7().to_string();
         let (stop, stopped) = watch::channel(None);
         {
             let mut live = self.scripts.lock();
-            let mine = live.values().filter(|r| r.caller == p.caller).count();
-            if mine >= usize::from(limits.script_runs) {
+            let mine = live.values().filter(|r| r.caller == caller && r.scheduled.is_none()).count();
+            if scheduled.is_none() && mine >= usize::from(limits.script_runs) {
                 return Err(RpcError::app(
                     "script_limit",
                     format!(
-                        "{} has {mine} scripts running, and script_runs is {}; wait for one or cancel it",
-                        p.caller, limits.script_runs
+                        "{caller} has {mine} scripts running, and script_runs is {}; wait for one or cancel it",
+                        limits.script_runs
                     ),
                 ));
             }
             self.store()
-                .add_script(&id, &p.caller, &p.code, OffsetDateTime::now_utc())
+                .add_script(&id, caller, code, OffsetDateTime::now_utc())
                 .map_err(store_err)?;
-            live.insert(id.clone(), LiveRun { caller: p.caller.clone(), stop });
+            live.insert(id.clone(), LiveRun { caller: caller.to_owned(), stop, scheduled });
         }
         self.note_activity();
-        self.clone().start_script(id.clone(), p.caller, p.code, limits, stopped);
-        if p.wait_s > 0 {
-            self.until_script_ends(&id, p.wait_s).await;
-        }
-        self.script_view(&id, false)
+        self.clone().start_script(id.clone(), caller.to_owned(), code.to_owned(), limits, stopped);
+        Ok(id)
     }
 
     fn start_script(self: Arc<Self>, id: String, caller: String, code: String, limits: Limits, stopped: watch::Receiver<Stop>) {
@@ -383,14 +414,33 @@ impl Daemon {
         } else if !SCRIPT_TOOLS.contains(&name) {
             Err(format!("fleetos.{name} is not available in a script"))
         } else {
+            let scheduled = self.scripts.lock().get(id).and_then(|r| r.scheduled.clone());
             match tools::request_of(name, args, 0) {
                 Ok(req) => {
                     let mut params = req.params;
                     if req.as_caller {
                         params["as"] = json!(caller);
                     }
-                    let req = Request { id: Value::Null, method: req.method.to_owned(), params };
-                    Box::pin(self.dispatch(req, &mut None)).await.map_err(|e| refusal_text(&e))
+                    // A scheduled run's worker is headless (its TUI could wait on a dialog
+                    // nobody sees) and runs with the schedule's permissions (DESIGN.md 16.30).
+                    if let Some(s) = scheduled.as_ref().filter(|_| req.method == "spawn") {
+                        params["interactive"] = json!(false);
+                        if params.get("permissions").is_none_or(Value::is_null) {
+                            params["permissions"] = json!(s.permissions);
+                        }
+                    }
+                    let method = req.method;
+                    let req = Request { id: Value::Null, method: method.to_owned(), params };
+                    let answer = Box::pin(self.dispatch(req, &mut None)).await.map_err(|e| refusal_text(&e));
+                    if method == "spawn"
+                        && let Ok(v) = &answer
+                        && let Some(worker) = v["name"].as_str()
+                        && let Some(run) = self.scripts.lock().get_mut(id)
+                        && let Some(s) = run.scheduled.as_mut()
+                    {
+                        s.workers.push(worker.to_owned());
+                    }
+                    answer
                 }
                 Err(e) => Err(e),
             }
@@ -460,7 +510,21 @@ impl Daemon {
             (Some(r), None) => format!("{}: {r}", o.state),
             (None, None) => o.state.to_owned(),
         });
-        self.scripts.lock().remove(id);
+        let scheduled = self.scripts.lock().remove(id).and_then(|r| r.scheduled);
+        if let Some(s) = scheduled {
+            for w in &s.workers {
+                let _ = self.kill_worker(super::control::KillParams::by_human(w));
+            }
+            let said = match (&o.result, &o.error) {
+                (_, Some(e)) => e.clone(),
+                (Some(r), None) => r.clone(),
+                (None, None) => String::new(),
+            };
+            self.scheduled_script_ended(&s.schedule, s.id, o.state, &cut(&said, MAX_STEP_CHARS * 5));
+            self.notify.notify_waiters();
+            self.activity_ended();
+            return;
+        }
         self.tell_script_end(id, caller, o.state, o.result.as_deref(), o.error.as_deref());
         self.notify.notify_waiters();
         self.activity_ended();
@@ -683,6 +747,21 @@ mod tests {
         let (_stop, stopped) = watch::channel(None);
         let o = run_js("return 'x'.repeat(200000)", tx, stopped, Duration::from_secs(5));
         assert!(o.error.unwrap_or_default().contains("over the"), "a big return value fails");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_script_records_its_run_and_output() {
+        let home = tempfile::tempdir().expect("ok");
+        let d = daemon(home.path());
+        let now = OffsetDateTime::now_utc();
+        for (code, outcome, output) in [("return { ok: 5 }", "done", r#"{"ok":5}"#), ("throw new Error('red')", "failed", "Error: red")] {
+            let id = d.store().add_run("nightly", now, Some(now), "running", None).expect("ok");
+            let run = d.start_scheduled_script("nightly", id, code, "worktree".into()).expect("started");
+            d.until_script_ends(&run, 10).await;
+            let r = d.store().runs("nightly", 1).expect("ok").remove(0);
+            assert_eq!(r.outcome, outcome);
+            assert!(r.output.as_deref().is_some_and(|o| o.starts_with(output)), "{r:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

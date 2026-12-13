@@ -2184,7 +2184,11 @@ impl Daemon {
                 }
                 // A scheduled run has nobody to answer: deny now rather than wait, so the run
                 // ends and later due times are not skipped behind it (DESIGN.md section 16.30).
-                if let Some(schedule) = self.schedules.run_of(name) {
+                let unattended = self
+                    .schedules
+                    .run_of(name)
+                    .or_else(|| self.scripts.scheduled_run_of(name));
+                if let Some(schedule) = unattended {
                     if let Some(w) = self.workers().get(name) {
                         let _ = w.commands.send(Command::Answer {
                             request,

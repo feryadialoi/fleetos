@@ -391,7 +391,7 @@ fn a_command_schedule_runs_no_agent_and_an_agent_only_when_it_fails() {
 
     let refused = d.refused(json!({ "as": "human", "op": "add", "name": "z", "cron": "@daily",
         "cwd": d.cwd, "why": "w" }));
-    assert!(refused.contains("prompt or run"), "{refused}");
+    assert!(refused.contains("prompt, run or script"), "{refused}");
 }
 
 /// Nobody answers a scheduled run: a request its permissions do not allow is denied at once,

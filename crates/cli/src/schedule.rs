@@ -31,7 +31,7 @@ pub enum ScheduleCmd {
         #[arg(long)]
         kind: Option<AgentKind>,
         /// The task each run's agent gets.
-        #[arg(long, required_unless_present = "run", conflicts_with = "run")]
+        #[arg(long, required_unless_present_any = ["run", "script"], conflicts_with_all = ["run", "script"])]
         prompt: Option<String>,
         /// A shell command each run runs in --cwd instead of an agent: its pass or fail and
         /// output are kept, and it spends no tokens.
@@ -41,6 +41,10 @@ pub enum ScheduleCmd {
         /// command printed.
         #[arg(long, requires = "run")]
         on_fail: Option<String>,
+        /// A file with a script each run runs as you (DESIGN.md 16.34): it spawns what it
+        /// needs, its workers are headless and denied every approval, and stop when it ends.
+        #[arg(long, conflicts_with = "run")]
+        script: Option<String>,
         /// Where its workers run; this directory without it.
         #[arg(long)]
         cwd: Option<String>,
@@ -105,6 +109,7 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             prompt,
             run,
             on_fail,
+            script,
             cwd,
             tier,
             model,
@@ -112,6 +117,14 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             permissions,
             mcp,
         } => {
+            let script = match script.map(|f| std::fs::read_to_string(&f).map_err(|e| format!("cannot read {f}: {e}"))) {
+                Some(Err(e)) => {
+                    eprintln!("fleetos: {e}");
+                    return ExitCode::FAILURE;
+                }
+                Some(Ok(code)) => Some(code),
+                None => None,
+            };
             let cwd = cwd.or_else(|| {
                 std::env::current_dir()
                     .ok()
@@ -120,7 +133,7 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
             (
                 json!({ "as": caller, "op": "add", "name": name, "cron": cron, "why": why,
                         "kind": kind, "prompt": prompt, "run": run, "on_fail": on_fail,
-                        "cwd": cwd, "tier": tier,
+                        "script": script, "cwd": cwd, "tier": tier,
                         "model": model, "check": check, "permissions": permissions,
                         "mcp": mcp }),
                 None,
@@ -238,35 +251,41 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
         _ => cwd.to_owned(),
     };
     let how = &v["how"];
-    match what["run"].as_str() {
-        Some(command) => {
-            out.push_str(&format!("  what   runs `{command}` in {cwd}, no agent\n"));
-            match what["on_fail"].as_str() {
-                Some(p) => out.push_str(&format!(
-                    "  how    pass or fail and output kept · when it fails, {}{model} gets {p:?} (worker {}, permissions {})\n",
+    if let Some(code) = what["script"].as_str() {
+        let head = code.trim().lines().next().unwrap_or_default();
+        out.push_str(&format!("  what   runs a script in {cwd} as you: {head}\n"));
+        out.push_str(&format!("  how    {}\n", s(&how["spawns"])));
+    } else {
+        match what["run"].as_str() {
+            Some(command) => {
+                out.push_str(&format!("  what   runs `{command}` in {cwd}, no agent\n"));
+                match what["on_fail"].as_str() {
+                    Some(p) => out.push_str(&format!(
+                        "  how    pass or fail and output kept · when it fails, {}{model} gets {p:?} (worker {}, permissions {})\n",
+                        s(&what["kind"]),
+                        s(&how["worker_name"]),
+                        s(&how["permissions"])
+                    )),
+                    None => out.push_str("  how    pass or fail and output kept · no tokens\n"),
+                }
+            }
+            None => {
+                out.push_str(&format!(
+                    "  what   {}{model} in {cwd}: {:?}\n",
                     s(&what["kind"]),
+                    s(&what["prompt"])
+                ));
+                let check = match how["check"].as_str() {
+                    Some(c) => format!("check: {c}"),
+                    None => "no check".to_owned(),
+                };
+                out.push_str(&format!(
+                    "  how    a new worker each run ({}), ended when its task ends · permissions {} · {check} · never waits: what they do not allow is denied\n",
                     s(&how["worker_name"]),
                     s(&how["permissions"])
-                )),
-                None => out.push_str("  how    pass or fail and output kept · no tokens\n"),
+                ));
+                out.push_str(&format!("  mcp    {}\n", s(&how["mcp"])));
             }
-        }
-        None => {
-            out.push_str(&format!(
-                "  what   {}{model} in {cwd}: {:?}\n",
-                s(&what["kind"]),
-                s(&what["prompt"])
-            ));
-            let check = match how["check"].as_str() {
-                Some(c) => format!("check: {c}"),
-                None => "no check".to_owned(),
-            };
-            out.push_str(&format!(
-                "  how    a new worker each run ({}), ended when its task ends · permissions {} · {check} · never waits: what they do not allow is denied\n",
-                s(&how["worker_name"]),
-                s(&how["permissions"])
-            ));
-            out.push_str(&format!("  mcp    {}\n", s(&how["mcp"])));
         }
     }
     let when = &v["when"];

@@ -97,6 +97,8 @@ pub(super) struct ScheduleParams {
     /// fails.
     run: Option<String>,
     on_fail: Option<String>,
+    /// A script a run runs as the human (DESIGN.md 16.34), instead of an agent or a command.
+    script: Option<String>,
     check: Option<String>,
     permissions: Option<String>,
     /// `"all"`: a run's worker starts every MCP server of the user's own session, claude.ai
@@ -198,18 +200,33 @@ impl Daemon {
                 .map(str::to_owned)
         };
         let (run, on_fail, prompt) = (clean(&p.run), clean(&p.on_fail), clean(&p.prompt));
-        match (&run, &prompt) {
-            (None, None) => {
+        let script = clean(&p.script);
+        match [run.is_some(), prompt.is_some(), script.is_some()].iter().filter(|x| **x).count() {
+            0 => {
                 return Err(RpcError::invalid_params(
-                    "prompt or run is required: what an agent does, or a command to run",
+                    "prompt, run or script is required: what an agent does, a command to run, or a script",
                 ));
             }
-            (Some(_), Some(_)) => {
+            1 => {}
+            _ if run.is_some() && prompt.is_some() => {
                 return Err(RpcError::invalid_params(
                     "prompt or run, not both: give the agent's prompt as on_fail to run it when the command fails",
                 ));
             }
-            _ => {}
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "one of prompt, run or script: a script spawns the agents it needs itself",
+                ));
+            }
+        }
+        if let Some(code) = &script
+            && code.len() > super::script::MAX_CODE_BYTES
+        {
+            return Err(RpcError::invalid_params(format!(
+                "the script is {} bytes, over the {} a script may have",
+                code.len(),
+                super::script::MAX_CODE_BYTES
+            )));
         }
         if on_fail.is_some() && run.is_none() {
             return Err(RpcError::invalid_params("on_fail goes with run"));
@@ -249,7 +266,7 @@ impl Daemon {
         }
         let spec = json!({
             "kind": kind, "cwd": cwd, "tier": p.tier, "model": p.model, "prompt": prompt,
-            "run": run, "on_fail": on_fail,
+            "run": run, "on_fail": on_fail, "script": script,
             "check": p.check.as_deref().map(str::trim).filter(|c| !c.is_empty()),
             "permissions": p.permissions,
             "mcp": mcp_choice(p.mcp.as_deref())?,
@@ -458,10 +475,12 @@ impl Daemon {
             "what": {
                 "kind": spec["kind"], "tier": spec["tier"], "model": model,
                 "cwd": spec["cwd"], "prompt": spec["prompt"],
-                "run": spec["run"], "on_fail": spec["on_fail"],
+                "run": spec["run"], "on_fail": spec["on_fail"], "script": spec["script"],
             },
             "how": {
-                "spawns": if spec["run"].is_string() {
+                "spawns": if spec["script"].is_string() {
+                    "the script runs as you; the workers it spawns are headless, are denied every approval, and are stopped when it ends"
+                } else if spec["run"].is_string() {
                     if spec["on_fail"].is_string() {
                         "no agent: the command runs; a new worker only when it fails"
                     } else {
@@ -617,9 +636,12 @@ impl Daemon {
             .find(|(_, (name, _))| *name == s.name)
             .map(|(worker, _)| worker.clone());
         if let Some(worker) = going {
-            let why = match worker.strip_prefix("command:") {
-                Some(_) => "the last run's command was still going".to_owned(),
-                None => format!("the last run, on {worker}, was still going"),
+            let why = if worker.starts_with("command:") {
+                "the last run's command was still going".to_owned()
+            } else if worker.starts_with("script:") {
+                "the last run's script was still going".to_owned()
+            } else {
+                format!("the last run, on {worker}, was still going")
             };
             let id = self
                 .store()
@@ -644,8 +666,43 @@ impl Daemon {
             tokio::spawn(async move { d.command_run(s, id, due, command).await });
             return shown;
         }
+        if let Some(code) = s.spec["script"].as_str().filter(|c| !c.trim().is_empty()) {
+            self.schedules
+                .running()
+                .insert(script_key(&s.name), (s.name.clone(), id));
+            let permissions = self.run_permissions(&s.spec);
+            return match self.start_scheduled_script(&s.name, id, code, permissions) {
+                Ok(run) => {
+                    let _ = self.store().set_run(id, "running", None, Some(&run), None);
+                    json!({ "id": id, "outcome": "running", "script": run, "note": note })
+                }
+                Err(e) => {
+                    self.schedules.running().remove(&script_key(&s.name));
+                    self.run_failed(id, None, &format!("could not start the script: {}", e.message))
+                }
+            };
+        }
         let prompt = s.spec["prompt"].as_str().unwrap_or_default().to_owned();
         self.start_agent(s, id, due, &prompt, note)
+    }
+
+    /// A scheduled script ended (DESIGN.md 16.34): record how, keep what it returned or why
+    /// it failed, and tell the human when it did not end done.
+    pub(super) fn scheduled_script_ended(&self, schedule: &str, id: i64, state: &str, said: &str) {
+        self.schedules.running().remove(&script_key(schedule));
+        let outcome = match state {
+            "done" | "cancelled" => state,
+            _ => "failed",
+        };
+        if let Err(e) = self.store().set_run_output(id, said) {
+            eprintln!("fleetosd: could not keep the output of run {id}: {e}");
+        }
+        if let Err(e) = self.store().set_run(id, outcome, None, None, None) {
+            eprintln!("fleetosd: could not record the end of run {id}: {e}");
+        }
+        if outcome != "done" {
+            self.tell_human(schedule, outcome, said.lines().next().unwrap_or_default());
+        }
     }
 
     /// Spawn a worker for run `id` and give it `prompt` with the schedule's check.
@@ -869,6 +926,11 @@ impl Daemon {
 /// The `running` key of a command run, which has no worker: never a worker's name.
 fn command_key(schedule: &str) -> String {
     format!("command:{schedule}")
+}
+
+/// The `running` key of a script run.
+fn script_key(schedule: &str) -> String {
+    format!("script:{schedule}")
 }
 
 /// A time as the CLI and MCP show it: RFC 3339 in the daemon's zone.
