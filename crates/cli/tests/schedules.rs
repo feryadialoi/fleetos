@@ -272,6 +272,32 @@ fn an_agents_schedule_waits_for_the_human() {
     assert!(no_why.contains("why is required"), "{no_why}");
 }
 
+/// An agent can propose a schedule that runs a script (DESIGN.md 16.34); it waits for the
+/// human as any agent's schedule does.
+#[test]
+fn an_agents_script_schedule_is_proposed_with_its_script() {
+    let d = Daemon::start();
+    let agent = d.call(
+        "spawn",
+        json!({ "as": "human", "kind": "pi", "cwd": d.cwd }),
+    )["name"]
+        .as_str()
+        .expect("a name")
+        .to_owned();
+    let proposed = d.call(
+        "schedule",
+        json!({ "as": agent, "op": "add", "name": "count workers", "cron": "@daily",
+        "why": "to see the fleet each morning", "cwd": d.cwd,
+        "script": "return (await fleetos.status({})).length" }),
+    );
+    assert_eq!(proposed["state"], "proposed");
+    assert_eq!(proposed["by"], agent);
+    assert_eq!(
+        proposed["what"]["script"],
+        "return (await fleetos.status({})).length"
+    );
+}
+
 #[test]
 fn due_times_passed_while_down_are_missed_and_the_latest_runs_late() {
     let d = Daemon::start();

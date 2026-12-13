@@ -647,6 +647,7 @@ fn tools() -> Value {
                 "why": text("Shown to your user"),
                 "kind": kind(),
                 "prompt": s(),
+                "script": s(),
                 "cwd": s(),
                 "tier": tier(""),
                 "check": s(),
