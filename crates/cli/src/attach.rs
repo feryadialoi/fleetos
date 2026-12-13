@@ -121,19 +121,21 @@ impl View {
                 out.extend(line);
             }
         }
-        let mut status = format!(" \u{25a3} {} \u{b7} Ctrl-] detach", self.worker);
+        // A thin rule with the name set into it, so it reads as the edge of the agent's screen.
+        let mut status = format!("\u{2500}\u{2500} \u{25a3} {} \u{b7} Ctrl-] detach", self.worker);
         if cut {
             status.push_str(&format!(
                 " \u{b7} its screen is {rows}x{cols}, sized by another viewer: type here to take it"
             ));
         }
+        status.push(' ');
         let status: String = status.chars().take(usize::from(self.cols)).collect();
         let pad = usize::from(self.cols).saturating_sub(status.chars().count());
         out.extend(
             format!(
                 "\x1b[{};1H\x1b[0m\x1b[2m{status}{}\x1b[0m",
                 self.rows,
-                " ".repeat(pad)
+                "\u{2500}".repeat(pad)
             )
             .as_bytes(),
         );
