@@ -380,6 +380,7 @@ async fn fleet(State(web): Shared, headers: HeaderMap) -> Response {
         "rows": workers,
         "schedules": schedules,
         "approvals": approvals,
+        "scripts": fleet.scripts,
         "unreachable": fleet.unreachable,
     }))
     .into_response()
@@ -453,6 +454,17 @@ async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>
             Json(crate::work::Work::from(&row, &events, web.zone).json()).into_response()
         }
         Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+/// One script run with its code and steps (DESIGN.md 16.34).
+async fn script(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true) {
+        return code.into_response();
+    }
+    match web.client.call("scripts", json!({ "run": q.id })).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -747,6 +759,7 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
         .route("/api/hosts", get(hosts))
         .route("/api/stats", get(stats))
         .route("/api/task", get(task))
+        .route("/api/script", get(script))
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))

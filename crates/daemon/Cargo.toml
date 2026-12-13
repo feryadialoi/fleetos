@@ -13,6 +13,9 @@ fleetos-store.workspace = true
 fleetos-workers.workspace = true
 fleetos-mesh.workspace = true
 regex = "1"
+# Scripts (DESIGN.md 16.34): QuickJS, as GateOS, with promises a tokio task resolves.
+rquickjs = { version = "0.15.0", features = ["futures"] }
+rustix = { version = "1", features = ["time", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

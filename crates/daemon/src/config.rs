@@ -18,6 +18,10 @@
 //! max_workers = 10               # live ones on this machine
 //! subtree_token_budget = 2000000 # tokens a day per root supervisor; unset by default: off
 //! budget_window = "day"          # or "total": all the tokens ever, which never resets
+//! script_cpu_ms = 10000          # DESIGN.md 16.34: a script's CPU time; awaiting workers is free
+//! script_calls = 200             # fleetos calls one script may make
+//! script_wall_s = 14400          # how long a script may run, waits included
+//! script_runs = 3                # scripts one caller may have running at once
 //!
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"

@@ -6,6 +6,7 @@ mod events;
 mod hook;
 mod run;
 mod schedule;
+mod script;
 mod stats;
 mod top;
 mod update;
@@ -33,7 +34,8 @@ const VERSION: &str = match option_env!("FLEETOS_VERSION") {
     long_about = "Messaging, orchestration and control mesh for coding agents.\n\n\
 `fleetos` alone opens the console, and starts fleetosd if it is not running.",
     after_help = "For agents and setup, also: daemon, mcp, hook, peers, hosts, pair, unpair, run, \
-log, remark, handover, adopt, screen, prune, bench, restart, config, kinds, parse. \
+log, remark, handover, adopt, screen, prune, bench, restart, config, kinds, parse, \
+run-script, scripts. \
 `fleetos help <command>` explains each.\n\n`fleetos` alone opens the console."
 )]
 struct Cli {
@@ -120,6 +122,29 @@ enum Cmd {
         /// The command: one shell line, or its words after --.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
+    },
+    /// Run a plan as one JavaScript program in fleetosd, as you (DESIGN.md 16.34): it calls
+    /// fleetos.spawn, dispatch, done(task), result... and returns a value. Prints each step.
+    #[command(hide = true)]
+    RunScript {
+        /// The script, or - for stdin: the body of an async function.
+        file: String,
+        /// Only start it, and print its run id.
+        #[arg(long)]
+        detach: bool,
+        /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Script runs, newest first, or one run's code and steps.
+    #[command(hide = true)]
+    Scripts {
+        run: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// Print recent messages, or one thread.
     #[command(hide = true)]
@@ -807,6 +832,10 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             }
             print(client.call("status", json!({ "host": host })).await)
         }
+        Cmd::RunScript { file, detach, json } => {
+            script::run(Client::new(paths), file, detach, json).await
+        }
+        Cmd::Scripts { run, limit, json } => script::list(Client::new(paths), run, limit, json).await,
         Cmd::Tasks { limit, host, json } => say(
             Client::new(paths)
                 .call("tasks", json!({ "limit": limit, "host": host }))

@@ -13,6 +13,7 @@ pub mod paths;
 pub mod rpc;
 pub mod server;
 pub mod summary;
+pub mod tools;
 
 pub use client::{Client, Presence, ensure_running};
 pub use config::Config;

@@ -243,123 +243,32 @@ async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value 
     }
 }
 
-fn str_arg(args: &Value, key: &str) -> Result<String, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("missing string argument `{key}`"))
-}
-
 async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, String> {
-    let r = match name {
-        "fleetos_whoami" => {
-            let me = state.name().await.map_err(|e| e.to_string())?;
-            return Ok(json!({ "name": me, "kind": state.cfg.kind, "project": state.cfg.project }));
-        }
-        "fleetos_peers" => {
-            state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
-            let p = json!({ "kind": args.get("kind"), "project": args.get("project"), "host": args.get("host") });
-            state.client.call("peers", p).await
-        }
-        "fleetos_send" | "fleetos_ask" => {
-            let kind = if name == "fleetos_ask" { "ask" } else { "tell" };
-            // A follow-up ask names its thread and may leave `to` out.
-            // Several targets come as a list or as one comma-separated string: a schema of
-            // one type is what every client takes.
-            let to = match args.get("to") {
-                None if kind == "ask" && args.get("thread").is_some() => Value::Null,
-                Some(Value::Array(list)) => json!(list),
-                _ => {
-                    let to = str_arg(&args, "to")?;
-                    let many: Vec<&str> = to.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
-                    if many.len() > 1 { json!(many) } else { json!(to) }
-                }
+    if name == "fleetos_whoami" {
+        let me = state.name().await.map_err(|e| e.to_string())?;
+        return Ok(json!({ "name": me, "kind": state.cfg.kind, "project": state.cfg.project }));
+    }
+    if name == "fleetos_run" && args.get("code").and_then(Value::as_str).is_none() {
+        return Err("missing string argument `code`".into());
+    }
+    // The same request a script's `fleetos.<tool>` makes (DESIGN.md 16.34).
+    let req = fleetos_daemon::tools::request_of(name, args, state.cfg.hops)?;
+    let r = if req.as_caller {
+        let mut r = state.call_as(req.method, req.params).await;
+        if req.pane
+            && let Ok(v) = &mut r
+            && v["terminal"] == json!(true)
+            && let Some(name) = v["name"].as_str().map(str::to_owned)
+        {
+            v["pane"] = match fleetos_daemon::pane::open(&name) {
+                Ok(at) => json!(at),
+                Err(why) => json!(format!("none: {why}")),
             };
-            let p = json!({
-                "to": to,
-                "thread": if kind == "ask" { args.get("thread").cloned() } else { None },
-                "text": str_arg(&args, "text")?,
-                "refs": args.get("refs").cloned().unwrap_or(json!([])),
-                "expects": if kind == "ask" { args.get("expects").cloned() } else { None },
-                "shape": if kind == "ask" { args.get("shape").cloned() } else { None },
-                "deadline_s": if kind == "ask" { args.get("deadline_s").cloned() } else { None },
-                "kind": kind,
-                "tier": args.get("tier"),
-                "model": args.get("model"),
-                "hops": state.cfg.hops,
-                "wait_s": if kind == "ask" { args.get("wait_s").and_then(Value::as_u64).unwrap_or(0) } else { 0 },
-            });
-            state.call_as("send", p).await
         }
-        "fleetos_reply" => {
-            let p = json!({
-                "message_id": str_arg(&args, "message_id")?,
-                "text": str_arg(&args, "text")?,
-                "status": args.get("status"),
-                "refs": args.get("refs").cloned().unwrap_or(json!([])),
-                "data": args.get("data"),
-            });
-            state.call_as("reply", p).await
-        }
-        "fleetos_progress" => {
-            let p = json!({ "message_id": args.get("message_id"), "text": str_arg(&args, "text")? });
-            state.call_as("progress", p).await
-        }
-        "fleetos_wait" => {
-            // wait_s, as fleetos_ask names it, is taken too: agents carry it over.
-            let timeout = ["timeout_s", "wait_s"]
-                .iter()
-                .find_map(|k| args.get(*k).and_then(Value::as_u64))
-                .unwrap_or(30);
-            let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-            let any = args.get("any").and_then(Value::as_bool).unwrap_or(false);
-            let p = json!({ "thread": args.get("thread"), "timeout_s": timeout, "all": all, "any": any });
-            state.call_as("wait", p).await
-        }
-        "fleetos_inbox" => state.call_as("inbox", json!({})).await,
-        // DESIGN.md 16.26: only the human answers it.
-        "fleetos_request_approval" => {
-            let p = if args.is_object() { args } else { json!({}) };
-            state.call_as("request_approval", p).await
-        }
-        // DESIGN.md 16.20: an agent's schedule is only proposed; the human approves it.
-        "fleetos_schedule" => {
-            let p = if args.is_object() { args } else { json!({}) };
-            state.call_as("schedule", p).await
-        }
-        // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
-        "fleetos_spawn" | "fleetos_dispatch" | "fleetos_steer" | "fleetos_approve" | "fleetos_cancel"
-        | "fleetos_kill" | "fleetos_status" | "fleetos_watch" | "fleetos_handover" | "fleetos_result"
-        | "fleetos_prune" => {
-            let method = name.trim_start_matches("fleetos_");
-            let mut p = if args.is_object() { args } else { json!({}) };
-            if method == "watch" && p.get("timeout_s").is_none() {
-                p["timeout_s"] = json!(30);
-            }
-            // A terminal worker gets a pane beside the agent that spawned it, unless it asked not.
-            let pane = method == "spawn"
-                && p.as_object_mut()
-                    .and_then(|o| o.remove("pane"))
-                    .and_then(|v| v.as_bool())
-                    != Some(false);
-            let mut r = state.call_as(method, p).await;
-            if pane
-                && let Ok(v) = &mut r
-                && v["terminal"] == json!(true)
-                && let Some(name) = v["name"].as_str().map(str::to_owned)
-            {
-                v["pane"] = match fleetos_daemon::pane::open(&name) {
-                    Ok(at) => json!(at),
-                    Err(why) => json!(format!("none: {why}")),
-                };
-            }
-            r
-        }
-        "fleetos_stats" => {
-            state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
-            state.client.call("stats", json!({ "since": args.get("since") })).await
-        }
-        other => return Err(format!("unknown tool {other}")),
+        r
+    } else {
+        state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
+        state.client.call(req.method, req.params).await
     };
     // A refusal leads with its stable code, as an error message carries `code`.
     r.map_err(|e| match &e {
@@ -738,11 +647,20 @@ fn tools() -> Value {
                 "why": text("Shown to your user"),
                 "kind": kind(),
                 "prompt": s(),
+                "script": s(),
                 "cwd": s(),
                 "tier": tier(""),
                 "check": s(),
             }),
             &["op"],
+        ),
+        tool(
+            "fleetos_run",
+            "Run async JS in fleetosd as you: await fleetos.<tool>(args) (no approve), \
+             fleetos.done(task) waits for its end. Returns a run id; what you return comes as \
+             mail on thread = run id.",
+            json!({ "code": s(), "wait_s": secs() }),
+            &["code"],
         ),
         tool(
             "fleetos_prune",

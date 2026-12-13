@@ -372,6 +372,24 @@ fn refused(reason: &str, why: String) -> RpcError {
     RpcError::app(reason, format!("{reason}: {why}"))
 }
 
+/// Whether claude wrote a transcript for `session`: `<config>/projects/<project>/<session>.jsonl`,
+/// the config dir being `CLAUDE_CONFIG_DIR` or `~/.claude`.
+fn claude_transcript_exists(session: &str) -> bool {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude")));
+    let Some(projects) = config.map(|c| c.join("projects")) else {
+        // Nowhere to look: resume, as before.
+        return true;
+    };
+    let file = format!("{session}.jsonl");
+    std::fs::read_dir(&projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|dir| dir.path().join(&file).is_file())
+}
+
 /// The lineage of a row older than the column, from the stored rows above it.
 fn stored_lineage(row: &fleetos_store::Worker, rows: &[fleetos_store::Worker]) -> Vec<String> {
     let mut lineage = vec![row.supervisor.clone()];
@@ -1356,7 +1374,7 @@ impl Daemon {
     /// The endpoint making the call, or `None` when there is none here: for the human at the
     /// CLI, for a caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), and
     /// for a worker without `fleetos mcp`.
-    fn actor(&self, caller: &str) -> Result<Option<fleetos_store::Endpoint>, RpcError> {
+    pub(super) fn actor(&self, caller: &str) -> Result<Option<fleetos_store::Endpoint>, RpcError> {
         if caller == HUMAN || caller.contains('@') {
             return Ok(None);
         }
@@ -1822,7 +1840,13 @@ impl Daemon {
                 tier: None,
                 model: row.model.clone(),
             };
-            match self.launch_worker(&row, row.session.clone(), choice) {
+            // A claude session that was never sent a message has no transcript, and
+            // `claude --resume` of it exits at once: start such a worker anew.
+            let resume = row
+                .session
+                .clone()
+                .filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s));
+            match self.launch_worker(&row, resume, choice) {
                 Ok(_) => {
                     // Its total so far lived in the daemon that ended: sum it again.
                     let usage = self.stored_usage(&row);
@@ -2184,7 +2208,11 @@ impl Daemon {
                 }
                 // A scheduled run has nobody to answer: deny now rather than wait, so the run
                 // ends and later due times are not skipped behind it (DESIGN.md section 16.30).
-                if let Some(schedule) = self.schedules.run_of(name) {
+                let unattended = self
+                    .schedules
+                    .run_of(name)
+                    .or_else(|| self.scripts.scheduled_run_of(name));
+                if let Some(schedule) = unattended {
                     if let Some(w) = self.workers().get(name) {
                         let _ = w.commands.send(Command::Answer {
                             request,
@@ -3865,7 +3893,7 @@ fn answer_note(allow: bool, note: Option<&str>, held: Option<&str>) -> Option<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 
     #[test]
     fn a_spawn_name_is_at_most_four_words() {
@@ -3981,7 +4009,7 @@ mod tests {
     }
 
     /// A daemon that serves nothing: a store in memory and no workers yet.
-    fn daemon(home: &std::path::Path) -> Arc<Daemon> {
+    pub(in crate::server) fn daemon(home: &std::path::Path) -> Arc<Daemon> {
         let paths = Paths::new(home);
         let cfg = Config::load(&paths.config()).expect("default config");
         let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
@@ -4015,6 +4043,7 @@ mod tests {
             idle_notify: Notify::new(),
             clock: Box::new(OffsetDateTime::now_utc),
             schedules: schedule::SchedState::default(),
+            scripts: super::script::ScriptState::default(),
         })
     }
 

@@ -358,6 +358,38 @@ pub struct ScheduleRun {
     pub output: Option<String>,
 }
 
+/// One run of a script (DESIGN.md 16.34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRun {
+    pub id: String,
+    /// Who it acts as.
+    pub caller: String,
+    pub code: String,
+    /// `running`, then `done`, `failed`, `cancelled` or `interrupted` (its daemon ended).
+    pub state: String,
+    /// What the script returned, as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub calls: u32,
+    pub cpu_ms: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// What a script did: a `fleetos` call and its answer, a `console.log` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStep {
+    pub seq: i64,
+    pub kind: String,
+    pub text: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
 /// A paired host of the mesh. DESIGN.md section 12.1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
@@ -488,6 +520,27 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
     output   TEXT
 );
 CREATE INDEX IF NOT EXISTS schedule_runs_of ON schedule_runs (schedule, id);
+CREATE TABLE IF NOT EXISTS script_runs (
+    id         TEXT PRIMARY KEY,
+    caller     TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    result     TEXT,
+    error      TEXT,
+    calls      INTEGER NOT NULL DEFAULT 0,
+    cpu_ms     INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    ended_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS script_runs_state ON script_runs (state);
+CREATE TABLE IF NOT EXISTS script_steps (
+    seq  INTEGER PRIMARY KEY AUTOINCREMENT,
+    run  TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS script_steps_of ON script_steps (run, seq);
 ";
 
 /// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
@@ -1911,9 +1964,121 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn add_script(&self, id: &str, caller: &str, code: &str, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO script_runs (id, caller, code, state, created_at)
+             VALUES (?1, ?2, ?3, 'running', ?4)",
+            params![id, caller, code, ts(now)?],
+        )?;
+        Ok(())
+    }
+
+    /// Record how a run ended. A run that already ended keeps its end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_script(
+        &self,
+        id: &str,
+        state: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        calls: u32,
+        cpu_ms: u64,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE script_runs SET state = ?2, result = ?3, error = ?4, calls = ?5, cpu_ms = ?6,
+             ended_at = ?7 WHERE id = ?1 AND state = 'running'",
+            params![id, state, result, error, calls, cpu_ms as i64, ts(now)?],
+        )? == 1)
+    }
+
+    pub fn add_script_step(&self, run: &str, kind: &str, text: &str, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO script_steps (run, kind, text, at) VALUES (?1, ?2, ?3, ?4)",
+            params![run, kind, text, ts(now)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn script(&self, id: &str) -> Result<Option<ScriptRun>> {
+        let mut st = self.conn.prepare(&format!("SELECT {SCRIPT_COLUMNS} FROM script_runs WHERE id = ?1"))?;
+        Ok(st.query_row(params![id], script_from_row).optional()?)
+    }
+
+    /// The last `limit` runs, newest first; of one caller when given.
+    pub fn scripts(&self, caller: Option<&str>, limit: u32) -> Result<Vec<ScriptRun>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SCRIPT_COLUMNS} FROM script_runs WHERE ?1 IS NULL OR caller = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![caller, limit], script_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs still `running`: on a daemon's start, those of the daemon that ended.
+    pub fn running_scripts(&self) -> Result<Vec<ScriptRun>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SCRIPT_COLUMNS} FROM script_runs WHERE state = 'running' ORDER BY id"
+        ))?;
+        let rows = st.query_map([], script_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn script_steps(&self, run: &str) -> Result<Vec<ScriptStep>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT seq, kind, text, at FROM script_steps WHERE run = ?1 ORDER BY seq")?;
+        let rows = st.query_map(params![run], |r| {
+            Ok(ScriptStep {
+                seq: r.get(0)?,
+                kind: r.get(1)?,
+                text: r.get(2)?,
+                at: parse_ts(&r.get::<_, String>(3)?)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+const SCRIPT_COLUMNS: &str =
+    "id, caller, code, state, result, error, calls, cpu_ms, created_at, ended_at";
+
+fn script_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScriptRun> {
+    Ok(ScriptRun {
+        id: r.get(0)?,
+        caller: r.get(1)?,
+        code: r.get(2)?,
+        state: r.get(3)?,
+        result: r.get(4)?,
+        error: r.get(5)?,
+        calls: r.get(6)?,
+        cpu_ms: r.get::<_, i64>(7)?.max(0) as u64,
+        created_at: parse_ts(&r.get::<_, String>(8)?)?,
+        ended_at: r.get::<_, Option<String>>(9)?.map(|s| parse_ts(&s)).transpose()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_run_ends_once_and_keeps_its_steps() {
+        let s = Store::open_in_memory().expect("open");
+        let now = OffsetDateTime::now_utc();
+        s.add_script("r1", "claude.home.1", "return 1", now).expect("ok");
+        s.add_script_step("r1", "log", "hello", now).expect("ok");
+        assert_eq!(s.running_scripts().expect("ok").len(), 1);
+        assert!(s.end_script("r1", "done", Some("1"), None, 2, 5, now).expect("ok"));
+        assert!(!s.end_script("r1", "failed", None, Some("late"), 3, 6, now).expect("ok"));
+        let r = s.script("r1").expect("ok").expect("ok");
+        assert_eq!((r.state.as_str(), r.result.as_deref(), r.calls), ("done", Some("1"), 2));
+        assert_eq!(s.script_steps("r1").expect("ok")[0].text, "hello");
+        assert!(s.running_scripts().expect("ok").is_empty());
+        assert_eq!(s.scripts(Some("claude.home.1"), 10).expect("ok").len(), 1);
+        assert!(s.scripts(Some("other"), 10).expect("ok").is_empty());
+    }
 
     #[test]
     fn worker_rows_persist_session_and_delete_on_kill() {

@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
 /// Notes stay in `fleetos watch`.
-pub(crate) const KINDS: [&str; 20] = [
+pub(crate) const KINDS: [&str; 23] = [
     "scheduled",
     "schedule_added",
     "schedule_proposed",
@@ -33,6 +33,9 @@ pub(crate) const KINDS: [&str; 20] = [
     "exited",
     "spawned",
     "cancel_requested",
+    "script_started",
+    "script_step",
+    "script_ended",
 ];
 
 /// The longest badge, `check failed`.
@@ -315,6 +318,18 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             (badge, color, detail)
         }
         "schedule_approved" => ("approved", Color::Green, format!("by {}", field("by"))),
+        // A script (DESIGN.md 16.34): its steps wake the consoles but are not shown here.
+        "script_started" => {
+            let by = match field("schedule") {
+                "" => field("caller").to_owned(),
+                s => format!("schedule {s}"),
+            };
+            ("script", Color::Plain, format!("{by}: {}", field("code_head")))
+        }
+        "script_ended" => {
+            let color = if field("state") == "done" { Color::Green } else { Color::Red };
+            ("script", color, format!("{}: {}", field("state"), field("text")))
+        }
         "schedule_on" => ("on", Color::Green, format!("by {}", field("by"))),
         "schedule_off" => ("off", Color::Amber, format!("by {}", field("by"))),
         "schedule_removed" => ("removed", Color::Amber, format!("by {}", field("by"))),

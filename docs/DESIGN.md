@@ -1879,3 +1879,104 @@ The rest is PR 3 of the 2026-12-09 plan (16.30), from the new-user walkthrough:
   Approvals tab and "Allow for this task" in the web console allow the call and the rest of the
   task's calls of the same tool, without asking. Kept on the worker in memory, never stored,
   and cleared when a task starts or ends.
+
+### 16.34 Code mode: a supervisor's plan as one script (built 2026-12-13)
+
+A supervisor drives workers one tool call at a time: three workers on three jobs is three
+`fleetos_spawn`, three `fleetos_dispatch`, `fleetos_wait` until each ends and three
+`fleetos_result`, about ten calls, and every report lands whole in the supervisor's context
+whether it needs it or not. Orchestration is already a small program (fan out, wait, branch,
+retry), and code mode (GateOS ADR-0010, Claude Code's Workflow tool) lets an agent write it as
+one: the agent sends a script, fleetosd runs it, and only what the script returns comes back.
+
+```
+Today (about 10 tool calls)          Code mode (1 tool call)
+---------------------------          -----------------------
+fleetos_spawn  claude "api"          fleetos_run(`
+fleetos_spawn  claude "ui"             const jobs = ["api", "ui", "tests"];
+fleetos_spawn  claude "tests"          const ws = await Promise.all(jobs.map(j =>
+fleetos_dispatch api  "..."              fleetos.spawn({ kind: "claude", name: j })));
+fleetos_dispatch ui   "..."            const done = await Promise.all(ws.map((w, i) =>
+fleetos_dispatch tests "..."             fleetos.dispatch({ worker: w.name, prompt: prompts[i] })
+fleetos_wait ...  (repeat)                 .then(t => fleetos.done(t))));
+fleetos_result api   (whole report)    const failed = done.filter(r => r.state !== "done");
+fleetos_result ui    (whole report)    return { failed: failed.map(r => r.worker),
+fleetos_result tests (whole report)             summary: done.map(r => r.result.slice(0, 200)) };
+                                     `)
+```
+
+**`fleetos_run`** (MCP) takes `code` (at most 64 KiB) and `wait_s?` (max 50, as `fleetos_ask`).
+It answers at once with a run id and `state`; with `wait_s`, the script's return value too when
+it ends within that time. A run that ends later sends its end as mail from `fleetos.script` on
+thread = run id (`{"mail": "script_ended", "run", "state"}`), the way a task's end does (9.6), so
+`fleetos_wait` reads it with no polling. A person runs one with `fleetos run-script <file|->`
+(`--detach`, `--json`), which prints each step as it happens, and lists runs with `fleetos
+scripts [run]`. `fleetos cancel <run>` ends a run, as its caller or `human`.
+
+- **Where it runs.** Inside fleetosd, in embedded QuickJS (`rquickjs` 0.15 with `futures`), in
+  `daemon/src/server/script.rs`. The runtime is not `Send`, so each run has its own OS thread
+  with a current-thread tokio runtime; a `fleetos` call goes to the daemon's runtime over a
+  channel and its answer resolves the script's promise. A run outlives the MCP call that started
+  it. A spike confirmed that three parallel waits of 3 s, 1 s and 2 s take 3 s together, and that
+  hours of awaiting cost no CPU.
+- **The `fleetos` object** has one async function per tool, the names without the prefix:
+  `peers`, `send`, `ask`, `reply`, `progress`, `wait`, `inbox`, `spawn`, `dispatch`, `status`,
+  `result`, `watch`, `steer`, `cancel`, `handover`, `kill`, `stats`, each taking the tool's
+  arguments as one object. The tool-to-request translation is one function,
+  `daemon/src/tools.rs` `request_of`, used by both the MCP server and scripts, so the two cannot
+  drift. `fleetos.done(task)` (a task id, or what `fleetos.dispatch` returned) resolves when the
+  task ends, with what `fleetos_result` gives; it is woken by the daemon's own events, not by
+  polling. `console.log` (and `error`, `warn`, `info`) lines are kept as steps.
+- **The tool description is short**, not TypeScript declarations: the tool list has a context
+  budget (`crates/cli/tests/bench.rs`), and the names and arguments are those of the tools the
+  agent already sees. The budget was raised to 3200 description characters and 9800 bytes for
+  the 23rd tool (main: 2992 and 9388; with `fleetos_run` and `fleetos_schedule`'s `script`: 3171
+  and 9779).
+- **Who it acts as.** The caller, as 16.24 names it: the agent session or worker that called
+  `fleetos_run`, or `human` from a terminal. Every call is a request with `as` set to the
+  caller, through the same checks as a tool call: limits (section 10), hold rules and who may
+  control whom. Workers a script spawns are the caller's workers, and outlive the run.
+- **Approvals stay with the caller.** `approve` is not in the `fleetos` object. A worker's
+  request reaches the caller as mail as it does today, and the caller answers it with
+  `fleetos_approve` while the script waits.
+- **Limits**, in `[limits]`: CPU time per run (`script_cpu_ms`, 10 000), `fleetos` calls per run
+  (`script_calls`, 200), wall time (`script_wall_s`, 4 h), live runs per caller (`script_runs`,
+  3), heap 64 MiB, stack 1 MiB and return value 100 KiB. The interrupt handler reads the run
+  thread's own CPU clock, so time spent awaiting a worker does not count. A breach ends the run
+  `failed`, naming the limit; workers it spawned keep running. At most 500 log steps are kept.
+- **Errors keep the script's line numbers**: the prelude is evaluated on its own and the
+  wrapper opens on the script's first line, so `eval_script:2` is the script's line 2.
+- **Seen in the consoles.** A run sends `script_started`, `script_step` and `script_ended`
+  events, so both consoles follow it live; `fleetos events` shows the start and the end. Tab 7,
+  Scripts, in `fleetos console` and the web console lists runs with when, state, caller, calls
+  and first line; a run opens to its code, every step (each `fleetos` call with its answer, log
+  lines), the error or return value, and cancels with a confirm.
+- **A daemon restart** ends a running script `interrupted` and tells its caller; the workers it
+  spawned are restored as any worker is. A script is not resumed halfway, as its JavaScript
+  state is not saved. A run's end is recorded after its effects (a scheduled run's outcome, the
+  workers it killed), so whoever sees the run ended sees them too.
+
+**Schedules as scripts.** A schedule has `prompt` (an agent) or `run` (a command, with
+`on_fail`) (16.30), and now `script` (`fleetos schedule add --script <file>`, or `script` in
+`fleetos_schedule`): exactly one of the three. The run executes the script as `human`'s
+scheduled run under 16.30's rules. Workers it spawns are headless, take the schedule's
+permissions, have their approval requests denied at once, and are killed when the script ends,
+so an unattended run leaves nothing behind. The script's return value or error is the run's
+output, and done, failed and cancelled map to the run's outcome. A schedule is skipped while
+its last script is still going. An agent's script schedule starts `proposed`, as any agent's
+schedule does (16.20).
+
+**Not in FleetOS: code mode for a worker's own tools.** A worker that needs many MCP tools
+(`mcp: "all"`, 16.32) gets code mode from GateOS with `tool_exposure` set to code: GateOS is
+already one of `[workers] mcp`. FleetOS does not build that a second time.
+
+**Decided when building:** the name is `fleetos_run` (`run-script` on the CLI, next to `fleetos
+run`); `approve` stays out of every script, scheduled ones included; the default limits are as
+proposed; and the spike settled the open question of `rquickjs` promises resolved from tokio
+tasks that wait for hours.
+
+**Checked live (2026-12-13):** `fleetos run-script` spawned two Haiku workers in parallel,
+dispatched to both, waited on both with `fleetos.done`, killed them and returned
+`[{file: "a.txt", lines: "3"}, {file: "b.txt", lines: "2"}]` in 6.8 s with 1 ms of script CPU;
+a headless Claude called `fleetos_run` over MCP, and the run was recorded as its own
+(`claude.proj.1`) and returned its value to it.

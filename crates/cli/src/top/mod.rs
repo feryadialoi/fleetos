@@ -111,8 +111,11 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
                 .unwrap_or(Value::Null),
         ),
         peers: Vec::new(),
+        scripts: Vec::new(),
     };
     fleet.peers = list(client.call("peers", json!({})).await.unwrap_or(Value::Null));
+    let scripts = client.call("scripts", json!({ "limit": 30 })).await.unwrap_or(Value::Null);
+    fleet.scripts = scripts["runs"].as_array().cloned().unwrap_or_default();
     for p in &fleet.peers {
         if let (Some(name), Some(model)) = (p["name"].as_str(), p["model"].as_str()) {
             fleet.models.insert(name.to_owned(), model.to_owned());
@@ -441,6 +444,10 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
     let mut sel_worker: Option<String> = None;
     let mut sel_schedule: Option<String> = None;
     let mut sel_approval: Option<String> = None;
+    let mut sel_script: Option<String> = None;
+    // A script run open full screen (DESIGN.md 16.34), and how far it is scrolled.
+    let mut script_open: Option<Value> = None;
+    let mut script_scroll = 0usize;
     // A destructive key pressed once, on what: pressing it again does it.
     let mut confirm: Option<(char, String)> = None;
     // How many events back from the newest the Events tab is scrolled.
@@ -467,6 +474,7 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         let schedules = f.schedules.clone();
         let tasks = f.tasks.clone();
         let approvals = f.approvals.clone();
+        let scripts = f.scripts.clone();
         let names = |v: &[Value], key: &str| -> Vec<String> {
             v.iter()
                 .filter_map(|x| x[key].as_str().map(str::to_owned))
@@ -475,9 +483,11 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         let worker_names: Vec<String> = workers.iter().map(|w| w.name.clone()).collect();
         let schedule_names = names(&schedules, "name");
         let request_ids = names(&approvals, "request_id");
+        let script_ids = names(&scripts, "run");
         keep(&mut sel_worker, &worker_names);
         keep(&mut sel_schedule, &schedule_names);
         keep(&mut sel_approval, &request_ids);
+        keep(&mut sel_script, &script_ids);
 
         let (cols, height) = terminal::size().unwrap_or((100, 30));
         let width = usize::from(cols);
@@ -495,6 +505,11 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         frame.push(String::new());
         let body: Vec<String> = match (&form, tab) {
             (Some(form), _) => form.lines(width),
+            (None, _) if script_open.is_some() => {
+                let lines = script_open.as_ref().map(|r| console::script_view(r, width)).unwrap_or_default();
+                script_scroll = script_scroll.min(lines.len().saturating_sub(room));
+                lines.into_iter().skip(script_scroll).collect()
+            }
             (None, _) if work.is_some() => {
                 let lines = work.as_ref().map(|(_, w)| w.lines(width)).unwrap_or_default();
                 work_scroll = work_scroll.min(lines.len().saturating_sub(room));
@@ -523,6 +538,7 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                     .collect()
             }
             (None, Tab::Hosts) => console::host_lines(&hosts, width),
+            (None, Tab::Scripts) => console::script_lines(f, sel_script.as_deref(), zone, width),
             (None, Tab::Stats) if stats.is_null() => vec!["no stats from fleetosd".into()],
             (None, Tab::Stats) => crate::stats::text(&stats)
                 .lines()
@@ -541,12 +557,14 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         frame.push(view::fit(&message, width));
         let (tab_keys, all_keys) = if form.is_some() {
             ("", "")
+        } else if script_open.is_some() {
+            ("esc back · ↑↓ scroll · c cancel", "it follows the script as it goes")
         } else if work.is_some() {
             ("esc back · ↑↓ scroll · A attach", "it follows the task as it goes")
         } else {
             (
                 tab.keys(),
-                "1-6 or Tab: tabs · ↑↓ select · r reload · q quit",
+                "1-7 or Tab: tabs · ↑↓ select · r reload · q quit",
             )
         };
         for keys in [tab_keys, all_keys] {
@@ -582,6 +600,11 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                     feed.pop_front();
                 }
                 fleet = read(&client).await;
+                if let Some(run) = script_open.as_ref().and_then(|r| r["run"].as_str()).map(str::to_owned)
+                    && let Ok(v) = client.call("scripts", json!({ "run": run })).await
+                {
+                    script_open = Some(v);
+                }
                 if let Some((task, _)) = &work
                     && let Ok((row, events)) = crate::work::load(&client, task).await
                 {
@@ -615,6 +638,28 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                         continue;
                     }
                     message.clear();
+                    if let Some(run) = &script_open {
+                        let id = run["run"].as_str().unwrap_or("").to_owned();
+                        let pending = confirm.take();
+                        match input {
+                            Input::Esc | Input::Char('q') | Input::Enter => script_open = None,
+                            Input::Interrupt => return ExitCode::SUCCESS,
+                            Input::Up | Input::Char('k') => script_scroll = script_scroll.saturating_sub(1),
+                            Input::Down | Input::Char('j') => script_scroll += 1,
+                            Input::Char('c') if run["state"] != "running" => {
+                                message = "it has ended".into();
+                            }
+                            Input::Char('c') if pending == Some(('c', id.clone())) => {
+                                message = cancel_script(&client, &id).await;
+                            }
+                            Input::Char('c') => {
+                                message = "press c again to cancel the script; its workers keep running".into();
+                                confirm = Some(('c', id));
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if let Some((_, w)) = &work {
                         match input {
                             Input::Esc | Input::Char('q') | Input::Enter => work = None,
@@ -641,7 +686,7 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                             tab = tab.step(by);
                             load(&client, tab, &mut hosts, &mut stats).await;
                         }
-                        Input::Char(c @ '1'..='6') => {
+                        Input::Char(c @ '1'..='7') => {
                             if let Some(t) = Tab::by_digit(c) {
                                 tab = t;
                                 load(&client, tab, &mut hosts, &mut stats).await;
@@ -668,6 +713,9 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                 Tab::Approvals => {
                                     sel_approval =
                                         console::moved(&request_ids, sel_approval.as_deref(), by);
+                                }
+                                Tab::Scripts => {
+                                    sel_script = console::moved(&script_ids, sel_script.as_deref(), by);
                                 }
                                 Tab::Events if by < 0 => scroll = (scroll + 1).min(feed.len()),
                                 Tab::Events => scroll = scroll.saturating_sub(1),
@@ -703,6 +751,16 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                     message = "its last run ran a command: what it printed is below".into()
                                 }
                                 None => message = "no runs yet: x runs it now".into(),
+                            }
+                        }
+                        Input::Enter if tab == Tab::Scripts => {
+                            let Some(run) = sel_script.clone() else { continue };
+                            match client.call("scripts", json!({ "run": run })).await {
+                                Ok(v) => {
+                                    script_open = Some(v);
+                                    script_scroll = 0;
+                                }
+                                Err(e) => message = format!("could not read script {run}: {e}"),
                             }
                         }
                         Input::Char('A') if tab == Tab::Workers => {
@@ -824,6 +882,26 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                                     _ => {}
                                 }
                             }
+                            Tab::Scripts => {
+                                let current = scripts
+                                    .iter()
+                                    .find(|r| r["run"].as_str() == sel_script.as_deref())
+                                    .cloned();
+                                let Some(r) = current else { continue };
+                                let id = r["run"].as_str().unwrap_or("").to_owned();
+                                match c {
+                                    'c' if r["state"] != "running" => message = "it has ended".into(),
+                                    'c' if pending == Some(('c', id.clone())) => {
+                                        message = cancel_script(&client, &id).await;
+                                        fleet = read(&client).await;
+                                    }
+                                    'c' => {
+                                        message = "press c again to cancel the script; its workers keep running".into();
+                                        confirm = Some(('c', id));
+                                    }
+                                    _ => {}
+                                }
+                            }
                             Tab::Events | Tab::Hosts | Tab::Stats => {}
                         },
                         _ => {}
@@ -851,6 +929,14 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                 }
             }
         }
+    }
+}
+
+/// Cancel script `run` as the person; what to say about it.
+async fn cancel_script(client: &Client, run: &str) -> String {
+    match client.call("cancel", json!({ "as": "human", "task": run })).await {
+        Ok(_) => format!("cancelled script {run}"),
+        Err(e) => format!("could not cancel script {run}: {e}"),
     }
 }
 
