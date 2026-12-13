@@ -119,3 +119,35 @@ fn ask_with_wait_s_returns_the_reply_in_the_same_call() {
     let later = a.tool("fleetos_wait", json!({ "thread": thread, "timeout_s": 50 }));
     assert_eq!(later["messages"][0]["text"], json!("11"), "{later}");
 }
+
+/// `fleetos_run` (DESIGN.md 16.34): a script asks another agent as its caller and waits for
+/// the reply; the caller hears the script's end as mail on thread = the run id.
+#[test]
+fn a_script_asks_as_its_caller_and_its_end_comes_as_mail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("c");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
+    let mut a = Mcp::start(&home, "claude", "demo", dir.path());
+    let mut b = Mcp::start(&home, "codex", "demo", dir.path());
+    a.tool("fleetos_whoami", json!({}));
+    b.tool("fleetos_whoami", json!({}));
+
+    let code = "const r = await fleetos.ask({ to: 'codex@demo', text: 'name a prime', wait_s: 20 });\n\
+                console.log('asked');\n\
+                return { said: r.messages.map(m => m.body.text), from: r.messages[0].from };";
+    let started = a.tool("fleetos_run", json!({ "code": code }));
+    let run = started["run"].as_str().expect("run id").to_owned();
+    assert_eq!(started["state"], json!("running"), "{started}");
+
+    let inbox = b.tool("fleetos_wait", json!({ "timeout_s": 10 }));
+    let ask = &inbox["messages"][0];
+    assert_eq!(ask["from"], json!("claude.demo.1"), "the script asks as its caller");
+    b.tool("fleetos_reply", json!({ "message_id": ask["id"], "text": "7" }));
+
+    let end = a.tool("fleetos_wait", json!({ "thread": run, "timeout_s": 20 }));
+    let text = end["messages"][0]["text"].as_str().expect("end mail");
+    assert!(text.starts_with(&format!("script {run} done: ")), "{text}");
+    assert!(text.contains(r#""said":["7"]"#), "{text}");
+}

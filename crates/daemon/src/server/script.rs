@@ -93,9 +93,12 @@ pub(super) struct ScriptsParams {
     run: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
-    /// With `run`: wait up to this long (at most 50 s) for it to end.
+    /// With `run`: wait up to this long (at most 50 s) for it to end, or with `after` for a
+    /// step past that one.
     #[serde(default)]
     wait_s: u64,
+    #[serde(default)]
+    after: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +494,12 @@ impl Daemon {
     }
 
     async fn until_script_ends(&self, id: &str, wait_s: u64) {
+        self.until_script_moves(id, wait_s, None).await;
+    }
+
+    /// Wait until the run has ended, or with `after` has a step past that one; at most
+    /// `wait_s` (50 s), woken by the daemon's changes.
+    async fn until_script_moves(&self, id: &str, wait_s: u64, after: Option<i64>) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s.min(MAX_WAIT_S));
         loop {
             let changed = self.notify.notified();
@@ -498,6 +507,12 @@ impl Daemon {
             changed.as_mut().enable();
             if !self.scripts.lock().contains_key(id) {
                 return;
+            }
+            if let Some(seq) = after {
+                let last = self.store().script_steps(id).ok().and_then(|s| s.last().map(|x| x.seq));
+                if last.is_some_and(|l| l > seq) {
+                    return;
+                }
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 return;
@@ -542,7 +557,7 @@ impl Daemon {
     pub(super) async fn scripts(&self, p: ScriptsParams) -> RpcResult {
         if let Some(id) = p.run {
             if p.wait_s > 0 {
-                self.until_script_ends(&id, p.wait_s).await;
+                self.until_script_moves(&id, p.wait_s, p.after).await;
             }
             return self.script_view(&id, true);
         }
@@ -551,19 +566,21 @@ impl Daemon {
         Ok(json!({ "runs": views }))
     }
 
-    /// Whether `cancel`'s task is a running script.
-    pub(super) fn is_running_script(&self, params: &Value) -> bool {
-        params
-            .get("task")
-            .and_then(Value::as_str)
-            .is_some_and(|t| self.scripts.lock().contains_key(t))
+    /// Whether `cancel`'s task is a script run, running or not.
+    pub(super) fn is_script(&self, params: &Value) -> bool {
+        params.get("task").and_then(Value::as_str).is_some_and(|t| {
+            self.scripts.lock().contains_key(t) || self.store().script(t).ok().flatten().is_some()
+        })
     }
 
     /// `cancel` of a script: by its caller or the person. Its workers are left as they are.
     pub(super) fn script_cancel(&self, p: CancelParams) -> RpcResult {
         let owner = self.scripts.lock().get(&p.task).map(|r| r.caller.clone());
         match owner {
-            None => Ok(json!({ "ok": true, "state": "ended" })),
+            None => {
+                let state = self.store().script(&p.task).ok().flatten().map(|r| r.state);
+                Ok(json!({ "ok": true, "state": state.unwrap_or_else(|| "ended".into()) }))
+            }
             Some(c) if c == p.caller || p.caller == HUMAN => {
                 self.stop_script(&p.task, "cancelled", format!("cancelled by {}", p.caller));
                 Ok(json!({ "ok": true, "state": "cancelling" }))

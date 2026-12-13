@@ -593,7 +593,7 @@ impl Daemon {
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
             // A script's run id is cancelled like a task (DESIGN.md section 16.34).
-            "cancel" if self.is_running_script(&req.params) => self.script_cancel(params(req.params)?),
+            "cancel" if self.is_script(&req.params) => self.script_cancel(params(req.params)?),
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "adopt" => self.adopt(params(req.params)?),
