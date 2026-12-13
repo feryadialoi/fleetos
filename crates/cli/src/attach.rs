@@ -131,7 +131,7 @@ impl View {
         let pad = usize::from(self.cols).saturating_sub(status.chars().count());
         out.extend(
             format!(
-                "\x1b[{};1H\x1b[0m\x1b[7m{status}{}\x1b[0m",
+                "\x1b[{};1H\x1b[0m\x1b[2m{status}{}\x1b[0m",
                 self.rows,
                 " ".repeat(pad)
             )
