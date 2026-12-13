@@ -167,7 +167,47 @@ pub enum Ended {
 
 /// Attach this terminal to `worker` until Ctrl-] or the worker ends. The terminal is put back
 /// as it was either way.
+///
+/// A connection that closes is not taken as the worker's end until fleetosd says so: when
+/// fleetosd itself went away (a restart, a crash), it is started again, which brings its
+/// workers back, and this terminal joins the worker anew.
 pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
+    // Rejoins in a row that ended within a few seconds: past a few, something is wrong.
+    let mut quick = 0;
+    loop {
+        let began = std::time::Instant::now();
+        match attach_once(paths, worker).await? {
+            Once::Ended(ended) => return Ok(ended),
+            Once::Closed => {}
+        }
+        quick = if began.elapsed() < std::time::Duration::from_secs(5) { quick + 1 } else { 0 };
+        if quick > 3 {
+            return Err(format!("the connection to {worker} keeps closing; see fleetos status"));
+        }
+        let client = fleetos_daemon::Client::new(paths.clone());
+        if let Ok(v) = client.call("status", json!({ "worker": worker })).await {
+            let live = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w["name"] == worker && w["state"] != "exited");
+            if !live {
+                return Ok(Ended::WorkerGone);
+            }
+            continue;
+        }
+        eprintln!("\r\nfleetosd stopped; starting it again to rejoin {worker} (Ctrl-C to stop)");
+        crate::start_daemon(paths).await?;
+    }
+}
+
+/// How one attach ended: as the worker or the person said, or with the connection closed.
+enum Once {
+    Ended(Ended),
+    Closed,
+}
+
+async fn attach_once(paths: &Paths, worker: &str) -> Result<Once, String> {
     let (cols, rows) = terminal::size().map_err(|e| format!("not a terminal: {e}"))?;
     let stream = UnixStream::connect(paths.socket())
         .await
@@ -230,7 +270,7 @@ async fn carry(
     mut write: tokio::net::unix::OwnedWriteHalf,
     mut keys_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut view: View,
-) -> Ended {
+) -> Once {
     let mut resized = signal(SignalKind::window_change()).ok();
     let mut out = std::io::stdout();
     let mut buf = vec![0u8; 64 * 1024];
@@ -239,7 +279,7 @@ async fn carry(
     loop {
         tokio::select! {
             got = read.read(&mut buf) => match got {
-                Ok(0) | Err(_) => return Ended::WorkerGone,
+                Ok(0) | Err(_) => return Once::Closed,
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
                     let got = take_frames(&mut pending);
@@ -264,10 +304,10 @@ async fn carry(
                     if at > 0 {
                         let _ = write.write_all(&frame(0, &bytes[..at])).await;
                     }
-                    return Ended::Detached;
+                    return Once::Ended(Ended::Detached);
                 }
                 if write.write_all(&frame(0, &bytes)).await.is_err() {
-                    return Ended::WorkerGone;
+                    return Once::Closed;
                 }
             }
             Some(()) = async { match resized.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
