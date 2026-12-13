@@ -2687,6 +2687,66 @@ impl Daemon {
         true
     }
 
+    /// Mail to a FleetOS worker, handed to it at once (specs/messaging.md): a worker has no
+    /// hooks, so mail it is not given is never seen. A busy worker is steered with it; an idle
+    /// one gets it as a task from its supervisor. A worker starting or waiting on an approval
+    /// gets it when its task ends ([`Self::start_next`]). Progress notes stay in the inbox.
+    pub(super) fn deliver_to_worker(self: &Arc<Self>, name: &str) {
+        enum Way {
+            Steer(mpsc::UnboundedSender<Command>, Uuid),
+            Task(String),
+        }
+        let way = {
+            let workers = self.workers();
+            let Some(w) = workers.get(name) else {
+                return;
+            };
+            match (w.info.state, w.info.current_task) {
+                ("busy", Some(task)) => Way::Steer(w.commands.clone(), task),
+                ("idle", None) if w.ready && w.queue.is_empty() => {
+                    Way::Task(w.info.supervisor.clone())
+                }
+                _ => return,
+            }
+        };
+        let msgs = match self.take_filtered(name, None, true) {
+            Ok((msgs, _progress)) if !msgs.is_empty() => msgs,
+            _ => return,
+        };
+        self.took(&msgs);
+        let values: Vec<Value> = msgs
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        let text = crate::mailtext::text(&values, &[]);
+        let from: Vec<String> = msgs.iter().map(|m| m.envelope.from.to_string()).collect();
+        match way {
+            Way::Steer(commands, task) => {
+                let _ = commands.send(Command::Steer(text));
+                self.event(
+                    Some(task),
+                    name,
+                    "mail_delivered",
+                    json!({ "how": "steer", "from": from }),
+                );
+            }
+            Way::Task(supervisor) => {
+                let params = json!({ "as": supervisor, "worker": name, "prompt": text });
+                match serde_json::from_value(params).map_err(|e| e.to_string()).and_then(|p| {
+                    self.dispatch_task(p).map_err(|e| e.to_string())
+                }) {
+                    Ok(v) => self.event(
+                        v["task"].as_str().and_then(|t| Uuid::parse_str(t).ok()),
+                        name,
+                        "mail_delivered",
+                        json!({ "how": "task", "from": from }),
+                    ),
+                    Err(e) => eprintln!("fleetosd: could not hand mail to {name}: {e}"),
+                }
+            }
+        }
+    }
+
     /// Start the next queued task if the worker is ready and idle.
     fn start_next(self: &Arc<Self>, name: &str) {
         let (task, wall, commands) = {
@@ -2698,6 +2758,9 @@ impl Daemon {
                 return;
             }
             let Some(task) = w.queue.pop_front() else {
+                // Free with no task queued: mail that came meanwhile is its next task.
+                drop(workers);
+                self.deliver_to_worker(name);
                 return;
             };
             w.info.current_task = Some(task);

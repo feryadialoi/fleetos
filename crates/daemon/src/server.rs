@@ -895,6 +895,10 @@ impl Daemon {
         if !woken && env.kind == MessageKind::Ask {
             self.poke_pane(&to_endpoint);
         }
+        // A FleetOS worker has no hooks: it gets its mail now (specs/messaging.md).
+        if !woken && self.workers().contains_key(&to_endpoint) {
+            self.deliver_to_worker(&to_endpoint);
+        }
         Ok((to_endpoint, woken))
     }
 

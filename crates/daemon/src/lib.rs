@@ -8,6 +8,7 @@ pub mod client;
 pub mod config;
 pub mod cron;
 pub mod lineage;
+pub mod mailtext;
 pub mod pane;
 pub mod paths;
 pub mod rpc;

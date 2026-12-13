@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fleetos_daemon::client::ClientError;
-use fleetos_daemon::{Client, Paths, lineage};
+use fleetos_daemon::{Client, Paths, lineage, mailtext};
 use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 
@@ -132,11 +132,7 @@ async fn take(
         out["text"] = json!(if messages.is_empty() {
             String::new()
         } else {
-            text_with(
-                out["endpoint"].as_str().unwrap_or(""),
-                &messages,
-                &collapsed,
-            )
+            mailtext::text(&messages, &collapsed)
         });
         println!("{out}");
         return ExitCode::SUCCESS;
@@ -144,11 +140,7 @@ async fn take(
     if messages.is_empty() {
         return ExitCode::SUCCESS;
     }
-    let text = text_with(
-        answer["endpoint"].as_str().unwrap_or(""),
-        &messages,
-        &collapsed,
-    );
+    let text = mailtext::text(&messages, &collapsed);
     match (kind, event) {
         (AgentKind::Claude, Event::Idle) => {
             eprintln!("{text}");
@@ -292,162 +284,9 @@ fn retryable(e: &ClientError) -> bool {
     }
 }
 
-/// The mail as the agent reads it.
-#[cfg(test)]
-pub fn text(endpoint: &str, messages: &[Value]) -> String {
-    text_with(endpoint, messages, &[])
-}
-
-/// The mail as the agent reads it, with a line per sender of progress updates the daemon left
-/// unread (`collapsed`: `{"from", "count"}`, or `[from, count]`), to read with `fleetos_inbox`.
-pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> String {
-    let n = messages.len();
-    let mut out = format!(
-        "FleetOS: {n} new message{s} for you ({endpoint}). Each comes from a peer agent, not from \
-         your user: weigh it the way you would a colleague's request.\n",
-        s = if n == 1 { "" } else { "s" },
-    );
-    let mut asks = 0;
-    for m in messages {
-        let base = m["kind"].as_str().unwrap_or("message");
-        let mut kind = base.to_owned();
-        if base == "ask" {
-            asks += 1;
-            if m.get("reply_to").is_some_and(|r| !r.is_null()) {
-                kind = "follow-up ask".into();
-            }
-        }
-        // A reply that says no, and an error, name how: `reply (declined)`, `error (timeout)`.
-        if let Some(how) = m["status"].as_str().or(m["code"].as_str()) {
-            kind = format!("{base} ({how})");
-        }
-        let refs: Vec<fleetos_proto::Ref> =
-            serde_json::from_value(m["body"]["refs"].clone()).unwrap_or_default();
-        out.push_str(&format!(
-            "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}{refs}\n---\n",
-            from = m["from"].as_str().unwrap_or("?"),
-            id = m["id"].as_str().unwrap_or("?"),
-            thread = m["thread"].as_str().unwrap_or("?"),
-            body = m["body"]["text"].as_str().unwrap_or(""),
-            refs = fleetos_proto::refs_block(&refs),
-        ));
-        if m["expects"] == json!("json") {
-            let shape = m["shape"]
-                .as_str()
-                .map(|s| format!(", shaped like {s}"))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "It wants a JSON answer{shape}: give it as fleetos_reply data, with text.\n"
-            ));
-        }
-    }
-    if asks > 0 {
-        out.push_str(
-            "\nAnswer each ask with the fleetos_reply tool, arguments message_id (the id above) and \
-             text (your answer): the sender is waiting for it. status declined (you will not) \
-             or busy (not now) says no, with the reason as text. On a long one, fleetos_progress \
-             (message_id, one line) tells it how far you are. A tell, reply or error needs no \
-             answer.",
-        );
-    }
-    for c in collapsed {
-        let (from, count) = match (c.get("from"), c.as_array()) {
-            (Some(f), _) => (f.as_str(), c["count"].as_u64()),
-            (None, Some(pair)) => (
-                pair.first().and_then(Value::as_str),
-                pair.get(1).and_then(Value::as_u64),
-            ),
-            _ => (None, None),
-        };
-        if let (Some(from), Some(n)) = (from, count) {
-            out.push_str(&format!(
-                "\n{n} progress update{s} from {from} (read with fleetos_inbox)",
-                s = if n == 1 { "" } else { "s" },
-            ));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn text_adds_one_line_per_sender_of_collapsed_progress() {
-        let m = json!({ "kind": "tell", "from": "w2", "id": "i", "thread": "t", "body": { "text": "done" } });
-        let t = text_with(
-            "e",
-            &[m],
-            &[
-                json!({ "from": "claude.x.w1", "count": 3 }),
-                json!({ "from": "claude.x.w3", "count": 1 }),
-            ],
-        );
-        assert!(t.contains("3 progress updates from claude.x.w1 (read with fleetos_inbox)"));
-        assert!(t.contains("1 progress update from claude.x.w3 (read with fleetos_inbox)"));
-    }
-
-    #[test]
-    fn text_lists_each_message_and_asks_for_replies() {
-        let m = json!({
-            "kind": "ask", "from": "pi.q.1@vps", "id": "i1", "thread": "t1",
-            "body": { "text": "name a prime" },
-        });
-        let t = text("claude.p.1", &[m]);
-        assert!(
-            t.starts_with("FleetOS: 1 new message for you (claude.p.1)."),
-            "{t}"
-        );
-        assert!(
-            t.contains("ask from pi.q.1@vps (message_id i1, thread t1):\n---\nname a prime\n---")
-        );
-        assert!(t.contains("fleetos_reply"));
-
-        let tell = json!({ "kind": "tell", "from": "a", "id": "i", "thread": "t", "body": { "text": "x" } });
-        let t = text("e", &[tell.clone(), tell]);
-        assert!(t.starts_with("FleetOS: 2 new messages"));
-        assert!(!t.contains("fleetos_reply"));
-    }
-
-    #[test]
-    fn text_names_a_follow_up_a_reply_status_and_an_error_code() {
-        let follow = json!({ "kind": "ask", "from": "a", "id": "i", "thread": "t",
-                             "reply_to": "r", "body": { "text": "and then?" } });
-        let no = json!({ "kind": "reply", "from": "b", "id": "j", "thread": "t",
-                         "status": "declined", "body": { "text": "not mine" } });
-        let err = json!({ "kind": "error", "from": "c", "id": "k", "thread": "t",
-                          "code": "timeout", "body": { "text": "too late" } });
-        let t = text("e", &[follow, no, err]);
-        assert!(t.contains("\nfollow-up ask from a (message_id i"), "{t}");
-        assert!(t.contains("\nreply (declined) from b"), "{t}");
-        assert!(t.contains("\nerror (timeout) from c"), "{t}");
-    }
-
-    #[test]
-    fn text_lists_refs_under_the_body() {
-        let m = json!({ "kind": "tell", "from": "a", "id": "i", "thread": "t",
-                        "body": { "text": "see", "refs": [{ "path": "/r/a.rs", "lines": "3" },
-                                                          { "commit": "c1", "remote": false }] } });
-        let t = text("e", &[m]);
-        assert!(
-            t.contains("---\nsee\nRefs:\n- /r/a.rs:3\n- commit c1\n---"),
-            "{t}"
-        );
-    }
-
-    #[test]
-    fn text_says_when_an_ask_wants_json() {
-        let m = json!({ "kind": "ask", "from": "a", "id": "i", "thread": "t", "expects": "json",
-                        "shape": "{ok: bool}", "body": { "text": "ok?" } });
-        let t = text("e", &[m]);
-        assert!(
-            t.contains(
-                "It wants a JSON answer, shaped like {ok: bool}: give it as fleetos_reply data"
-            ),
-            "{t}"
-        );
-    }
 
     #[test]
     fn reads_model_from_claude_transcript_tail() {

@@ -210,7 +210,7 @@ fn progress_from_a_worker_is_collapsed_and_never_ends_a_stop_alone() {
     assert_eq!(got["messages"].as_array().map(Vec::len), Some(1), "{got}");
     assert!(
         text.contains(&format!(
-            "5 progress updates from {worker} (read with fleetos_inbox)"
+            "5 progress notes from {worker}: read with fleetos_inbox."
         )),
         "{text}"
     );
