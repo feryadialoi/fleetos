@@ -29,6 +29,7 @@ mod nudge;
 mod policy;
 mod result;
 mod schedule;
+mod script;
 mod stats;
 mod steps;
 mod terminal;
@@ -98,6 +99,8 @@ struct Daemon {
     clock: Clock,
     /// Schedules' loop and the runs going now (DESIGN.md section 16.20).
     schedules: schedule::SchedState,
+    /// Scripts running now (DESIGN.md section 16.34).
+    scripts: script::ScriptState,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -243,6 +246,7 @@ pub async fn serve_in(
         idle_notify: Notify::new(),
         clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
         schedules: schedule::SchedState::default(),
+        scripts: script::ScriptState::default(),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
@@ -250,6 +254,7 @@ pub async fn serve_in(
     daemon.restore_queued(queued_tasks);
     daemon.spawn_metrics_pruning();
     daemon.start_schedules();
+    daemon.interrupt_scripts();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -452,6 +457,9 @@ impl Daemon {
         if self.schedules.any_on() {
             return false;
         }
+        if self.scripts.any() {
+            return false;
+        }
         if !self
             .waking
             .lock()
@@ -584,6 +592,8 @@ impl Daemon {
             }
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
+            // A script's run id is cancelled like a task (DESIGN.md section 16.34).
+            "cancel" if self.is_running_script(&req.params) => self.script_cancel(params(req.params)?),
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "adopt" => self.adopt(params(req.params)?),
@@ -596,6 +606,8 @@ impl Daemon {
             "terminal_hook" => self.terminal_hook(req.params).await,
             "screen" => self.screen(req.params),
             "schedule" => self.schedule(params(req.params)?),
+            "script_run" => self.script_run(params(req.params)?).await,
+            "scripts" => self.scripts(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }

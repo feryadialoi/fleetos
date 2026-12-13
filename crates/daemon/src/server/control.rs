@@ -1356,7 +1356,7 @@ impl Daemon {
     /// The endpoint making the call, or `None` when there is none here: for the human at the
     /// CLI, for a caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), and
     /// for a worker without `fleetos mcp`.
-    fn actor(&self, caller: &str) -> Result<Option<fleetos_store::Endpoint>, RpcError> {
+    pub(super) fn actor(&self, caller: &str) -> Result<Option<fleetos_store::Endpoint>, RpcError> {
         if caller == HUMAN || caller.contains('@') {
             return Ok(None);
         }
@@ -3865,7 +3865,7 @@ fn answer_note(allow: bool, note: Option<&str>, held: Option<&str>) -> Option<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 
     #[test]
     fn a_spawn_name_is_at_most_four_words() {
@@ -3981,7 +3981,7 @@ mod tests {
     }
 
     /// A daemon that serves nothing: a store in memory and no workers yet.
-    fn daemon(home: &std::path::Path) -> Arc<Daemon> {
+    pub(in crate::server) fn daemon(home: &std::path::Path) -> Arc<Daemon> {
         let paths = Paths::new(home);
         let cfg = Config::load(&paths.config()).expect("default config");
         let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
@@ -4015,6 +4015,7 @@ mod tests {
             idle_notify: Notify::new(),
             clock: Box::new(OffsetDateTime::now_utc),
             schedules: schedule::SchedState::default(),
+            scripts: super::script::ScriptState::default(),
         })
     }
 

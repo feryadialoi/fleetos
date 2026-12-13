@@ -558,6 +558,15 @@ pub struct Limits {
     pub subtree_token_budget: Option<u64>,
     /// What the budget is of: a day's tokens, or all a root supervisor ever used.
     pub budget_window: BudgetWindow,
+    /// A script's CPU time, in milliseconds; time spent awaiting workers does not count
+    /// (DESIGN.md 16.34).
+    pub script_cpu_ms: u32,
+    /// `fleetos` calls one script may make.
+    pub script_calls: u32,
+    /// How long a script may run, waits included.
+    pub script_wall_s: u32,
+    /// Scripts one caller may have running at once.
+    pub script_runs: u16,
 }
 
 /// The time `subtree_token_budget` covers.
@@ -584,6 +593,10 @@ impl Default for Limits {
             max_workers: 10,
             subtree_token_budget: None,
             budget_window: BudgetWindow::Day,
+            script_cpu_ms: 10_000,
+            script_calls: 200,
+            script_wall_s: 4 * 60 * 60,
+            script_runs: 3,
         }
     }
 }
