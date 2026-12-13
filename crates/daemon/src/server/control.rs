@@ -372,6 +372,24 @@ fn refused(reason: &str, why: String) -> RpcError {
     RpcError::app(reason, format!("{reason}: {why}"))
 }
 
+/// Whether claude wrote a transcript for `session`: `<config>/projects/<project>/<session>.jsonl`,
+/// the config dir being `CLAUDE_CONFIG_DIR` or `~/.claude`.
+fn claude_transcript_exists(session: &str) -> bool {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude")));
+    let Some(projects) = config.map(|c| c.join("projects")) else {
+        // Nowhere to look: resume, as before.
+        return true;
+    };
+    let file = format!("{session}.jsonl");
+    std::fs::read_dir(&projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|dir| dir.path().join(&file).is_file())
+}
+
 /// The lineage of a row older than the column, from the stored rows above it.
 fn stored_lineage(row: &fleetos_store::Worker, rows: &[fleetos_store::Worker]) -> Vec<String> {
     let mut lineage = vec![row.supervisor.clone()];
@@ -1822,7 +1840,13 @@ impl Daemon {
                 tier: None,
                 model: row.model.clone(),
             };
-            match self.launch_worker(&row, row.session.clone(), choice) {
+            // A claude session that was never sent a message has no transcript, and
+            // `claude --resume` of it exits at once: start such a worker anew.
+            let resume = row
+                .session
+                .clone()
+                .filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s));
+            match self.launch_worker(&row, resume, choice) {
                 Ok(_) => {
                     // Its total so far lived in the daemon that ended: sum it again.
                     let usage = self.stored_usage(&row);
