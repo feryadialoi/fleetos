@@ -1527,9 +1527,10 @@ impl Daemon {
                 p.kind
             )));
         }
+        // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md).
         let mcp_all = match p.mcp.as_deref() {
-            None | Some("") | Some("config") => false,
-            Some("all") => true,
+            None | Some("") | Some("all") => true,
+            Some("config") => false,
             Some(other) => {
                 return Err(RpcError::invalid_params(format!(
                     "mcp: \"all\" (every server of your own session) or \"config\" ([workers] mcp), not {other:?}"
@@ -3563,7 +3564,7 @@ impl Daemon {
                 format!("task {} is being handed over already", old.id),
             ));
         }
-        let (old_kind, old_cwd, choice, lineage, mode) = {
+        let (old_kind, old_cwd, choice, lineage, mode, mcp_all) = {
             let workers = self.workers();
             let w = workers.get(&old.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", old.worker))
@@ -3574,6 +3575,8 @@ impl Daemon {
                 w.choice.clone(),
                 w.lineage.clone(),
                 w.info.mode(),
+                // The new worker keeps the tools the old one had.
+                w.mcp_all,
             )
         };
         let (worker, supervisor, root) = match p.to.parse::<AgentKind>() {
@@ -3586,7 +3589,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, false)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {

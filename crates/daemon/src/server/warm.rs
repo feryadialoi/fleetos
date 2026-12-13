@@ -291,21 +291,19 @@ impl Daemon {
         let p = match proc {
             Some(p) => p,
             None => {
-                // The same MCP servers a worker keeps (DESIGN.md section 9.9); with no plan,
-                // fleetos only.
+                // The same tools a worker has by default: every MCP server of the user's own
+                // session (specs/worker-tools.md).
                 let var = |name: &str| std::env::var_os(name);
-                let user_mcp = user_mcp::plan(
+                let user_mcp = user_mcp::all(
                     &user_mcp::Env { var: &var },
                     job.kind,
                     std::path::Path::new(&job.cwd),
-                    &self.cfg.workers.mcp,
                     self.cfg.workers.mcp_allow,
-                    &Paths::new(&self.home).worker_mcp(&job.endpoint),
                 )
                 .map(|(plan, _missing)| plan)
                 .unwrap_or_default();
                 let spec = Spec {
-                    mcp_all: false,
+                    mcp_all: true,
                     user_mcp,
                     name: job.endpoint.clone(),
                     kind: job.kind,

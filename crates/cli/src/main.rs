@@ -5,6 +5,9 @@ mod bench;
 mod events;
 mod hook;
 mod run;
+// Used by build.rs; here so its tests run.
+#[cfg(test)]
+mod version;
 mod schedule;
 mod script;
 mod stats;
@@ -20,11 +23,8 @@ use fleetos_daemon::{Client, Paths};
 use fleetos_proto::{Address, AgentKind};
 use serde_json::{Value, json};
 
-/// The release version CI stamps in through `FLEETOS_VERSION`, else the crate's.
-const VERSION: &str = match option_env!("FLEETOS_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// What `fleetos --version` says, made by build.rs (specs/version.md).
+const VERSION: &str = env!("FLEETOS_BUILD_VERSION");
 
 #[derive(Parser)]
 #[command(

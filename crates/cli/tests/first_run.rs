@@ -3,6 +3,18 @@
 
 mod common;
 
+/// A test build is a build from this checkout, so it says it is local, not a release.
+// spec: version.AC-005
+#[test]
+fn version_of_a_checkout_build_says_local_build() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fleetos"))
+        .arg("--version")
+        .output()
+        .expect("run fleetos --version");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.starts_with("fleetos ") && said.trim_end().ends_with("(local build)"), "{said}");
+}
+
 use std::path::Path;
 use std::process::{Command, Output};
 

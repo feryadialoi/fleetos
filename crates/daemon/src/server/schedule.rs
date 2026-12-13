@@ -108,11 +108,12 @@ pub(super) struct ScheduleParams {
     runs: Option<u32>,
 }
 
-/// A schedule's `mcp`: `"all"`, or `"config"` for none given.
+/// A schedule's `mcp`: `"all"`, the default, so a run has the user's own tools (specs/
+/// worker-tools.md R-005), or `"config"` for a lean run with only `[workers] mcp`.
 fn mcp_choice(mcp: Option<&str>) -> Result<&'static str, RpcError> {
     match mcp.map(str::trim) {
-        None | Some("") | Some("config") => Ok("config"),
-        Some("all") => Ok("all"),
+        None | Some("") | Some("all") => Ok("all"),
+        Some("config") => Ok("config"),
         Some(other) => Err(RpcError::invalid_params(format!(
             "mcp {other:?}: all (every server of your own session, claude.ai connectors too) or config ([workers] mcp)"
         ))),
