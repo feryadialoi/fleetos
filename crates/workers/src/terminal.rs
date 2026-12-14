@@ -63,13 +63,15 @@ const READY_FALLBACK: Duration = Duration::from_secs(10);
 const APPROVAL_HOOK_TIMEOUT_S: u64 = 86_400;
 
 /// The hook events a terminal worker is started with.
-pub const HOOK_EVENTS: [&str; 6] = [
+pub const HOOK_EVENTS: [&str; 7] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PermissionRequest",
     "PostToolUse",
     "Stop",
+    // A turn that ended on an API error, which fires no `Stop` (specs/api-error-turn.md).
+    "StopFailure",
 ];
 
 /// A terminal worker's PTY, shared by fleetosd's driver and everyone attached.
@@ -957,6 +959,21 @@ impl Driver {
                 // A turn that ended before the steer's interrupt landed goes on all the same.
                 if self.turn.is_some() && !self.go_on().await {
                     self.end_turn(Outcome::Done, last);
+                }
+            }
+            "StopFailure" => {
+                // The turn ended on an API error: no `Stop` comes, and the prompt takes input
+                // again. A steer waiting for the turn goes on now; otherwise the task failed.
+                self.release_perms();
+                self.read_transcript(true);
+                let error = ["/last_assistant_message", "/error"]
+                    .iter()
+                    .find_map(|k| str_at(&input, k))
+                    .unwrap_or("the turn ended on an API error")
+                    .to_owned();
+                let _ = reply.send(String::new());
+                if self.turn.is_some() && !self.go_on().await {
+                    self.end_turn(Outcome::Failed, Some(error));
                 }
             }
             _ => {
