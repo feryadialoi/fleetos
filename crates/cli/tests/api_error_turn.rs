@@ -1,0 +1,174 @@
+//! A Claude terminal worker whose turn ends on an API error (specs/api-error-turn.md): a real
+//! daemon, and a stand-in TUI that runs its hooks the way Claude Code 2.1.346 did with an
+//! unreachable API (SessionStart, UserPromptSubmit, then StopFailure and no Stop).
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use fleetos_daemon::{Client, Paths};
+use serde_json::{Value, json};
+
+use common::DaemonGuard;
+
+/// Says it takes input (OSC 7501), then for each prompt: `API-FAIL` fails on the API,
+/// `SLOW-FAIL` fails after a second (time for a steer), anything else ends normally.
+const TUI: &str = r#"#!/usr/bin/env python3
+import json, subprocess, sys, time
+args = sys.argv[1:]
+hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
+def hook(event, data):
+    cmd = hooks[event][0]["hooks"][0]["command"]
+    subprocess.run(cmd, shell=True, input=json.dumps({"hook_event_name": event, **data}), text=True, capture_output=True)
+def report(state):
+    sys.stdout.write("\x1b]7501;state=" + state + ":app=claude-code\x07"); sys.stdout.flush()
+hook("SessionStart", {"session_id": "s1"})
+report("idle")
+pasted = ""
+for raw in sys.stdin:
+    # One bracketed paste is one prompt, however many lines it has.
+    pasted += raw
+    if "\x1b[200~" in pasted and "\x1b[201~" not in pasted:
+        continue
+    line = pasted.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\x1b", "").strip()
+    pasted = ""
+    if not line:
+        continue
+    hook("UserPromptSubmit", {"prompt": line})
+    report("working")
+    if "API-FAIL" in line or "SLOW-FAIL" in line:
+        if "SLOW-FAIL" in line:
+            time.sleep(1.5)
+        hook("StopFailure", {"error": "server_error", "last_assistant_message": "API Error: Connection refused"})
+        # What Claude Code 2.1.346 reported after an API error: error, not idle.
+        report("error")
+    else:
+        hook("Stop", {"last_assistant_message": "did: " + line[:40]})
+        report("idle")
+"#;
+
+struct Daemon {
+    _dir: tempfile::TempDir,
+    _guard: DaemonGuard,
+    cwd: PathBuf,
+    rt: tokio::runtime::Runtime,
+    client: Client,
+}
+
+impl Daemon {
+    fn start() -> Daemon {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("h");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let tui = dir.path().join("claude");
+        common::write_script(&tui, TUI);
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n[workers]\nterminal = [\"claude\"]\n",
+                tui.display()
+            ),
+        )
+        .expect("config");
+        let guard = DaemonGuard::new(&home);
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(fleetos_daemon::ensure_running(
+            &Paths::new(&home),
+            std::path::Path::new(env!("CARGO_BIN_EXE_fleetos")),
+        ))
+        .expect("start daemon");
+        Daemon {
+            client: Client::new(Paths::new(&home)),
+            rt,
+            _guard: guard,
+            _dir: dir,
+            cwd,
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.rt
+            .block_on(self.client.call(method, params))
+            .unwrap_or_else(|e| panic!("{method}: {e:?}"))
+    }
+
+    fn worker(&self) -> String {
+        let v = self.call(
+            "spawn",
+            json!({ "as": "human", "kind": "claude", "cwd": self.cwd, "pane": false }),
+        );
+        let name = v["name"].as_str().expect("name").to_owned();
+        wait_for("the worker ready", || self.state(&name) == "idle");
+        name
+    }
+
+    fn state(&self, worker: &str) -> String {
+        let all = self.call("status", json!({ "as": "human" }));
+        all.as_array()
+            .and_then(|a| a.iter().find(|w| w["name"] == worker))
+            .and_then(|w| w["state"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn dispatch(&self, worker: &str, prompt: &str) -> String {
+        let v = self.call(
+            "dispatch",
+            json!({ "as": "human", "worker": worker, "prompt": prompt }),
+        );
+        v["task"].as_str().expect("task").to_owned()
+    }
+
+    /// The task's result once it has ended.
+    fn ended(&self, task: &str) -> Value {
+        let mut got = Value::Null;
+        wait_for("the task ending", || {
+            got = self.call("result", json!({ "as": "human", "task": task }));
+            !matches!(got["state"].as_str(), Some("running" | "queued") | None)
+        });
+        got
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// spec: api-error-turn.AC-001
+// spec: api-error-turn.AC-002
+#[test]
+fn a_turn_that_ends_on_an_api_error_fails_the_task_and_the_worker_goes_on() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let failed = d.ended(&d.dispatch(&w, "API-FAIL please"));
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed.to_string().contains("API Error: Connection refused"), "{failed}");
+    wait_for("the worker idle", || d.state(&w) == "idle");
+
+    let next = d.ended(&d.dispatch(&w, "try again"));
+    assert_eq!(next["state"], "done", "{next}");
+    assert!(next.to_string().contains("did: try again"), "{next}");
+}
+
+// spec: api-error-turn.AC-003
+#[test]
+fn a_steer_waiting_when_the_turn_fails_goes_on_with_the_task() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let task = d.dispatch(&w, "SLOW-FAIL please");
+    wait_for("the worker busy", || d.state(&w) == "busy");
+    d.call(
+        "steer",
+        json!({ "as": "human", "task": task, "text": "go on instead" }),
+    );
+    let ended = d.ended(&task);
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert!(ended.to_string().contains("did: go on instead"), "{ended}");
+}
