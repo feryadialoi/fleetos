@@ -25,7 +25,7 @@ args = sys.argv[1:]
 hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
 def hook(event, data):
     cmd = hooks[event][0]["hooks"][0]["command"]
-    subprocess.run(cmd, shell=True, input=json.dumps({"hook_event_name": event, **data}), text=True, capture_output=True)
+    return subprocess.run(cmd, shell=True, input=json.dumps({"hook_event_name": event, **data}), text=True, capture_output=True).stdout
 def report(state):
     sys.stdout.write("\x1b]7501;state=" + state + ":app=claude-code\x07"); sys.stdout.flush()
 hook("SessionStart", {"session_id": "s1"})
@@ -43,7 +43,39 @@ for raw in sys.stdin:
     open("prompts", "a").write(line + "\n")
     hook("UserPromptSubmit", {"prompt": line})
     report("working")
-    if "BG-JOB" in line or "BG-LONG" in line:
+    if "PERM-PAR" in line:
+        # Two calls of one message: `rm` waits on approval while `git diff` runs and ends.
+        rm = {"tool_name": "Bash", "tool_input": {"command": "rm build.log"}}
+        diff = {"tool_name": "Bash", "tool_input": {"command": "git diff"}}
+        answer = {}
+        def ask():
+            answer["out"] = hook("PermissionRequest", rm)
+        asking = threading.Thread(target=ask)
+        asking.start()
+        time.sleep(0.5)
+        hook("PreToolUse", diff)
+        hook("PostToolUse", diff)
+        open("diff-done", "w").write("")
+        asking.join()
+        allowed = '"allow"' in answer.get("out", "")
+        if allowed:
+            hook("PostToolUse", rm)
+        hook("Stop", {"last_assistant_message": "rm allowed" if allowed else "rm not answered", "background_tasks": []})
+        report("idle")
+    elif "PERM-ONE" in line:
+        # One call answered in Claude's own dialog: its hook is let go when the call ends.
+        rm = {"tool_name": "Bash", "tool_input": {"command": "rm build.log"}}
+        answer = {}
+        def ask():
+            answer["out"] = hook("PermissionRequest", rm)
+        asking = threading.Thread(target=ask)
+        asking.start()
+        time.sleep(0.5)
+        hook("PostToolUse", rm)
+        asking.join()
+        hook("Stop", {"last_assistant_message": "hook let go: " + repr(answer.get("out")), "background_tasks": []})
+        report("idle")
+    elif "BG-JOB" in line or "BG-LONG" in line:
         job = {"id": "b1", "type": "shell", "status": "running", "description": "e2e suite"}
         running.append(job)
         def done():
@@ -147,7 +179,7 @@ impl Daemon {
         let mut got = Value::Null;
         wait_for("the task ending", || {
             got = self.call("result", json!({ "as": "human", "task": task }));
-            !matches!(got["state"].as_str(), Some("running" | "queued") | None)
+            !matches!(got["state"].as_str(), Some("running" | "queued" | "awaiting_approval") | None)
         });
         got
     }
@@ -259,4 +291,50 @@ fn a_cancel_while_waiting_on_a_background_command_ends_the_task() {
     let ended = d.ended(&task);
     assert_eq!(ended["state"], "cancelled", "{ended}");
     assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+}
+
+impl Daemon {
+    /// The open approval requests of the human.
+    fn open_requests(&self) -> Vec<String> {
+        let open = self.call("approvals", json!({ "as": "human" }));
+        let list = open.get("approvals").unwrap_or(&open);
+        list.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r["request_id"].as_str().or(r["request"].as_str()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+// spec: parallel-approval.AC-001
+#[test]
+fn an_approval_stays_open_while_a_parallel_call_ends() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let task = d.dispatch(&w, "PERM-PAR clean up");
+    wait_for("the parallel call ending", || d.cwd.join("diff-done").exists());
+    std::thread::sleep(Duration::from_millis(300));
+    let open = d.open_requests();
+    assert_eq!(open.len(), 1, "{open:?}");
+    d.call(
+        "approve",
+        json!({ "as": "human", "request_id": open[0], "allow": true }),
+    );
+    let ended = d.ended(&task);
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["result"], "rm allowed", "{ended}");
+}
+
+// spec: parallel-approval.AC-002
+#[test]
+fn an_approval_answered_in_the_terminal_is_let_go_when_its_call_ends() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let ended = d.ended(&d.dispatch(&w, "PERM-ONE clean up"));
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["result"], "hook let go: ''", "{ended}");
+    assert!(d.open_requests().is_empty());
 }

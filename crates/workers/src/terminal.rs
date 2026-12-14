@@ -502,6 +502,7 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         offset: 0,
         turn: None,
         perms: HashMap::new(),
+        perm_calls: HashMap::new(),
         next: 0,
         ready_by: None,
     };
@@ -546,6 +547,15 @@ fn args(spec: &Spec, exe: &Path) -> Vec<String> {
 }
 
 /// The tool and what it would do, from agy's report of its dialog: `Approve Bash: rm -f x`.
+/// The call a Claude hook is about, the same for its `PermissionRequest` and `PostToolUse`:
+/// tool and input.
+fn call_of(hook: &Value) -> Value {
+    json!({
+        "tool": hook.get("tool_name").cloned().unwrap_or(Value::Null),
+        "input": hook.get("tool_input").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// The background commands a Claude `Stop` hook reports still running, by description.
 fn running_jobs(stop: &Value) -> Vec<String> {
     let Some(tasks) = stop.get("background_tasks").and_then(Value::as_array) else {
@@ -657,6 +667,9 @@ struct Driver {
     turn: Option<Turn>,
     /// Approvals waiting on fleetosd: request id -> the hook's reply.
     perms: HashMap<String, oneshot::Sender<String>>,
+    /// Each open approval's call, as `call_of` gives it, so a parallel call's end does not
+    /// settle it (specs/parallel-approval.md).
+    perm_calls: HashMap<String, Value>,
     next: u64,
     /// With no OSC 7501, when the worker counts as ready anyway.
     ready_by: Option<tokio::time::Instant>,
@@ -780,6 +793,7 @@ impl Driver {
                     self.answer_dialog(allow, note).await;
                     return;
                 }
+                self.perm_calls.remove(&request);
                 let Some(reply) = self.perms.remove(&request) else {
                     self.emit(Event::Note {
                         text: format!("no open permission request {request}"),
@@ -994,11 +1008,22 @@ impl Driver {
                     full: text_of(&tool_input),
                 });
                 // Answered by Command::Answer, or released once answered in the terminal.
+                self.perm_calls.insert(request.clone(), call_of(&input));
                 self.perms.insert(request, reply);
             }
             "PostToolUse" => {
-                // A request still open here was answered in Claude's own dialog.
-                self.release_perms();
+                // This call's request, still open here, was answered in Claude's own dialog.
+                // A parallel call's end says nothing about the others.
+                let call = call_of(&input);
+                let answered: Vec<String> = self
+                    .perm_calls
+                    .iter()
+                    .filter(|(_, c)| **c == call)
+                    .map(|(r, _)| r.clone())
+                    .collect();
+                for request in answered {
+                    self.release_perm(&request);
+                }
                 self.read_transcript(true);
                 let _ = reply.send(String::new());
             }
@@ -1056,9 +1081,21 @@ impl Driver {
     /// Let go of approvals answered in the terminal: their hooks print nothing, and fleetosd
     /// forgets them.
     fn release_perms(&mut self) {
+        self.perm_calls.clear();
         for (request, reply) in self.perms.drain() {
             let _ = reply.send(String::new());
             let _ = self.ev.send(Event::ApprovalSettled { request });
+        }
+    }
+
+    /// Let go of one approval answered in the terminal.
+    fn release_perm(&mut self, request: &str) {
+        self.perm_calls.remove(request);
+        if let Some(reply) = self.perms.remove(request) {
+            let _ = reply.send(String::new());
+            let _ = self.ev.send(Event::ApprovalSettled {
+                request: request.to_owned(),
+            });
         }
     }
 
