@@ -887,11 +887,24 @@ impl Daemon {
             let line = format!("fleetos console shows what {worker} did");
             self.tell_human(&schedule, outcome, &line);
         }
-        // After the caller is done with the worker's slot.
+        // Kept up for `schedule_keep_s` first, so a person can still attach, read or give it a
+        // follow-up (specs/schedule-keep.md); after the caller is done with the worker's slot.
+        let keep = std::time::Duration::from_secs(self.cfg.workers.schedule_keep_s);
         let d = self.clone();
         let worker = worker.to_owned();
         tokio::spawn(async move {
-            let _ = d.kill_worker(KillParams::by_human(&worker));
+            loop {
+                tokio::time::sleep(keep).await;
+                match d.worker_idle(&worker) {
+                    // Busy with a follow-up: another full keep from now.
+                    Some(false) => continue,
+                    Some(true) => {
+                        let _ = d.kill_worker(KillParams::by_human(&worker));
+                    }
+                    None => {}
+                }
+                return;
+            }
         });
     }
 

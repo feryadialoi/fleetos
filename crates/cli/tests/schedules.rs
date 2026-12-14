@@ -25,6 +25,10 @@ while read -r line; do
     *'cannot-do'*)
       say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"I looked for the tools.\n\nNOT DONE: the tools it needs are not loaded."}],"usage":{"input":10,"output":2}}}'
       say '{"type":"agent_settled","aborted":false}' ;;
+    *'slow-follow-up'*)
+      sleep 4
+      say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"followed up"}],"usage":{"input":10,"output":2}}}'
+      say '{"type":"agent_settled","aborted":false}' ;;
     *'"type":"prompt"'*)
       say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"checked"}],"usage":{"input":10,"output":2}}}'
       say '{"type":"agent_settled","aborted":false}' ;;
@@ -178,7 +182,8 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn a_run_spawns_a_worker_for_the_task_and_ends_it_with_the_task() {
-    let d = Daemon::start();
+    // Ended at once, as before the keep (specs/schedule-keep.md R-002).
+    let d = Daemon::start_with("[workers]\nschedule_keep_s = 0\n");
     let added = d.add("human", "Nightly Build Check", "0 2 * * 1-5");
     assert_eq!(added["name"], "nightly-build-check");
     assert_eq!(added["state"], "on");
@@ -500,4 +505,57 @@ fn a_run_whose_agent_could_not_do_it_fails_and_says_so() {
     assert_eq!(r["outcome"], "failed", "not done is no done: {r}");
     assert_eq!(r["task_state"], "failed", "{r}");
     wait_for("the human being told", || d.told().contains("standup: failed"));
+}
+
+/// The run's worker as `status` shows it, when it is up.
+fn live_worker(d: &Daemon, name: &str) -> Option<Value> {
+    d.workers()
+        .into_iter()
+        .find(|w| w["name"] == name && w["state"] != "exited")
+}
+
+// spec: schedule-keep.AC-001
+// spec: schedule-keep.AC-002
+#[test]
+fn a_runs_worker_stays_up_for_the_keep_then_exits() {
+    let d = Daemon::start_with("[workers]\nschedule_keep_s = 2\n");
+    d.add("human", "Nightly Build Check", "0 2 * * 1-5");
+    d.call(
+        "schedule",
+        json!({ "as": "human", "op": "run", "name": "nightly-build-check" }),
+    );
+    wait_for("the run ending done", || {
+        d.list()[0]["runs"][0]["outcome"] == "done"
+    });
+    let kept = live_worker(&d, "pi.nightly-build-check").expect("kept after its run");
+    assert_eq!(kept["state"], "idle", "{kept}");
+    wait_for("the worker exiting after its keep", || {
+        live_worker(&d, "pi.nightly-build-check").is_none()
+    });
+}
+
+// spec: schedule-keep.AC-004
+#[test]
+fn a_kept_worker_busy_when_its_keep_runs_out_gets_another_keep() {
+    let d = Daemon::start_with("[workers]\nschedule_keep_s = 2\n");
+    d.add("human", "Nightly Build Check", "0 2 * * 1-5");
+    d.call(
+        "schedule",
+        json!({ "as": "human", "op": "run", "name": "nightly-build-check" }),
+    );
+    wait_for("the run ending done", || {
+        d.list()[0]["runs"][0]["outcome"] == "done"
+    });
+    let ended = Instant::now();
+    // A follow-up that runs 4 s, past the 2 s keep.
+    d.call(
+        "dispatch",
+        json!({ "as": "human", "worker": "pi.nightly-build-check", "prompt": "slow-follow-up" }),
+    );
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(ended.elapsed()));
+    let busy = live_worker(&d, "pi.nightly-build-check").expect("still up while busy");
+    assert_eq!(busy["state"], "busy", "{busy}");
+    wait_for("the worker exiting after another idle keep", || {
+        live_worker(&d, "pi.nightly-build-check").is_none()
+    });
 }
