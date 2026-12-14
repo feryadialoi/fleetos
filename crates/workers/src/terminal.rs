@@ -546,6 +546,24 @@ fn args(spec: &Spec, exe: &Path) -> Vec<String> {
 }
 
 /// The tool and what it would do, from agy's report of its dialog: `Approve Bash: rm -f x`.
+/// The background commands a Claude `Stop` hook reports still running, by description.
+fn running_jobs(stop: &Value) -> Vec<String> {
+    let Some(tasks) = stop.get("background_tasks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    tasks
+        .iter()
+        .filter(|t| str_at(t, "/status") == Some("running"))
+        .map(|t| {
+            ["/description", "/command", "/id"]
+                .iter()
+                .find_map(|k| str_at(t, k))
+                .unwrap_or("background job")
+                .to_owned()
+        })
+        .collect()
+}
+
 fn dialog_request(msg: &str) -> (String, String) {
     let line = msg.lines().next().unwrap_or("").trim();
     match line.strip_prefix("Approve ").and_then(|r| r.split_once(": ")) {
@@ -605,6 +623,9 @@ struct Turn {
     text: String,
     /// Usage per model message of this turn; a message's last transcript line has its total.
     usage: HashMap<String, Value>,
+    /// Stopped with background commands running: the text it stopped with. The task goes on
+    /// until a stop with none running (specs/background-turn.md).
+    waiting: Option<String>,
 }
 
 impl Turn {
@@ -612,6 +633,7 @@ impl Turn {
         Turn {
             ours,
             cancelling: false,
+            waiting: None,
             after: None,
             text: String::new(),
             usage: HashMap::new(),
@@ -704,6 +726,33 @@ impl Driver {
             self.backlog.push(cmd);
             return;
         }
+        // Waiting on background commands, no turn runs: a steer is typed at once, a cancel or
+        // the end of the wait ends the task now.
+        if let Some(waited) = self.turn.as_ref().and_then(|t| t.waiting.clone()) {
+            match cmd {
+                Command::Steer(text) | Command::Prompt(text) => {
+                    if let Some(t) = self.turn.as_mut() {
+                        t.waiting = None;
+                    }
+                    self.type_text(&text).await;
+                    return;
+                }
+                Command::Cancel => {
+                    self.end_turn(Outcome::Cancelled, Some(waited));
+                    return;
+                }
+                Command::StopBackground => {
+                    self.emit(Event::Note {
+                        text: "the background commands were left running: a terminal worker \
+                               cannot stop them"
+                            .into(),
+                    });
+                    self.end_turn(Outcome::Done, Some(waited));
+                    return;
+                }
+                Command::Answer { .. } => {}
+            }
+        }
         match cmd {
             Command::Prompt(text) => self.start_turn(&text).await,
             Command::Steer(text) if self.turn.is_none() => self.start_turn(&text).await,
@@ -790,7 +839,9 @@ impl Driver {
             "idle" if !self.ready => self.become_ready().await,
             "idle" => {
                 // Idle in the middle of a turn: it was interrupted (Esc), which no hook reports.
-                if self.turn.is_some() && !self.go_on().await {
+                // A turn waiting on background commands stopped already and goes on.
+                let waiting = self.turn.as_ref().is_some_and(|t| t.waiting.is_some());
+                if self.turn.is_some() && !waiting && !self.go_on().await {
                     self.release_perms();
                     self.end_turn(Outcome::Cancelled, None);
                 }
@@ -957,9 +1008,29 @@ impl Driver {
                 let last = str_at(&input, "/last_assistant_message").map(str::to_owned);
                 let _ = reply.send(String::new());
                 // A turn that ended before the steer's interrupt landed goes on all the same.
-                if self.turn.is_some() && !self.go_on().await {
-                    self.end_turn(Outcome::Done, last);
+                if self.turn.is_none() || self.go_on().await {
+                    return;
                 }
+                // Background commands still running: Claude wakes the session when they end,
+                // and the task goes on until then (specs/background-turn.md).
+                let jobs = running_jobs(&input);
+                if let Some(t) = self.turn.as_mut()
+                    && !jobs.is_empty()
+                    && !t.cancelling
+                {
+                    if t.waiting.replace(last.unwrap_or_default()).is_none() {
+                        self.emit(Event::Note {
+                            text: format!(
+                                "turn ended with {} background job(s) running, waiting for them: {}",
+                                jobs.len(),
+                                jobs.join("; ")
+                            ),
+                        });
+                        self.emit(Event::BackgroundWait { jobs });
+                    }
+                    return;
+                }
+                self.end_turn(Outcome::Done, last);
             }
             "StopFailure" => {
                 // The turn ended on an API error: no `Stop` comes, and the prompt takes input
