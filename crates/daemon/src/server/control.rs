@@ -2721,6 +2721,15 @@ impl Daemon {
             .is_some_and(|w| w.info.state != "exited")
     }
 
+
+
+    /// Whether worker `name` has no task running or waiting; `None` when it is gone or exited.
+    pub(super) fn worker_idle(&self, name: &str) -> Option<bool> {
+        let workers = self.workers();
+        let w = workers.get(name).filter(|w| w.info.state != "exited")?;
+        Some(w.info.current_task.is_none() && w.queue.is_empty() && w.info.state == "idle")
+    }
+
     /// Mail to a FleetOS worker, handed to it at once (specs/messaging.md): a worker has no
     /// hooks, so mail it is not given is never seen. A busy worker is steered with it; an idle
     /// one gets it as a task from its supervisor. A worker starting or waiting on an approval

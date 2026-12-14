@@ -257,6 +257,10 @@ pub struct WorkersConfig {
     /// A task whose final text has arrived but whose worker still waits on background jobs
     /// ends after this many seconds, and the jobs are stopped.
     pub background_wait_s: u64,
+    /// A scheduled run's worker stays up this many seconds after its run ends, so a person can
+    /// still attach, read or give it a follow-up, then exits; one busy then gets another full
+    /// keep. `0` ends it at once (specs/schedule-keep.md).
+    pub schedule_keep_s: u64,
     /// Kinds whose workers run their real TUI in a terminal fleetosd holds, which a person can
     /// join with `fleetos attach`, rather than headless: `claude` and `agy` can.
     pub terminal: Vec<AgentKind>,
@@ -271,6 +275,7 @@ impl Default for WorkersConfig {
             context_warn_tokens: 150_000,
             max_steps_without_change: 0,
             background_wait_s: 300,
+            schedule_keep_s: 3600,
             terminal: Vec::new(),
         }
     }
@@ -362,6 +367,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: schedule-keep.AC-003
+    #[test]
+    fn a_scheduled_runs_worker_is_kept_an_hour_by_default() {
+        let cfg: Config = toml::from_str("").expect("parse");
+        assert_eq!(cfg.workers.schedule_keep_s, 3600);
+        let cfg: Config = toml::from_str("[workers]\nschedule_keep_s = 0\n").expect("parse");
+        assert_eq!(cfg.workers.schedule_keep_s, 0);
+    }
 
     #[test]
     fn tier_resolution_order() {
