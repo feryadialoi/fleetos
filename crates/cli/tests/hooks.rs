@@ -85,10 +85,10 @@ fn hooks_hand_each_session_its_mail() {
     let (code, stdout, _) = out(&hook(&home, &["--kind", "claude", "busy"]));
     assert_eq!(code, Some(0));
     assert!(
-        stdout.starts_with("FleetOS: 1 new message for you (claude.p.1)."),
+        stdout.starts_with("FleetOS mail. A message from another agent"),
         "{stdout}"
     );
-    assert!(stdout.contains("ask from pi.q.1"), "{stdout}");
+    assert!(stdout.contains("Question from pi.q.1. Answer expected"), "{stdout}");
     assert!(stdout.contains("name a prime"), "{stdout}");
     let inbox = a.tool("fleetos_inbox", json!({}));
     assert_eq!(inbox, json!({ "pending": true }), "{inbox}");
@@ -97,7 +97,7 @@ fn hooks_hand_each_session_its_mail() {
     let id = stdout
         .split("message_id ")
         .nth(1)
-        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.lines().next())
         .expect("message id in the text");
     a.tool("fleetos_reply", json!({ "message_id": id, "text": "7" }));
     let back = b.tool(
@@ -139,7 +139,7 @@ fn hooks_hand_each_session_its_mail() {
     assert!(
         v["reason"]
             .as_str()
-            .is_some_and(|r| r.contains("ask from pi.q.1")),
+            .is_some_and(|r| r.contains("Question from pi.q.1")),
         "{v}"
     );
     ask(&mut b, "claude.p.1", "x");
@@ -204,12 +204,12 @@ fn a_nudge_cuts_a_long_message_and_the_inbox_has_it_whole() {
     b.tool("fleetos_send", json!({ "to": "claude.p.1", "text": "short one" }));
     let (code, stdout, _) = out(&hook(&home, &["--kind", "claude", "busy"]));
     assert_eq!(code, Some(0));
-    assert!(stdout.starts_with("FleetOS: 2 new messages"), "{stdout}");
+    assert_eq!(stdout.matches("Message from pi.q.1.").count(), 2, "{stdout}");
     let kept = stdout.matches('#').count();
     assert!(kept > 1900 && kept < 2000, "{kept}");
-    let note = format!("#\n(cut, {} more characters: fleetos_inbox)\n---", 5000 - kept);
+    let note = format!("#\n(cut, {} more characters: fleetos_inbox)\n", 5000 - kept);
     assert!(stdout.contains(&note), "{stdout}");
-    assert!(stdout.contains("---\nshort one\n---"), "{stdout}");
+    assert!(stdout.contains("No answer needed.\nshort one\n"), "{stdout}");
 
     // The pointer holds: the cut message is in the inbox whole, the short one is not repeated.
     let inbox = a.tool("fleetos_inbox", json!({}));

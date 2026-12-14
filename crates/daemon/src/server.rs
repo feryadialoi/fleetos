@@ -69,6 +69,9 @@ struct Daemon {
     /// Asks a wake is answering. The woken turn's final text is the reply, so fleetos_reply on
     /// them is refused; otherwise the sender gets two replies.
     waking: Mutex<HashSet<Uuid>>,
+    /// Asks handed to a worker as a task, by task (specs/messaging.md R-011): the task's final
+    /// text answers each one the worker did not answer itself.
+    mail_asks: Mutex<HashMap<Uuid, Vec<Envelope>>>,
     /// Persistent workers (DESIGN.md section 9). They die with the daemon.
     workers: Mutex<control::Workers>,
     /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
@@ -232,6 +235,7 @@ pub async fn serve_in(
         exe,
         wakes_per_thread: Mutex::new(HashMap::new()),
         waking: Mutex::new(HashSet::new()),
+        mail_asks: Mutex::new(HashMap::new()),
         workers: Mutex::default(),
         mesh,
         nudges: nudge::NudgeState::default(),
@@ -592,6 +596,7 @@ impl Daemon {
             }
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
+            "push" => self.push(params(req.params)?).await,
             // A script's run id is cancelled like a task (DESIGN.md section 16.34).
             "cancel" if self.is_script(&req.params) => self.script_cancel(params(req.params)?),
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
@@ -828,9 +833,25 @@ impl Daemon {
         env: &Envelope,
         caller: Option<&str>,
     ) -> Result<(String, bool), RpcError> {
+        // A worker by name, read before the store is locked: one whose agent registered no
+        // endpoint (pi runs without MCP) still gets its mail (specs/messaging.md R-010).
+        let worker = match &env.to {
+            Address::Endpoint { name, host: None } if self.is_live_worker(name) => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
         let (to_endpoint, wake) = {
             let mut store = self.store();
-            let (to_endpoint, wake) = match self.resolve(&store, &env.to, caller.unwrap_or("")) {
+            let resolved = match (self.resolve(&store, &env.to, caller.unwrap_or("")), &worker) {
+                (Err(e), Some(name))
+                    if matches!(e.reason(), Some("unknown_endpoint" | "no_live_endpoint")) =>
+                {
+                    Ok(name.clone())
+                }
+                (r, _) => r,
+            };
+            let (to_endpoint, wake) = match resolved {
                 // Live only as a warm answerer (DESIGN.md 16.9): an ask is its next turn, and
                 // a tell finds nobody, as it would without the warm process.
                 Ok(name) if self.warm.has(&name) => {
@@ -894,6 +915,10 @@ impl Daemon {
         self.notify.notify_waiters();
         if !woken && env.kind == MessageKind::Ask {
             self.poke_pane(&to_endpoint);
+        }
+        // A FleetOS worker has no hooks: it gets its mail now (specs/messaging.md).
+        if !woken && self.workers().contains_key(&to_endpoint) {
+            self.deliver_to_worker(&to_endpoint);
         }
         Ok((to_endpoint, woken))
     }
@@ -1053,17 +1078,23 @@ impl Daemon {
                 ask.error(from, "wake_failed", format!("wake failed: {msg}"))
             }
         };
+        self.post_reply(ask, &env);
+    }
+
+    /// Send `env`, a reply or error to `ask` made by fleetosd for its answerer, back to the
+    /// asker: here, or to the paired host it came from.
+    pub(super) fn post_reply(self: &Arc<Self>, ask: &Envelope, env: &Envelope) {
         match &ask.from {
             Address::Endpoint {
                 name,
                 host: Some(host),
             } => {
                 // Logged here under the sender's address, as `reply` does.
-                if let Err(e) = self.store().insert(&env, &format!("{name}@{host}")) {
-                    eprintln!("fleetosd: could not log wake reply: {e}");
+                if let Err(e) = self.store().insert(env, &format!("{name}@{host}")) {
+                    eprintln!("fleetosd: could not log reply: {e}");
                 }
-                if let Err(e) = self.forward(host, &env) {
-                    eprintln!("fleetosd: could not send wake reply to {host}: {}", e.message);
+                if let Err(e) = self.forward(host, env) {
+                    eprintln!("fleetosd: could not send reply to {host}: {}", e.message);
                 }
             }
             other => {
@@ -1071,11 +1102,12 @@ impl Daemon {
                     Address::Endpoint { name, .. } => name.clone(),
                     other => other.to_string(),
                 };
-                if let Err(e) = self.store().insert(&env, &back_to) {
-                    eprintln!("fleetosd: could not store wake reply: {e}");
+                if let Err(e) = self.store().insert(env, &back_to) {
+                    eprintln!("fleetosd: could not store reply: {e}");
                 }
             }
         }
+        self.notify.notify_waiters();
     }
 
     async fn wake_turn(

@@ -41,6 +41,57 @@ impl Drop for Reaped {
     }
 }
 
+/// A claude worker spawned with no `mcp` has every tool of the user's own session: no
+/// `--strict-mcp-config`, so plugins (SpecOS, CodeOS, PlanOS) and config servers load.
+// spec: worker-tools.AC-001
+// spec: worker-tools.AC-002
+// spec: worker-tools.AC-004
+#[test]
+fn a_claude_worker_has_the_users_whole_toolset_by_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("home");
+    let script = dir.path().join("claude.sh");
+    std::fs::write(&script, CLAUDE).expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).expect("user home");
+    let config = format!(
+        "[wake]\nenabled = false\n[workers]\nmcp = [\"memoryos\"]\n[programs]\nclaude = \"{}\"\n",
+        script.display()
+    );
+    std::fs::write(home.join("config.toml"), config).expect("config");
+    let daemon = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+        .arg("daemon")
+        .env("FLEETOS_HOME", &home)
+        .env("HOME", &user)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start daemon");
+    let _daemon = Reaped(daemon);
+    let _stop = DaemonGuard::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let client = Client::new(Paths::new(&home));
+    wait_for("the daemon answering", || {
+        rt.block_on(client.call("ping", json!(null))).is_ok()
+    });
+
+    let refused = rt
+        .block_on(client.call("spawn", json!({ "as": "human", "kind": "claude", "cwd": dir.path(), "mcp": "some" })))
+        .expect_err("mcp some is refused")
+        .to_string();
+    assert!(refused.contains("all") && refused.contains("config"), "{refused}");
+
+    rt.block_on(client.call("spawn", json!({ "as": "human", "kind": "claude", "cwd": dir.path() })))
+        .expect("spawn");
+    wait_for("the worker starting", || dir.path().join("args").exists());
+    let args = std::fs::read_to_string(dir.path().join("args")).expect("args");
+    assert!(!args.lines().any(|a| a == "--strict-mcp-config"), "{args}");
+    assert!(args.contains(r#""fleetos""#), "fleetos is still attached: {args}");
+}
+
 #[test]
 fn a_claude_worker_starts_only_the_named_servers_of_the_users() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -85,7 +136,9 @@ fn a_claude_worker_starts_only_the_named_servers_of_the_users() {
         rt.block_on(client.call(method, params))
             .unwrap_or_else(|e| panic!("{method}: {e}"))
     };
-    let params = json!({ "as": "human", "kind": "claude", "cwd": dir.path() });
+    // A lean worker, asked for on purpose.
+    // spec: worker-tools.AC-003
+    let params = json!({ "as": "human", "kind": "claude", "cwd": dir.path(), "mcp": "config" });
     let worker = call("spawn", params)["name"]
         .as_str()
         .expect("name")

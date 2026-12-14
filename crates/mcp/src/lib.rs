@@ -167,6 +167,7 @@ pub async fn serve(cfg: Config) -> std::io::Result<()> {
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut pushing = false;
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -179,7 +180,13 @@ pub async fn serve(cfg: Config) -> std::io::Result<()> {
             }
         };
         let Some(id) = msg.get("id").cloned() else {
-            continue; // a notification, such as notifications/initialized
+            // A notification. Once the session is ready, a channel session starts taking its
+            // mail as it arrives.
+            if msg["method"] == "notifications/initialized" && channel_on() && !pushing {
+                pushing = true;
+                tokio::spawn(push_mail(state.clone(), tx.clone()));
+            }
+            continue;
         };
         let method = msg
             .get("method")
@@ -200,6 +207,59 @@ pub async fn serve(cfg: Config) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether this session takes its mail pushed in (specs/messaging.md R-007): set by
+/// `fleetos claude`, which starts Claude Code with the channel flag for this server.
+fn channel_on() -> bool {
+    std::env::var("FLEETOS_CHANNEL").is_ok_and(|v| v == "1")
+}
+
+/// The server's capabilities: tools, and Claude Code's channel in a channel session.
+fn capabilities() -> Value {
+    if channel_on() {
+        json!({ "tools": {}, "experimental": { "claude/channel": {} } })
+    } else {
+        json!({ "tools": {} })
+    }
+}
+
+/// Push each piece of mail into the session as it arrives: one `push` call waits in fleetosd
+/// for it, so nothing polls. When fleetosd is away, try again after a pause that grows to 30 s.
+async fn push_mail(state: Arc<State>, tx: mpsc::UnboundedSender<Value>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match state.call_as("push", json!({ "timeout_s": 3600 })).await {
+            Ok(got) => {
+                backoff = Duration::from_secs(1);
+                let text = got["text"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let first = &got["messages"][0];
+                let note = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/claude/channel",
+                    "params": {
+                        "content": text,
+                        "meta": {
+                            "from": first["from"].as_str().unwrap_or(""),
+                            "kind": first["kind"].as_str().unwrap_or(""),
+                            "message_id": first["id"].as_str().unwrap_or(""),
+                        },
+                    },
+                });
+                if tx.send(note).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("fleetos mcp: waiting for mail: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
 async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value {
     match method {
         "initialize" => {
@@ -211,7 +271,7 @@ async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value 
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": {} },
+                    "capabilities": capabilities(),
                     "serverInfo": { "name": "fleetos", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": INSTRUCTIONS,
                 }),

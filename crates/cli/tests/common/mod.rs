@@ -14,9 +14,24 @@ pub struct Mcp {
     stdin: ChildStdin,
     rx: mpsc::Receiver<Value>,
     next: u64,
+    /// The server's answer to `initialize`.
+    pub init: Value,
 }
 
 impl Mcp {
+    /// The next notification named `method` the server writes within `within`; others are
+    /// skipped.
+    pub fn notification(&mut self, method: &str, within: Duration) -> Option<Value> {
+        let end = std::time::Instant::now() + within;
+        loop {
+            let left = end.checked_duration_since(std::time::Instant::now())?;
+            let msg = self.rx.recv_timeout(left).ok()?;
+            if msg.get("id").is_none() && msg["method"] == json!(method) {
+                return Some(msg);
+            }
+        }
+    }
+
     pub fn start(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         cmd.args(["mcp", "--kind", kind, "--project", project]);
@@ -98,12 +113,14 @@ impl Mcp {
             stdin,
             rx,
             next: 1,
+            init: Value::Null,
         };
         let init = m.request(
             "initialize",
             json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
         );
         assert_eq!(init["serverInfo"]["name"], json!("fleetos"));
+        m.init = init;
         writeln!(
             m.stdin,
             "{}",

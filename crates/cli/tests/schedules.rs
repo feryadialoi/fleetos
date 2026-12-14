@@ -454,7 +454,8 @@ fn a_schedule_can_give_its_runs_every_mcp_server_of_the_users_session() {
                 "kind": "claude", "tier": "fast", "cwd": d.cwd, "prompt": "write the update",
                 "why": "the daily update" }),
     );
-    assert!(added["how"]["mcp"].as_str().unwrap_or("").starts_with("only [workers] mcp"), "{added}");
+    // spec: worker-tools.AC-006
+    assert!(added["how"]["mcp"].as_str().unwrap_or("").starts_with("all of your own"), "{added}");
     let run_once = |n: usize| {
         d.call("schedule", json!({ "as": "human", "op": "run", "name": "standup" }));
         wait_for("the run ending", || {
@@ -463,7 +464,7 @@ fn a_schedule_can_give_its_runs_every_mcp_server_of_the_users_session() {
         });
     };
     run_once(1);
-    assert!(d.args()[0].contains("--strict-mcp-config"), "{:?}", d.args());
+    assert!(!d.args()[0].contains("--strict-mcp-config"), "{:?}", d.args());
 
     // Not for an agent to change: what a run reaches is the human's to say.
     let agent = d.call("spawn", json!({ "as": "human", "kind": "pi", "cwd": d.cwd }))["name"]
@@ -475,10 +476,10 @@ fn a_schedule_can_give_its_runs_every_mcp_server_of_the_users_session() {
     let bad = d.refused(json!({ "as": "human", "op": "mcp", "name": "standup", "mcp": "some" }));
     assert!(bad.contains("all") && bad.contains("config"), "{bad}");
 
-    let set = d.call("schedule", json!({ "as": "human", "op": "mcp", "name": "standup", "mcp": "all" }));
-    assert!(set["how"]["mcp"].as_str().unwrap_or("").starts_with("all of your own"), "{set}");
+    let set = d.call("schedule", json!({ "as": "human", "op": "mcp", "name": "standup", "mcp": "config" }));
+    assert!(set["how"]["mcp"].as_str().unwrap_or("").starts_with("only [workers] mcp"), "{set}");
     run_once(2);
-    assert!(!d.args()[1].contains("--strict-mcp-config"), "{:?}", d.args());
+    assert!(d.args()[1].contains("--strict-mcp-config"), "{:?}", d.args());
 }
 
 #[test]
