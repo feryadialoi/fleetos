@@ -1,6 +1,8 @@
-//! A Claude terminal worker whose turn ends on an API error (specs/api-error-turn.md): a real
-//! daemon, and a stand-in TUI that runs its hooks the way Claude Code 2.1.346 did with an
-//! unreachable API (SessionStart, UserPromptSubmit, then StopFailure and no Stop).
+//! Claude terminal workers' turns against a real daemon and a stand-in TUI that runs its hooks
+//! the way Claude Code 2.1.346 did: a turn that ends on an API error (SessionStart,
+//! UserPromptSubmit, then StopFailure and no Stop; specs/api-error-turn.md), and a turn that
+//! stops with a background command running (`Stop` lists it in `background_tasks`; when it ends
+//! Claude runs a `<task-notification>` turn of its own; specs/background-turn.md).
 
 mod common;
 
@@ -13,9 +15,12 @@ use serde_json::{Value, json};
 use common::DaemonGuard;
 
 /// Says it takes input (OSC 7501), then for each prompt: `API-FAIL` fails on the API,
-/// `SLOW-FAIL` fails after a second (time for a steer), anything else ends normally.
+/// `SLOW-FAIL` fails after a second (time for a steer), `BG-JOB` and `BG-LONG` stop with a
+/// background command running for 1.5 s or 6 s, anything else ends normally. Every prompt is
+/// appended to the file `prompts` in its working directory.
 const TUI: &str = r#"#!/usr/bin/env python3
-import json, subprocess, sys, time
+import json, subprocess, sys, threading, time
+running = []
 args = sys.argv[1:]
 hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
 def hook(event, data):
@@ -35,16 +40,26 @@ for raw in sys.stdin:
     pasted = ""
     if not line:
         continue
+    open("prompts", "a").write(line + "\n")
     hook("UserPromptSubmit", {"prompt": line})
     report("working")
-    if "API-FAIL" in line or "SLOW-FAIL" in line:
+    if "BG-JOB" in line or "BG-LONG" in line:
+        job = {"id": "b1", "type": "shell", "status": "running", "description": "e2e suite"}
+        running.append(job)
+        def done():
+            running.remove(job)
+            hook("UserPromptSubmit", {"prompt": "<task-notification>b1 completed</task-notification>"})
+            hook("Stop", {"last_assistant_message": "suite passed", "background_tasks": []})
+        threading.Timer(1.5 if "BG-JOB" in line else 6, done).start()
+        hook("Stop", {"last_assistant_message": "started the suite", "background_tasks": list(running)})
+    elif "API-FAIL" in line or "SLOW-FAIL" in line:
         if "SLOW-FAIL" in line:
             time.sleep(1.5)
         hook("StopFailure", {"error": "server_error", "last_assistant_message": "API Error: Connection refused"})
         # What Claude Code 2.1.346 reported after an API error: error, not idle.
         report("error")
     else:
-        hook("Stop", {"last_assistant_message": "did: " + line[:40]})
+        hook("Stop", {"last_assistant_message": "did: " + line[:40], "background_tasks": list(running)})
         report("idle")
 "#;
 
@@ -58,6 +73,11 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Daemon::start_with("")
+    }
+
+    /// With more `[workers]` settings.
+    fn start_with(workers: &str) -> Daemon {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("h");
         let cwd = dir.path().join("proj");
@@ -68,7 +88,7 @@ impl Daemon {
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n[workers]\nterminal = [\"claude\"]\n",
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n[workers]\nterminal = [\"claude\"]\n{workers}",
                 tui.display()
             ),
         )
@@ -171,4 +191,72 @@ fn a_steer_waiting_when_the_turn_fails_goes_on_with_the_task() {
     let ended = d.ended(&task);
     assert_eq!(ended["state"], "done", "{ended}");
     assert!(ended.to_string().contains("did: go on instead"), "{ended}");
+}
+
+impl Daemon {
+    /// The prompts the stand-in TUI has taken.
+    fn prompts(&self) -> String {
+        std::fs::read_to_string(self.cwd.join("prompts")).unwrap_or_default()
+    }
+
+    /// Give `prompt` and wait until its turn has stopped with the background command running.
+    fn waiting(&self, worker: &str, prompt: &str) -> String {
+        let task = self.dispatch(worker, prompt);
+        wait_for("the turn stopping", || self.prompts().contains(prompt));
+        std::thread::sleep(Duration::from_millis(700));
+        task
+    }
+}
+
+// spec: background-turn.AC-001
+#[test]
+fn a_turn_that_stops_with_a_background_command_running_ends_when_it_has() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let ended = d.ended(&d.dispatch(&w, "BG-JOB run the suite"));
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["result"], "suite passed", "{ended}");
+}
+
+// spec: background-turn.AC-002
+#[test]
+fn the_background_wait_is_bounded() {
+    let d = Daemon::start_with("background_wait_s = 1\n");
+    let w = d.worker();
+    let at = Instant::now();
+    let ended = d.ended(&d.dispatch(&w, "BG-LONG run the suite"));
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["result"], "started the suite", "{ended}");
+    assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+}
+
+// spec: background-turn.AC-003
+#[test]
+fn a_steer_while_waiting_on_a_background_command_is_typed_at_once() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let task = d.waiting(&w, "BG-LONG run the suite");
+    d.call(
+        "steer",
+        json!({ "as": "human", "task": task, "text": "also check the logs" }),
+    );
+    wait_for("the steer typed", || d.prompts().contains("also check the logs"));
+    let now = d.call("result", json!({ "as": "human", "task": task }));
+    assert_eq!(now["state"], "running", "{now}");
+    let ended = d.ended(&task);
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(ended["result"], "suite passed", "{ended}");
+}
+
+// spec: background-turn.AC-004
+#[test]
+fn a_cancel_while_waiting_on_a_background_command_ends_the_task() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let at = Instant::now();
+    let task = d.waiting(&w, "BG-LONG run the suite");
+    d.call("cancel", json!({ "as": "human", "task": task }));
+    let ended = d.ended(&task);
+    assert_eq!(ended["state"], "cancelled", "{ended}");
+    assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
 }
