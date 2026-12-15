@@ -1245,6 +1245,8 @@ impl Daemon {
         }
         self.measure_event(task, worker, kind, &data, now);
         self.report(task, worker, kind, &data);
+        // Its state may have changed with this event: its Rex panes follow (specs/rex.md).
+        self.sync_rex_labels(worker);
         self.notify.notify_waiters();
     }
 
@@ -2724,6 +2726,11 @@ impl Daemon {
 
 
     /// Whether worker `name` has no task running or waiting; `None` when it is gone or exited.
+    /// A worker's state (`idle`, `busy`, `awaiting_approval`, ...), `None` when unknown.
+    pub(super) fn worker_state(&self, name: &str) -> Option<String> {
+        self.workers().get(name).map(|w| w.info.state.to_string())
+    }
+
     pub(super) fn worker_idle(&self, name: &str) -> Option<bool> {
         let workers = self.workers();
         let w = workers.get(name).filter(|w| w.info.state != "exited")?;
@@ -4160,6 +4167,8 @@ pub(super) mod tests {
             wakes_per_thread: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
             mail_asks: Mutex::new(HashMap::new()),
+            rex_panes: Mutex::new(HashMap::new()),
+            rex_labels: std::sync::OnceLock::new(),
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),

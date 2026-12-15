@@ -1,0 +1,16 @@
+[package]
+name = "fleetos-rex-api"
+description = "FleetOS in Rex: worker panes, their labels and the floating console, through Rex's server API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rex_api"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

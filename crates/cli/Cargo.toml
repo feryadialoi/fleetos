@@ -14,6 +14,7 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["ws"] }
 clap.workspace = true
 fleetos-daemon.workspace = true
+fleetos-rex-api.workspace = true
 fleetos-mcp.workspace = true
 fleetos-proto.workspace = true
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

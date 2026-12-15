@@ -55,6 +55,7 @@ Crates (`crates/*`, one binary `fleetos` from `crates/cli`):
 - **adapters**: pure argv building and output parsing for one headless "wake" turn of each CLI.
 - **workers**: persistent workers over each CLI's own control protocol (claude stream-json or a terminal TUI held in a PTY, codex app-server, agy and opencode ACP, pi RPC), normalized to one `Command`/`Event` model.
 - **mesh**: daemon to daemon over QUIC with pinned self-signed certificates.
+- **rex** (`fleetos-rex-api`): Rex as the screen (DESIGN.md 16.35): worker panes, labels that follow the worker, the floating console, through `rex api call`.
 - **cli**: subcommands, the console TUI (`top/`) and web console (`web.rs`), and agent hooks (`hook.rs`).
 
 How mail reaches an agent: a message to a live session is stored and either woken by a hook at a turn boundary, pushed (Claude channels), or, for a FleetOS worker, steered into its running task or handed to it as a new task (`deliver_to_worker` in `control.rs`); an ask to an agent with no live session starts a headless wake turn whose final text is the reply.

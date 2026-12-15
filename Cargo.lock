@@ -638,6 +638,7 @@ dependencies = [
  "fleetos-daemon",
  "fleetos-mcp",
  "fleetos-proto",
+ "fleetos-rex-api",
  "fleetos-store",
  "ratatui",
  "rustix",
@@ -668,6 +669,7 @@ dependencies = [
  "fleetos-adapters",
  "fleetos-mesh",
  "fleetos-proto",
+ "fleetos-rex-api",
  "fleetos-store",
  "fleetos-workers",
  "regex",
@@ -717,6 +719,13 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "fleetos-rex-api"
+version = "0.1.15"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
