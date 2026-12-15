@@ -41,9 +41,78 @@ pub(super) struct AttachParams {
     worker: String,
     rows: u16,
     cols: u16,
+    /// The Rex block the viewer runs in, with its server: its label then follows the worker
+    /// (specs/rex.md R-002).
+    #[serde(default)]
+    rex_block: Option<String>,
+    #[serde(default)]
+    rex_server: Option<String>,
+}
+
+/// A label for a Rex pane of a worker: the worker, the pane, the label.
+pub(super) type RexLabel = (String, rex_api::Here, String);
+
+/// A Rex pane attached to a worker, and the label it was last given.
+pub(super) struct RexPane {
+    here: rex_api::Here,
+    last: String,
 }
 
 impl Daemon {
+    /// Give each Rex pane of `worker` the label of its state, where it changed. A pane whose
+    /// label cannot be set is let go: Rex is never needed (specs/rex.md R-004).
+    pub(super) fn sync_rex_labels(self: &Arc<Self>, worker: &str) {
+        let Some(state) = self.worker_state(worker) else {
+            return;
+        };
+        let label = rex_api::label(worker, &state);
+        let changed: Vec<rex_api::Here> = {
+            let mut panes = self.rex_panes.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(list) = panes.get_mut(worker) else {
+                return;
+            };
+            list.iter_mut()
+                .filter(|p| p.last != label)
+                .map(|p| {
+                    p.last = label.clone();
+                    p.here.clone()
+                })
+                .collect()
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let send = self.rex_labels.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<RexLabel>();
+            let d = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                for (worker, here, label) in rx {
+                    if let Err(why) = here.rex.set_label(&here.block, &label) {
+                        eprintln!("fleetosd: Rex pane {} of {worker} let go: {why}", here.block);
+                        match d.upgrade() {
+                            Some(d) => d.forget_rex_pane(&worker, &here.block),
+                            None => return,
+                        }
+                    }
+                }
+            });
+            tx
+        });
+        for here in changed {
+            let _ = send.send((worker.to_owned(), here, label.clone()));
+        }
+    }
+
+    fn forget_rex_pane(&self, worker: &str, block: &str) {
+        let mut panes = self.rex_panes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(list) = panes.get_mut(worker) {
+            list.retain(|p| p.here.block != block);
+            if list.is_empty() {
+                panes.remove(worker);
+            }
+        }
+    }
+
     fn terminal_of(&self, worker: &str) -> Result<Arc<Terminal>, RpcError> {
         let workers = self.workers();
         let w = workers
@@ -86,13 +155,33 @@ impl Daemon {
 
     /// Carry an attached connection until either side ends it.
     pub(super) async fn attached(
-        &self,
+        self: &Arc<Self>,
         term: Arc<Terminal>,
         p: AttachParams,
         mut read: BufReader<OwnedReadHalf>,
         mut write: OwnedWriteHalf,
     ) -> std::io::Result<()> {
         let (id, mut screen) = term.attach(p.rows, p.cols);
+        // A viewer in a Rex pane: its label follows the worker while it is attached.
+        let rex_block = p.rex_block.clone();
+        if let Some(block) = &rex_block {
+            let here = rex_api::Here {
+                block: block.clone(),
+                rex: rex_api::Rex {
+                    server: p.rex_server.clone(),
+                },
+            };
+            self.rex_panes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(p.worker.clone())
+                .or_default()
+                .push(RexPane {
+                    here,
+                    last: String::new(),
+                });
+            self.sync_rex_labels(&p.worker);
+        }
         eprintln!(
             "fleetosd: attached to {} ({} attached)",
             p.worker,
@@ -144,6 +233,9 @@ impl Daemon {
         }
         term.detach(id);
         out.abort();
+        if let Some(block) = &rex_block {
+            self.forget_rex_pane(&p.worker, block);
+        }
         eprintln!(
             "fleetosd: detached from {} ({} attached)",
             p.worker,

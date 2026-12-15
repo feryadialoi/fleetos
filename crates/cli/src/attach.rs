@@ -213,8 +213,13 @@ async fn attach_once(paths: &Paths, worker: &str) -> Result<Once, String> {
         .await
         .map_err(|e| format!("cannot reach fleetosd: {e}"))?;
     let (read, mut write) = stream.into_split();
-    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach",
-        "params": { "worker": worker, "rows": rows.saturating_sub(1).max(1), "cols": cols } });
+    let mut params = json!({ "worker": worker, "rows": rows.saturating_sub(1).max(1), "cols": cols });
+    // In a Rex pane, fleetosd keeps its label in step with the worker (specs/rex.md R-002).
+    if let Some(here) = rex_api::Here::from_env() {
+        params["rex_block"] = json!(here.block);
+        params["rex_server"] = json!(here.rex.server);
+    }
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach", "params": params });
     let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     line.push(b'\n');
     write.write_all(&line).await.map_err(|e| e.to_string())?;

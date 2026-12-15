@@ -95,12 +95,60 @@ for raw in sys.stdin:
         report("idle")
 "#;
 
+/// A stand-in `rex` for `rex api call -s <block> <method> -`: it keeps one session view in
+/// `rex-view.json` beside it, makes splits and floating layers in it, sets labels and layer
+/// states, and logs each call as `<method> <arguments>` to `rex-calls`. With a file `rex-fail`
+/// beside it, every call fails.
+const REX: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+if os.path.exists(os.path.join(here, "rex-fail")):
+    sys.stderr.write("rex: no server\n"); sys.exit(1)
+args = sys.argv[1:]
+method = args[args.index("-s") + 2]
+body = json.loads(sys.stdin.read() or "{}")
+open(os.path.join(here, "rex-calls"), "a").write(method + " " + json.dumps(body) + "\n")
+vf = os.path.join(here, "rex-view.json")
+view = json.load(open(vf)) if os.path.exists(vf) else {"windows": [{"window_id": "window:w", "layers": [
+    {"layer_id": "layer:t", "kind": "tiled", "blocks": [{"block_id": "block:me", "label": "shell"}]}]}]}
+layers = view["windows"][0]["layers"]
+blocks = [b for l in layers for b in l["blocks"]]
+out = {}
+if method == "session.new_split":
+    n = len(blocks) + 1
+    b = body["layout"]["block"]
+    layers[0]["blocks"].append({"block_id": "block:%d" % n, "label": b["label"]})
+    out = {"block_ids": ["block:%d" % n]}
+elif method == "session.new_layer":
+    n = len(blocks) + 1
+    b = body["layout"]["block"]
+    layers.append({"layer_id": "layer:%d" % n, "kind": "floating", "blocks": [{"block_id": "block:%d" % n, "label": b["label"]}]})
+    out = {"block_ids": ["block:%d" % n]}
+elif method == "session.set_block_label":
+    for b in blocks:
+        if b["block_id"] == body["block_id"]: b["label"] = body["label"]
+elif method == "session.set_layer_state":
+    for l in layers:
+        if l["layer_id"] == body["layer_id"]:
+            if body["state"] == "minimized": l["state"] = "minimized"
+            else: l.pop("state", None)
+elif method == "session.view":
+    out = view
+json.dump(view, open(vf, "w"))
+print(json.dumps(out))
+"#;
+
 struct Daemon {
     _dir: tempfile::TempDir,
     _guard: DaemonGuard,
     cwd: PathBuf,
     rt: tokio::runtime::Runtime,
     client: Client,
+    home: PathBuf,
+    /// PATH with the stand-in rex first.
+    path: String,
+    /// The daemon's process, which the guard stops.
+    _daemon: std::process::Child,
 }
 
 impl Daemon {
@@ -125,7 +173,25 @@ impl Daemon {
             ),
         )
         .expect("config");
+        // A stand-in rex first on the daemon's PATH (specs/rex.md).
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        common::write_script(&bin.join("rex"), REX);
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let guard = DaemonGuard::new(&home);
+        let daemon = std::process::Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .arg("daemon")
+            .env("FLEETOS_HOME", &home)
+            .env("PATH", &path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start daemon");
+        wait_for("the daemon listening", || Paths::new(&home).socket().exists());
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(fleetos_daemon::ensure_running(
             &Paths::new(&home),
@@ -138,6 +204,9 @@ impl Daemon {
             _guard: guard,
             _dir: dir,
             cwd,
+            home,
+            path,
+            _daemon: daemon,
         }
     }
 
@@ -337,4 +406,155 @@ fn an_approval_answered_in_the_terminal_is_let_go_when_its_call_ends() {
     assert_eq!(ended["state"], "done", "{ended}");
     assert_eq!(ended["result"], "hook let go: ''", "{ended}");
     assert!(d.open_requests().is_empty());
+}
+
+impl Daemon {
+    /// Where the stand-in rex keeps its view and its log.
+    fn rex_dir(&self) -> PathBuf {
+        self.home.parent().expect("dir").join("bin")
+    }
+
+    /// The stand-in rex's calls so far, as (method, arguments).
+    fn rex_calls(&self) -> Vec<(String, Value)> {
+        std::fs::read_to_string(self.rex_dir().join("rex-calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (m, a) = l.split_once(' ')?;
+                Some((m.to_owned(), serde_json::from_str(a).ok()?))
+            })
+            .collect()
+    }
+
+    /// Run the fleetos CLI from a Rex terminal (block:me), with the stand-in rex.
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .args(args)
+            .env("FLEETOS_HOME", &self.home)
+            .env("PATH", &self.path)
+            .env("REX_BLOCK", "block:me")
+            .env("REX_SERVER", "unix:///x.sock")
+            .current_dir(&self.cwd)
+            .output()
+            .expect("fleetos")
+    }
+
+    /// Spawn a terminal worker from the Rex terminal: the spawn's answer.
+    fn spawn_in_rex(&self) -> Value {
+        let out = self.cli(&["spawn", "--kind", "claude", "--json"]);
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+// spec: rex.AC-001
+#[test]
+fn workers_spawned_in_rex_open_right_of_the_caller_then_below() {
+    let d = Daemon::start();
+    let first = d.spawn_in_rex();
+    let second = d.spawn_in_rex();
+    assert_eq!(first["pane"], "rex", "{first}");
+    assert_eq!(second["pane"], "rex", "{second}");
+    let splits: Vec<Value> = d
+        .rex_calls()
+        .into_iter()
+        .filter(|(m, _)| m == "session.new_split")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(splits.len(), 2, "{splits:?}");
+    assert_eq!(splits[0]["anchor_id"], "block:me");
+    assert_eq!(splits[0]["direction"], "horizontal");
+    assert_eq!(splits[1]["anchor_id"], "block:2");
+    assert_eq!(splits[1]["direction"], "vertical");
+    for (s, w) in splits.iter().zip([&first, &second]) {
+        let name = w["name"].as_str().expect("name");
+        assert_eq!(s["focus"], false);
+        let block = &s["layout"]["block"];
+        assert_eq!(block["label"], format!("▣ {name} · starting"));
+        let argv = block["options"]["command"].to_string();
+        assert!(argv.contains("\"attach\"") && argv.contains(name), "{argv}");
+        assert_eq!(block["options"]["env"]["FLEETOS_HOME"], json!(d.home));
+    }
+}
+
+// spec: rex.AC-002
+#[test]
+fn a_rex_panes_label_follows_its_worker() {
+    use std::io::{BufRead, Write};
+    let d = Daemon::start();
+    let w = d.worker();
+    // A viewer in Rex block:9, as `fleetos attach` in a Rex pane sends it.
+    let mut viewer = std::os::unix::net::UnixStream::connect(Paths::new(&d.home).socket())
+        .expect("connect");
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach", "params": {
+        "worker": w, "rows": 24, "cols": 80, "rex_block": "block:9", "rex_server": "unix:///x.sock" } });
+    writeln!(viewer, "{req}").expect("attach");
+    let mut answer = String::new();
+    std::io::BufReader::new(viewer.try_clone().expect("clone"))
+        .read_line(&mut answer)
+        .expect("answer");
+    assert!(answer.contains("\"ok\":true"), "{answer}");
+
+    let task = d.dispatch(&w, "PERM-PAR clean up");
+    wait_for("the approval", || d.open_requests().len() == 1);
+    let open = d.open_requests();
+    d.call(
+        "approve",
+        json!({ "as": "human", "request_id": open[0], "allow": true }),
+    );
+    assert_eq!(d.ended(&task)["state"], "done");
+    let labels = || -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for (m, a) in d.rex_calls() {
+            if m == "session.set_block_label" && a["block_id"] == "block:9" {
+                let l = a["label"].as_str().unwrap_or_default().to_owned();
+                if seen.last() != Some(&l) {
+                    seen.push(l);
+                }
+            }
+        }
+        seen
+    };
+    let want: Vec<String> = ["idle", "busy", "approval", "busy", "idle"]
+        .iter()
+        .map(|s| format!("▣ {w} · {s}"))
+        .collect();
+    wait_for("the last label", || labels().last() == want.last());
+    assert_eq!(labels(), want);
+    drop(viewer);
+}
+
+// spec: rex.AC-003
+#[test]
+fn the_floating_console_shows_hides_and_shows_again() {
+    let d = Daemon::start();
+    let said: Vec<String> = (0..3)
+        .map(|_| {
+            let out = d.cli(&["console", "--float"]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        })
+        .collect();
+    assert_eq!(said, ["console shown", "console hidden", "console shown"]);
+    let calls = d.rex_calls();
+    let layers = calls.iter().filter(|(m, _)| m == "session.new_layer").count();
+    assert_eq!(layers, 1, "{calls:?}");
+    let states: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "session.set_layer_state")
+        .map(|(_, a)| &a["state"])
+        .collect();
+    assert_eq!(states, [&json!("minimized"), &json!("normal")]);
+}
+
+// spec: rex.AC-004
+#[test]
+fn a_failing_rex_never_fails_a_spawn() {
+    let d = Daemon::start();
+    std::fs::write(d.rex_dir().join("rex-fail"), "").expect("fail");
+    let spawned = d.spawn_in_rex();
+    let name = spawned["name"].as_str().expect("spawned");
+    let pane = spawned["pane"].as_str().unwrap_or_default();
+    assert!(pane.starts_with("none: rex session.view"), "{spawned}");
+    wait_for("the worker ready", || d.state(name) == "idle");
 }

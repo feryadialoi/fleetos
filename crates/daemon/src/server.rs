@@ -72,6 +72,12 @@ struct Daemon {
     /// Asks handed to a worker as a task, by task (specs/messaging.md R-011): the task's final
     /// text answers each one the worker did not answer itself.
     mail_asks: Mutex<HashMap<Uuid, Vec<Envelope>>>,
+    /// Rex panes attached to a terminal worker, by worker, each with the label it was last
+    /// given: their labels follow the worker's state (specs/rex.md R-002).
+    rex_panes: Mutex<HashMap<String, Vec<terminal::RexPane>>>,
+    /// Labels on their way to Rex, set one at a time in the order they were made, so a later
+    /// state is never overwritten by an earlier one.
+    rex_labels: std::sync::OnceLock<std::sync::mpsc::Sender<terminal::RexLabel>>,
     /// Persistent workers (DESIGN.md section 9). They die with the daemon.
     workers: Mutex<control::Workers>,
     /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
@@ -236,6 +242,8 @@ pub async fn serve_in(
         wakes_per_thread: Mutex::new(HashMap::new()),
         waking: Mutex::new(HashSet::new()),
         mail_asks: Mutex::new(HashMap::new()),
+        rex_panes: Mutex::new(HashMap::new()),
+        rex_labels: std::sync::OnceLock::new(),
         workers: Mutex::default(),
         mesh,
         nudges: nudge::NudgeState::default(),

@@ -367,6 +367,10 @@ enum Cmd {
         /// With --web: print the URL without opening a browser (as over ssh).
         #[arg(long, requires = "web")]
         no_open: bool,
+        /// In Rex: show the console floating over this window; again hides it, and again
+        /// shows it, without starting a second one.
+        #[arg(long, conflicts_with_all = ["once", "web"])]
+        float: bool,
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
@@ -588,6 +592,9 @@ fn main() -> ExitCode {
             no_open,
             ..
         } => web::run(port, !no_open),
+        Cmd::Console {
+            float: true, focus, ..
+        } => float_console(focus),
         Cmd::Console { once, focus, .. } => top::run(once, focus),
         // Needs no daemon.
         Cmd::Run {
@@ -637,6 +644,29 @@ fn remark(provider: Option<&str>, model: Option<&str>) -> Result<String, &'stati
     ) {
         (Some(p), Some(m)) => Ok(format!("remark: ({p} - {m})")),
         _ => Err("FLEETOS_PROVIDER and FLEETOS_MODEL are not set: not running inside a fleetos worker"),
+    }
+}
+
+/// `fleetos console --float`: the console in a floating Rex layer, shown or hidden in turn
+/// (specs/rex.md R-003).
+fn float_console(focus: Option<String>) -> ExitCode {
+    let Some(here) = rex_api::Here::from_env() else {
+        return fail("--float needs a Rex terminal (REX_BLOCK is not set)");
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.display().to_string(),
+        Err(e) => return fail(e),
+    };
+    let mut argv = vec![exe, "console".to_owned()];
+    if let Some(f) = focus {
+        argv.extend(["--focus".to_owned(), f]);
+    }
+    match here.rex.toggle_console(&here.block, &argv) {
+        Ok(done) => {
+            println!("console {done}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
     }
 }
 

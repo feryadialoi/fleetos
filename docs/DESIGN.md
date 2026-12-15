@@ -1980,3 +1980,32 @@ dispatched to both, waited on both with `fleetos.done`, killed them and returned
 `[{file: "a.txt", lines: "3"}, {file: "b.txt", lines: "2"}]` in 6.8 s with 1 ms of script CPU;
 a headless Claude called `fleetos_run` over MCP, and the run was recorded as its own
 (`claude.proj.1`) and returned its value to it.
+
+### 16.35 Rex as FleetOS's screen (built 2026-12-15)
+
+FleetOS gets no window of its own: in Rex, its views are Rex panes that it places, names and
+keeps up to date through Rex's server API (specs/rex.md). Rex cannot host other native widgets
+(its block kinds are its own: terminal, fs, tunnel), so every view stays a terminal block.
+
+The crate `crates/rex` (`fleetos-rex-api`) speaks to Rex only through `rex api call <method> -`,
+the documented CLI over Rex's undocumented socket protocol, with pure request builders beside it.
+
+- **Worker panes.** A terminal worker spawned from a Rex terminal opens with
+  `session.new_split`: right of the caller for the first FleetOS pane of the window, below the
+  last one after that, unfocused, running `fleetos attach <worker>` with the caller's
+  `FLEETOS_HOME` (a Rex terminal starts from the Rex server's environment, not the caller's).
+- **Live labels.** `fleetos attach` in a Rex pane sends its `REX_BLOCK` and `REX_SERVER` with the
+  attach request. While it is attached, every event of the worker relabels the pane
+  `▣ <worker> · <state>` (idle, busy, approval, checking) when the state changed. Labels go to
+  Rex from one thread in order, so an earlier state never lands after a later one. A pane whose
+  label cannot be set is let go; Rex is never needed.
+- **Floating console.** `fleetos console --float` shows the console in a floating layer of the
+  caller's window, then hides it (minimized, still running), then shows it again with focus.
+
+Not built yet: the Rex event stream (nothing needs it), Lua keys and command palette actions,
+Rex prompts for approvals, and panes for a paired machine's workers through `rex hosts`.
+
+**Checked live (2026-12-15):** two real Claude workers spawned from a Rex pane opened right of
+it, then below the first; a task that needed approval relabeled its pane `approval`, `busy` once
+approved, and `idle` when it ended; `console --float` showed, hid and showed the console of the
+same daemon.
