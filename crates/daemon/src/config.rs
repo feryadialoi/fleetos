@@ -337,7 +337,6 @@ impl Config {
         }
     }
 
-    /// Model and effort for one wake: explicit model > tier > `[defaults] tier`.
     pub fn model_for(&self, kind: AgentKind, choice: &ModelChoice) -> TierModel {
         let tier = choice.tier.unwrap_or(self.defaults.tier);
         let mapped = self
@@ -347,12 +346,9 @@ impl Config {
             .and_then(|t| t.get(&tier))
             .cloned()
             .unwrap_or_else(|| builtin(kind, tier));
-        match &choice.model {
-            Some(m) => TierModel {
-                model: Some(m.clone()),
-                effort: mapped.effort,
-            },
-            None => mapped,
+        TierModel {
+            model: choice.model.clone().or(mapped.model),
+            effort: choice.effort.clone().or(mapped.effort),
         }
     }
 
@@ -399,7 +395,7 @@ mod tests {
         assert_eq!(cfg.model_for(AgentKind::Claude, &none).effort, None);
         let deep = ModelChoice {
             tier: Some(Tier::Deep),
-            model: None,
+            ..ModelChoice::default()
         };
         assert_eq!(
             cfg.model_for(AgentKind::Claude, &deep).model.as_deref(),
@@ -409,11 +405,24 @@ mod tests {
         let explicit = ModelChoice {
             tier: Some(Tier::Deep),
             model: Some("x".into()),
+            effort: None,
         };
         let got = cfg.model_for(AgentKind::Claude, &explicit);
         assert_eq!(
             (got.model.as_deref(), got.effort.as_deref()),
             (Some("x"), Some("high"))
+        );
+        // spec: model-choice.R-002
+        let effort = ModelChoice {
+            tier: Some(Tier::Deep),
+            model: None,
+            effort: Some("max".into()),
+        };
+        let got = cfg.model_for(AgentKind::Claude, &effort);
+        assert_eq!(
+            (got.model.as_deref(), got.effort.as_deref()),
+            (Some("claude-opus-5-5"), Some("max")),
+            "the effort given wins over the tier's, the tier's model stays"
         );
     }
 
@@ -427,7 +436,7 @@ mod tests {
         assert!(cfg.tiers.allow_default_model);
         let fast = ModelChoice {
             tier: Some(Tier::Fast),
-            model: None,
+            ..ModelChoice::default()
         };
         assert_eq!(
             cfg.model_for(AgentKind::Pi, &fast).model.as_deref(),
@@ -435,7 +444,7 @@ mod tests {
         );
         let agy = |tier| ModelChoice {
             tier: Some(tier),
-            model: None,
+            ..ModelChoice::default()
         };
         let got = |tier| {
             Config::default()

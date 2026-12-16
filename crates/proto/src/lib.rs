@@ -119,13 +119,15 @@ impl FromStr for Permissions {
     }
 }
 
-/// Model choice carried by a call: an explicit model wins over the tier.
+/// Model choice carried by a call: an explicit model or effort wins over the tier's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// Where a message goes. Parsed from the forms in DESIGN.md section 4.

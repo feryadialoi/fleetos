@@ -227,6 +227,8 @@ enum Wake {
     Changed,
     Key(Vec<u8>),
     Tick,
+    /// fleetosd's list of one kind's models, for the new-worker form.
+    Models(String, Result<serde_json::Value, String>),
 }
 
 /// The terminal in top's mode: raw, on the alternate screen, cursor hidden.
@@ -583,6 +585,11 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
         };
         match woke {
             Wake::Tick => {}
+            Wake::Models(kind, answer) => {
+                if let Some(open) = &mut form {
+                    open.fill_models(&kind, answer);
+                }
+            }
             Wake::Changed => {
                 while let Ok(batch) = ev_rx.try_recv() {
                     for e in batch {
@@ -906,6 +913,18 @@ async fn live(paths: Paths, focus: Option<String>, zone: UtcOffset) -> ExitCode 
                         },
                         _ => {}
                     }
+                }
+                // A new-worker form whose kind changed asks for that kind's models; the answer
+                // comes back as a wake, so the screen never waits on the CLI's list.
+                if let Some(kind) = form.as_mut().and_then(Form::wants_models) {
+                    let (client, tx) = (client.clone(), wake_tx.clone());
+                    tokio::spawn(async move {
+                        let answer = client
+                            .call("models", json!({ "kind": kind }))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(Wake::Models(kind, answer));
+                    });
                 }
                 if let Some(name) = attach_now {
                     if let Some(why) = cannot_attach(&workers, &name) {

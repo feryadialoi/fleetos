@@ -78,6 +78,8 @@ struct Daemon {
     /// Labels on their way to Rex, set one at a time in the order they were made, so a later
     /// state is never overwritten by an earlier one.
     rex_labels: std::sync::OnceLock<std::sync::mpsc::Sender<terminal::RexLabel>>,
+    /// The models each agent CLI lists, kept a while (specs/model-choice.md R-001).
+    models: crate::models::Lists,
     /// Persistent workers (DESIGN.md section 9). They die with the daemon.
     workers: Mutex<control::Workers>,
     /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
@@ -244,6 +246,7 @@ pub async fn serve_in(
         mail_asks: Mutex::new(HashMap::new()),
         rex_panes: Mutex::new(HashMap::new()),
         rex_labels: std::sync::OnceLock::new(),
+        models: Default::default(),
         workers: Mutex::default(),
         mesh,
         nudges: nudge::NudgeState::default(),
@@ -614,6 +617,7 @@ impl Daemon {
             "asks" => self.asks(),
             "limits" => self.limits(),
             "stats" => self.stats(params(req.params)?),
+            "models" => self.models(params(req.params)?).await,
             "prune" => self.prune(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
             "terminal_hook" => self.terminal_hook(req.params).await,
@@ -805,6 +809,7 @@ impl Daemon {
         env.model = ModelChoice {
             tier: p.tier,
             model: p.model,
+            effort: None,
         };
         // A warm answerer's fleetos server outlives one ask: its hops come from the ask it answers.
         env.hops = p.hops.unwrap_or(0).max(self.warm.hops(&p.caller));
