@@ -193,6 +193,18 @@ fast = { model = "opencode-go/claude-haiku-5-5" }
 opencode = "/Users/you/.opencode/bin/opencode"
 ```
 
+For one exact model and effort instead of a tier, see what each CLI offers and pass them:
+
+```sh
+fleetos models agy             # the ids agy lists, what each tier runs, the efforts it takes
+fleetos spawn --kind codex --model gpt-5.6-luna --effort xhigh
+fleetos spawn --kind claude --model opus --effort max
+```
+
+Effort is `--effort` for claude, codex and agy, and a model suffix for pi. opencode takes none:
+its variant is part of the model id (`provider/model#variant`). In the console's new-worker form,
+model and effort start at the tier's and step through the kind's list.
+
 ## Run workers
 
 A worker is a persistent agent of any kind that an agent (or you) supervises across tasks.

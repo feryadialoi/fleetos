@@ -126,8 +126,12 @@ pub struct Field {
     pub label: &'static str,
     pub value: String,
     pub hint: &'static str,
-    pub choices: &'static [&'static str],
+    pub choices: Vec<String>,
     pub required: bool,
+    /// Typed text is taken too: the choices are suggestions, and what was typed narrows the
+    /// ones ← → step through.
+    pub free: bool,
+    filter: String,
 }
 
 fn typed(label: &'static str, value: &str, hint: &'static str, required: bool) -> Field {
@@ -135,18 +139,42 @@ fn typed(label: &'static str, value: &str, hint: &'static str, required: bool) -
         label,
         value: value.to_owned(),
         hint,
-        choices: &[],
+        choices: Vec::new(),
         required,
+        free: false,
+        filter: String::new(),
     }
 }
 
-fn pick(label: &'static str, choices: &'static [&'static str], value: &str) -> Field {
+fn pick(label: &'static str, choices: &[&str], value: &str) -> Field {
     Field {
         label,
         value: value.to_owned(),
         hint: "← → to change",
-        choices,
+        choices: choices.iter().map(|c| (*c).to_owned()).collect(),
         required: true,
+        free: false,
+        filter: String::new(),
+    }
+}
+
+/// A model or effort left to the tier: not sent, so the tier decides.
+pub const TIERS_OWN: &str = "tier's";
+
+/// The model field: an id typed, or one of the kind's list stepped through.
+fn model_field() -> Field {
+    Field {
+        hint: "← → through the list · type an id, or part of one to narrow ← →",
+        free: true,
+        required: false,
+        ..pick("model", &[TIERS_OWN], TIERS_OWN)
+    }
+}
+
+fn effort_field() -> Field {
+    Field {
+        required: false,
+        ..pick("effort", &[TIERS_OWN], TIERS_OWN)
     }
 }
 
@@ -167,6 +195,10 @@ pub struct Form {
     pub at: usize,
     pub send: Send,
     pub error: Option<String>,
+    /// For a new worker: the kind whose models were asked for, and fleetosd's `models`
+    /// answer for it once it came (specs/model-choice.md R-003).
+    models_for: Option<String>,
+    models: Option<Value>,
 }
 
 const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi"];
@@ -201,6 +233,8 @@ impl Form {
             fields: vec![
                 pick("kind", KINDS, "claude"),
                 pick("tier", TIERS, "standard"),
+                model_field(),
+                effort_field(),
                 typed("name", "", "its job, at most 4 words (optional)", false),
                 typed("cwd", cwd, "where it works", true),
                 pick("permissions", MODES, "default"),
@@ -208,6 +242,8 @@ impl Form {
             at: 0,
             send: Send::Spawn,
             error: None,
+            models_for: None,
+            models: None,
         }
     }
 
@@ -228,6 +264,8 @@ impl Form {
                 worker: worker.to_owned(),
             },
             error: None,
+            models_for: None,
+            models: None,
         }
     }
 
@@ -241,6 +279,8 @@ impl Form {
                 task: task.to_owned(),
             },
             error: None,
+            models_for: None,
+            models: None,
         }
     }
 
@@ -259,6 +299,8 @@ impl Form {
                 what: what.to_owned(),
             },
             error: None,
+            models_for: None,
+            models: None,
         }
     }
 
@@ -302,6 +344,8 @@ impl Form {
             at: 0,
             send: Send::AddSchedule,
             error: None,
+            models_for: None,
+            models: None,
         }
     }
 
@@ -310,7 +354,85 @@ impl Form {
             .iter()
             .find(|f| f.label == label)
             .map(|f| f.value.trim().to_owned())
-            .filter(|v| !v.is_empty() && v != "default")
+            .filter(|v| !v.is_empty() && v != "default" && v != TIERS_OWN)
+    }
+
+    /// For a new worker whose kind changed: that kind, whose models to ask fleetosd for. The
+    /// model and effort go back to the tier's, and opencode, which takes its variant in the
+    /// model id, gets no effort field.
+    pub fn wants_models(&mut self) -> Option<String> {
+        if self.send != Send::Spawn {
+            return None;
+        }
+        let kind = self.fields.iter().find(|f| f.label == "kind")?.value.clone();
+        if self.models_for.as_deref() == Some(kind.as_str()) {
+            return None;
+        }
+        self.models_for = Some(kind.clone());
+        self.models = None;
+        let effort_at = self.fields.iter().position(|f| f.label == "effort");
+        match (kind == "opencode", effort_at) {
+            (true, Some(i)) => {
+                self.fields.remove(i);
+                if self.at > i {
+                    self.at -= 1;
+                }
+            }
+            (false, None) => {
+                let after = self.fields.iter().position(|f| f.label == "model").map_or(0, |i| i + 1);
+                self.fields.insert(after, effort_field());
+                if self.at >= after {
+                    self.at += 1;
+                }
+            }
+            _ => {}
+        }
+        for f in &mut self.fields {
+            if f.label == "model" {
+                *f = model_field();
+            } else if f.label == "effort" {
+                *f = effort_field();
+            }
+        }
+        Some(kind)
+    }
+
+    /// fleetosd's `models` answer for `kind`: the model and effort fields step through it.
+    pub fn fill_models(&mut self, kind: &str, answer: Result<Value, String>) {
+        if self.models_for.as_deref() != Some(kind) {
+            return; // the kind changed again meanwhile
+        }
+        let v = match answer {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = Some(format!("{kind}'s models: {e}; a model id can still be typed"));
+                return;
+            }
+        };
+        let list = |key: &str, id: &dyn Fn(&Value) -> Option<String>| -> Vec<String> {
+            std::iter::once(TIERS_OWN.to_owned())
+                .chain(v[key].as_array().into_iter().flatten().filter_map(id))
+                .collect()
+        };
+        let models = list("models", &|m| m["id"].as_str().map(str::to_owned));
+        let efforts = list("efforts", &|e| e.as_str().map(str::to_owned));
+        for f in &mut self.fields {
+            match f.label {
+                "model" => f.choices = models.clone(),
+                "effort" => f.choices = efforts.clone(),
+                _ => {}
+            }
+        }
+        self.models = Some(v);
+    }
+
+    /// What the tier would run for `label` (model or effort), shown while it is left to it.
+    fn tiers(&self, label: &str) -> Option<String> {
+        let tier = self.fields.iter().find(|f| f.label == "tier")?.value.clone();
+        let Some(v) = &self.models else {
+            return Some("loading…".into());
+        };
+        Some(v["tiers"][tier][label].as_str().unwrap_or("its CLI's default").to_owned())
     }
 
     /// The first required field left empty.
@@ -334,10 +456,10 @@ impl Form {
             .iter_mut()
             .find(|f| f.label == label)
             .ok_or_else(|| format!("no field {label}"))?;
-        if !field.choices.is_empty() && !field.choices.contains(&value) {
+        if !field.free && !field.choices.is_empty() && !field.choices.iter().any(|c| c == value) {
             return Err(format!("{label} is one of {}", field.choices.join(", ")));
         }
-        field.value = value.to_owned();
+        field.value = if field.free && value.trim().is_empty() { TIERS_OWN.to_owned() } else { value.to_owned() };
         Ok(())
     }
 
@@ -347,11 +469,17 @@ impl Form {
             .fields
             .iter()
             .map(|f| {
+                let tiers = if f.choices.first().map(String::as_str) == Some(TIERS_OWN) {
+                    self.tiers(f.label).map(|t| format!("{TIERS_OWN}: {t}"))
+                } else {
+                    None
+                };
                 json!({ "label": f.label, "value": f.value, "hint": f.hint,
-                        "choices": f.choices, "required": f.required })
+                        "choices": f.choices, "required": f.required, "free": f.free,
+                        "tiers": tiers })
             })
             .collect();
-        json!({ "title": self.title, "fields": fields })
+        json!({ "title": self.title, "fields": fields, "error": self.error })
     }
 
     /// Take one key. `Some(true)` sends the form, `Some(false)` drops it.
@@ -371,14 +499,41 @@ impl Form {
             Input::Tab | Input::Down => self.at = (self.at + 1).min(last),
             Input::BackTab | Input::Up => self.at = self.at.saturating_sub(1),
             Input::Left | Input::Right if !field.choices.is_empty() => {
-                let i = field
+                // A free field steps only through the choices holding what was typed.
+                let filter = field.filter.to_lowercase();
+                let choices: Vec<&String> = field
                     .choices
                     .iter()
-                    .position(|c| *c == field.value)
-                    .unwrap_or(0) as isize;
-                let by = if *input == Input::Left { -1 } else { 1 };
-                let n = field.choices.len() as isize;
-                field.value = field.choices[(i + by).rem_euclid(n) as usize].to_owned();
+                    .filter(|c| filter.is_empty() || c.to_lowercase().contains(&filter))
+                    .collect();
+                let left = *input == Input::Left;
+                let n = choices.len() as isize;
+                if n > 0 {
+                    let next = match choices.iter().position(|c| **c == field.value) {
+                        Some(i) => (i as isize + if left { -1 } else { 1 }).rem_euclid(n),
+                        None if left => n - 1,
+                        None => 0,
+                    };
+                    field.value = choices[next as usize].clone();
+                }
+            }
+            Input::Backspace if field.free => {
+                field.value.pop();
+                if field.value.is_empty() {
+                    field.value = TIERS_OWN.to_owned();
+                }
+                field.filter = if field.value == TIERS_OWN { String::new() } else { field.value.clone() };
+            }
+            Input::Clear if field.free => {
+                field.value = TIERS_OWN.to_owned();
+                field.filter.clear();
+            }
+            Input::Char(c) if field.free => {
+                if field.value == TIERS_OWN {
+                    field.value.clear();
+                }
+                field.value.push(*c);
+                field.filter = field.value.clone();
             }
             Input::Backspace if field.choices.is_empty() => {
                 field.value.pop();
@@ -397,7 +552,8 @@ impl Form {
         match &self.send {
             Send::Spawn => (
                 "spawn",
-                json!({ "as": "human", "kind": v("kind"), "tier": v("tier"), "name": v("name"),
+                json!({ "as": "human", "kind": v("kind"), "tier": v("tier"), "model": v("model"),
+                        "effort": v("effort"), "name": v("name"),
                         "cwd": v("cwd"), "permissions": v("permissions") }),
             ),
             Send::Dispatch { worker } => (
@@ -459,6 +615,12 @@ impl Form {
             let value = if f.choices.is_empty() {
                 let cursor = if here { "▏" } else { "" };
                 format!("{}{cursor}", f.value)
+            } else if f.value == TIERS_OWN
+                && let Some(t) = self.tiers(f.label)
+            {
+                format!("‹ {TIERS_OWN}: {t} ›")
+            } else if f.free && here && !f.choices.contains(&f.value) {
+                format!("‹ {}▏ ›", f.value)
             } else {
                 format!("‹ {} ›", f.value)
             };
@@ -798,6 +960,8 @@ mod tests {
         f.key(&Input::Tab);
         f.key(&Input::Left); // tier: standard -> deep
         f.key(&Input::Enter);
+        f.key(&Input::Enter); // model: the tier's
+        f.key(&Input::Enter); // effort: the tier's
         for c in "fix login".chars() {
             f.key(&Input::Char(c));
         }
@@ -809,12 +973,95 @@ mod tests {
         assert_eq!(p["kind"], "claude");
         assert_eq!(p["tier"], "deep");
         assert_eq!(p["name"], "fix login");
+        assert_eq!(p["model"], Value::Null, "left to the tier");
+        assert_eq!(p["effort"], Value::Null, "left to the tier");
         assert_eq!(p["cwd"], "/srv/app");
         assert_eq!(
             p["permissions"],
             Value::Null,
             "default leaves it to the config"
         );
+    }
+
+    fn agy_models() -> Value {
+        json!({
+            "kind": "agy",
+            "efforts": ["none", "low", "high"],
+            "tiers": { "standard": { "model": "gemini-4-carbon-medium", "effort": null } },
+            "models": [
+                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "efforts": [] },
+                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "efforts": [] },
+            ],
+        })
+    }
+
+    fn at(f: &mut Form, label: &str) {
+        f.at = f.fields.iter().position(|x| x.label == label).expect(label);
+    }
+
+    // spec: model-choice.AC-006
+    #[test]
+    fn a_new_worker_picks_a_model_from_its_kinds_list() {
+        let mut f = Form::spawn("/srv/app");
+        assert_eq!(f.wants_models().as_deref(), Some("claude"));
+        assert_eq!(f.wants_models(), None, "asked once per kind");
+        at(&mut f, "kind");
+        f.key(&Input::Right);
+        f.key(&Input::Right); // claude -> codex -> agy
+        assert_eq!(f.wants_models().as_deref(), Some("agy"));
+        // The claude answer comes late: it no longer fills the form.
+        f.fill_models("claude", Ok(json!({ "models": [{ "id": "opus" }], "efforts": [] })));
+        assert_eq!(f.fields[2].choices, [TIERS_OWN]);
+        f.fill_models("agy", Ok(agy_models()));
+        at(&mut f, "model");
+        assert!(
+            f.lines(80).iter().any(|l| l.contains("‹ tier's: gemini-4-carbon-medium ›")),
+            "the tier's own model is shown"
+        );
+        f.key(&Input::Right);
+        assert_eq!(f.value("model").as_deref(), Some("gemini-4-neon-high"));
+        let p = f.call().1;
+        assert_eq!(p["kind"], "agy");
+        assert_eq!(p["model"], "gemini-4-neon-high");
+        assert_eq!(p["effort"], Value::Null);
+
+        // Typing narrows the list ← → steps through, and an id not listed is taken as typed.
+        f.key(&Input::Clear);
+        for c in "opus".chars() {
+            f.key(&Input::Char(c));
+        }
+        assert_eq!(f.value("model").as_deref(), Some("opus"));
+        f.key(&Input::Right);
+        assert_eq!(f.value("model").as_deref(), Some("claude-opus-5-5-high"));
+        f.key(&Input::Right);
+        assert_eq!(f.value("model").as_deref(), Some("claude-opus-5-5-high"), "one match");
+        at(&mut f, "effort");
+        f.key(&Input::Right);
+        f.key(&Input::Right);
+        assert_eq!(f.call().1["effort"], "low");
+        // The web console sets what was picked by label; an effort not offered is refused.
+        assert!(f.set("effort", "max").is_err());
+        f.set("model", "").expect("blank model");
+        assert_eq!(f.call().1["model"], Value::Null, "blank is the tier's");
+    }
+
+    // spec: model-choice.AC-007
+    #[test]
+    fn opencode_gets_no_effort_field() {
+        let mut f = Form::spawn("/srv/app");
+        let has_effort = |f: &Form| f.fields.iter().any(|x| x.label == "effort");
+        f.wants_models();
+        assert!(has_effort(&f));
+        f.set("kind", "opencode").expect("kind");
+        assert_eq!(f.wants_models().as_deref(), Some("opencode"));
+        assert!(!has_effort(&f), "opencode's variant is part of the model id");
+        assert!(f.set("effort", "high").is_err());
+        f.set("kind", "pi").expect("kind");
+        f.wants_models();
+        assert!(has_effort(&f), "back for another kind");
+        let failed = Err("`pi --list-models` failed".to_owned());
+        f.fill_models("pi", failed);
+        assert!(f.error.as_deref().is_some_and(|e| e.contains("can still be typed")));
     }
 
     /// The schedule form says when in words: a repeat and a time, or a custom cron.

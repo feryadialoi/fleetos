@@ -479,21 +479,38 @@ struct FormRequest {
     request: String,
     #[serde(default)]
     what: String,
+    /// For a new worker: the agent kind chosen, whose models the form offers.
+    #[serde(default)]
+    agent: String,
     #[serde(default)]
     values: serde_json::Map<String, Value>,
 }
 
 impl Web {
-    /// The form `kind` as the terminal console makes it.
-    fn form(&self, r: &FormRequest) -> Option<Form> {
-        Some(match r.kind.as_str() {
+    /// The form `kind` as the terminal console makes it; a new worker's with the models of the
+    /// agent kind chosen (specs/model-choice.md R-003).
+    async fn form(&self, r: &FormRequest) -> Result<Option<Form>, String> {
+        let mut form = match r.kind.as_str() {
             "spawn" => Form::spawn(&self.cwd),
             "dispatch" => Form::dispatch(&r.worker),
             "steer" => Form::steer(&r.worker, &r.task),
             "deny" => Form::deny(&r.request, &r.what),
             "schedule" => Form::schedule(&self.cwd),
-            _ => return None,
-        })
+            _ => return Ok(None),
+        };
+        let agent = r.values.get("kind").and_then(Value::as_str).unwrap_or(&r.agent);
+        if !agent.is_empty() {
+            form.set("kind", agent)?;
+        }
+        if let Some(kind) = form.wants_models() {
+            let answer = self
+                .client
+                .call("models", json!({ "kind": kind }))
+                .await
+                .map_err(|e| e.to_string());
+            form.fill_models(&kind, answer);
+        }
+        Ok(Some(form))
     }
 }
 
@@ -506,9 +523,10 @@ async fn form_get(
     if let Err(code) = web.check(&headers, None, true) {
         return code.into_response();
     }
-    match web.form(&r) {
-        Some(form) => Json(form.json()).into_response(),
-        None => error(StatusCode::NOT_FOUND, format!("no form {}", r.kind)),
+    match web.form(&r).await {
+        Ok(Some(form)) => Json(form.json()).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, format!("no form {}", r.kind)),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -517,10 +535,12 @@ async fn form_send(State(web): Shared, headers: HeaderMap, Json(r): Json<FormReq
     if let Err(code) = web.check(&headers, None, true) {
         return code.into_response();
     }
-    let Some(mut form) = web.form(&r) else {
-        return error(StatusCode::NOT_FOUND, format!("no form {}", r.kind));
+    let mut form = match web.form(&r).await {
+        Ok(Some(form)) => form,
+        Ok(None) => return error(StatusCode::NOT_FOUND, format!("no form {}", r.kind)),
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    for (label, value) in &r.values {
+    for (label, value) in r.values.iter().filter(|(l, _)| *l != "kind") {
         if let Err(e) = form.set(label, value.as_str().unwrap_or("")) {
             return error(StatusCode::BAD_REQUEST, e);
         }

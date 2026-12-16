@@ -316,7 +316,10 @@ let openForm = null;
 // Field names as a person reads them, where the short name is not a word.
 const LABELS = { cwd: 'Directory', cron: 'Custom cron', at: 'At', does: 'Does', run: 'Command', on_fail: 'When it fails' };
 
-async function showForm(kind, args = {}) {
+// A model or effort left to the tier: not sent, so the tier decides.
+const TIERS_OWN = "tier's";
+
+async function showForm(kind, args = {}, keep = null) {
   let form;
   try {
     form = await api(`/api/form?${new URLSearchParams({ kind, ...args })}`);
@@ -330,8 +333,19 @@ async function showForm(kind, args = {}) {
   const fieldEl = (f) => {
     const id = `field-${f.label}`;
     let input;
-    if (f.choices.length) {
-      input = h('select', { id, name: f.label }, f.choices.map((c) => h('option', { value: c, selected: c === f.value }, c)));
+    if (f.free) {
+      // An id can be typed; the kind's list is offered as the browser narrows it.
+      const list = `${id}-list`;
+      input = h('span', {},
+        h('input', { id, name: f.label, type: 'text', list, autocomplete: 'off', spellcheck: 'false', placeholder: f.tiers || TIERS_OWN }),
+        h('datalist', { id: list }, f.choices.filter((c) => c !== TIERS_OWN).map((c) => h('option', { value: c }))));
+      input.firstChild.value = f.value === TIERS_OWN ? '' : f.value;
+    } else if (f.choices.length) {
+      input = h('select', { id, name: f.label }, f.choices.map((c) => h('option', { value: c, selected: c === f.value }, c === TIERS_OWN && f.tiers ? f.tiers : c)));
+      // A new worker's kind decides which models and efforts the form offers.
+      if (kind === 'spawn' && f.label === 'kind') {
+        input.onchange = () => showForm('spawn', { agent: input.value }, formValues());
+      }
     } else if (['prompt', 'why', 'text', 'note'].includes(f.label)) {
       input = h('textarea', { id, name: f.label });
       input.value = f.value;
@@ -343,7 +357,7 @@ async function showForm(kind, args = {}) {
     return h('div', { class: 'field' },
       h('label', { for: id }, LABELS[f.label] || f.label[0].toUpperCase() + f.label.slice(1), f.required ? h('span', { class: 'req' }, ' *') : null),
       input,
-      f.choices.length ? null : h('div', { class: 'help' }, f.hint));
+      f.choices.length && !f.free ? null : h('div', { class: 'help' }, f.free ? 'type an id, or pick one from the list' : f.hint));
   };
   // Choices that follow each other share a line.
   const out = [];
@@ -358,14 +372,28 @@ async function showForm(kind, args = {}) {
     }
   }
   $('form-inputs').replaceChildren(...out);
-  $('form').showModal();
-  $('form-inputs').querySelector('input, textarea')?.focus();
+  // Shown again for another kind: what was already filled in stays, but the model and effort,
+  // which belong to the kind before.
+  if (keep) {
+    for (const input of $('form-inputs').querySelectorAll('[name]')) {
+      if (!['kind', 'model', 'effort'].includes(input.name) && input.name in keep) input.value = keep[input.name];
+    }
+  }
+  $('form-error').textContent = form.error || '';
+  if (!$('form').open) $('form').showModal();
+  if (keep) $('field-kind')?.focus();
+  else $('form-inputs').querySelector('input, textarea')?.focus();
+}
+
+function formValues() {
+  const values = {};
+  for (const input of $('form-inputs').querySelectorAll('[name]')) values[input.name] = input.value;
+  return values;
 }
 
 async function sendForm(event) {
   event.preventDefault();
-  const values = {};
-  for (const input of $('form-inputs').querySelectorAll('[name]')) values[input.name] = input.value;
+  const values = formValues();
   $('form-send').disabled = true;
   try {
     const r = await post('/api/form', { kind: openForm.kind, ...openForm.args, values });

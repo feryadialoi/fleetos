@@ -2009,3 +2009,32 @@ Rex prompts for approvals, and panes for a paired machine's workers through `rex
 it, then below the first; a task that needed approval relabeled its pane `approval`, `busy` once
 approved, and `idle` when it ended; `console --float` showed, hid and showed the console of the
 same daemon.
+
+### 16.37 A model and effort of your choosing (built 2026-12-16)
+
+A tier (deep, standard, fast) is a good default, but a person or supervisor sometimes wants one
+exact model: Opus at max effort for a review, a Codex model at xhigh, Claude through agy
+(specs/model-choice.md). Spawn always took `model`; what was missing was knowing the ids, choosing
+an effort, and choosing either in the consoles. (16.36 is the desktop app, on its own branch.)
+
+- **The lists come from the CLIs.** `models {kind}` runs the kind's program (`[programs]`) with
+  its own list command: `agy models`, `codex debug models` (JSON; models codex hides are left
+  out, and each model brings its reasoning levels), `opencode models`, `pi --list-models` (a
+  table; a model without thinking takes no effort). Claude Code has no list, so its aliases
+  (`opus`, `sonnet`, `haiku`, `fable`) and the ids of the built-in tiers stand in. A list is kept
+  10 minutes; one that fails or takes over 20 s (`agy models` fetches its list: 7 s) is an error
+  naming the command, and a spawn never
+  waits on it. The answer also says what each tier runs, so a choice can be weighed against it.
+- **Effort is its own choice.** `ModelChoice` gained `effort`, which wins over the tier's as
+  `model` does (each on its own: `--effort max` on tier deep keeps deep's model). It reaches the
+  CLI as it takes it: `--effort` for claude, codex and agy, a `:effort` model suffix for pi.
+  opencode refuses one, since its variant is part of the model id. A worker's effort was already
+  stored; a restart now asks for it again instead of the default tier's.
+- **Where it is chosen.** `fleetos models [kind]`, `fleetos spawn --model --effort`,
+  `fleetos_spawn` `effort`, and the new-worker form of both consoles: model and effort start at
+  "tier's" (shown with what the tier runs, and not sent), ← → step through the kind's list,
+  typing an id narrows it or is taken as typed, and opencode's form has no effort. The list is
+  fetched when the kind changes, in the background for the text console, so the screen never
+  waits on a CLI.
+
+Asks, wakes and schedules still choose by tier or model only.

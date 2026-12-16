@@ -4,6 +4,7 @@ mod attach;
 mod bench;
 mod events;
 mod hook;
+mod models;
 mod run;
 // Used by build.rs; here so its tests run.
 #[cfg(test)]
@@ -188,8 +189,13 @@ enum Cmd {
         /// deep, standard or fast.
         #[arg(long)]
         tier: Option<String>,
+        /// An exact model over the tier's; `fleetos models <kind>` lists them.
         #[arg(long)]
         model: Option<String>,
+        /// Reasoning effort over the tier's, such as low, high or max. opencode takes none: its
+        /// variant is part of the model id.
+        #[arg(long)]
+        effort: Option<String>,
         /// Create this worker in a separate git worktree.
         #[arg(long)]
         worktree: bool,
@@ -371,6 +377,16 @@ enum Cmd {
         /// shows it, without starting a second one.
         #[arg(long, conflicts_with_all = ["once", "web"])]
         float: bool,
+    },
+    /// The models each agent CLI offers, what each tier runs, and the efforts it takes: what
+    /// `spawn --model` and `--effort` accept. Read from each CLI's own list.
+    #[command(display_order = 3)]
+    Models {
+        /// One kind; all of them without it.
+        kind: Option<AgentKind>,
+        /// Print the lists as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
     /// refusals of the last while, from what the daemon measured.
@@ -787,6 +803,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             host,
             tier,
             model,
+            effort,
             worktree,
             base,
             permissions,
@@ -819,7 +836,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "effort": effort, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
             // A spawn needs fleetosd: the first one on a machine starts it (DESIGN.md 16.33).
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);
@@ -899,6 +916,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             json,
         } => events::run(Client::new(paths), follow, worker, json).await,
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Models { kind, json } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            models::run(Client::new(paths), kind, json).await
+        }
         Cmd::Result { task, host, json } => {
             let r = Client::new(paths)
                 .call("result", json!({ "task": task, "host": host }))

@@ -424,6 +424,11 @@ const NOTIFY_WALL: Duration = Duration::from_secs(30);
 const CANCEL_ESCALATE_S: u64 = 30;
 
 #[derive(Deserialize)]
+pub(super) struct ModelsParams {
+    kind: AgentKind,
+}
+
+#[derive(Deserialize)]
 pub(super) struct SpawnParams {
     #[serde(rename = "as")]
     caller: String,
@@ -431,6 +436,8 @@ pub(super) struct SpawnParams {
     cwd: Option<String>,
     tier: Option<Tier>,
     model: Option<String>,
+    /// Reasoning effort over the tier's; not for opencode (specs/model-choice.md R-002).
+    effort: Option<String>,
     #[serde(default)]
     worktree: bool,
     /// Where the worktree's branch starts, as git names a commit (`origin/dev`); a remote's
@@ -1539,9 +1546,18 @@ impl Daemon {
                 )));
             }
         };
+        let effort = p.effort.filter(|e| !e.trim().is_empty());
+        if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
+            return Err(RpcError::invalid_params(format!(
+                "effort: {} takes no effort of its own; put the variant in the model id \
+                 (provider/model#variant)",
+                p.kind
+            )));
+        }
         let choice = ModelChoice {
             tier: p.tier,
-            model: p.model,
+            model: p.model.filter(|m| !m.trim().is_empty()),
+            effort,
         };
         // No model for this tier and kind: the CLI's own default would run, often its costliest.
         let unmapped = self.cfg.model_for(p.kind, &choice).model.is_none();
@@ -1756,6 +1772,31 @@ impl Daemon {
         Ok(())
     }
 
+    /// The models `kind`'s CLI offers, the efforts it takes, and what each tier runs
+    /// (specs/model-choice.md R-001).
+    pub(super) async fn models(&self, p: ModelsParams) -> RpcResult {
+        let models = self
+            .models
+            .get(p.kind, &self.cfg.program(p.kind))
+            .await
+            .map_err(|e| RpcError::app("model_list_failed", e))?;
+        let tiers: serde_json::Map<String, Value> = [Tier::Deep, Tier::Standard, Tier::Fast]
+            .into_iter()
+            .map(|tier| {
+                let choice = ModelChoice { tier: Some(tier), ..ModelChoice::default() };
+                let m = self.cfg.model_for(p.kind, &choice);
+                let name = serde_json::to_value(tier).ok().and_then(|v| v.as_str().map(str::to_owned));
+                (name.unwrap_or_default(), json!({ "model": m.model, "effort": m.effort }))
+            })
+            .collect();
+        Ok(json!({
+            "kind": p.kind,
+            "models": models,
+            "efforts": crate::models::efforts(p.kind),
+            "tiers": tiers,
+        }))
+    }
+
     /// The limits as enforced, and with a budget what each root supervisor's subtree has used.
     pub(super) fn limits(&self) -> RpcResult {
         let live = self.live.get();
@@ -1838,10 +1879,11 @@ impl Daemon {
                     eprintln!("fleetosd: could not store the lineage of {}: {e}", row.name);
                 }
             }
-            // The tier is not stored; the model the worker ran, or was asked to, is.
+            // The tier is not stored; the model and effort the worker ran, or was asked to, are.
             let choice = ModelChoice {
                 tier: None,
                 model: row.model.clone(),
+                effort: row.effort.clone(),
             };
             // A claude session that was never sent a message has no transcript, and
             // `claude --resume` of it exits at once: start such a worker anew.
@@ -4169,6 +4211,7 @@ pub(super) mod tests {
             mail_asks: Mutex::new(HashMap::new()),
             rex_panes: Mutex::new(HashMap::new()),
             rex_labels: std::sync::OnceLock::new(),
+            models: Default::default(),
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
@@ -4236,6 +4279,7 @@ pub(super) mod tests {
         let choice = ModelChoice {
             tier: None,
             model: Some(model.into()),
+            effort: None,
         };
         let under = Under::Supervisor(supervisor.into());
         d.start_worker(

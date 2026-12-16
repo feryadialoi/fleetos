@@ -593,6 +593,7 @@ fn tools() -> Value {
                 "kind": kind(),
                 "tier": tier("Default standard; deep: design, review."),
                 "model": s(),
+                "effort": text("Not opencode."),
                 "cwd": text("Default yours; with host, one there."),
                 "host": s(),
                 "worktree": flag("In a new git worktree."),

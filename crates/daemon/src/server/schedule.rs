@@ -248,6 +248,7 @@ impl Daemon {
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model.clone(),
+            effort: None,
         };
         if let Some(kind) = kind
             && self.cfg.model_for(kind, &choice).model.is_none()
@@ -461,6 +462,7 @@ impl Daemon {
                 let choice = ModelChoice {
                     tier: serde_json::from_value(spec["tier"].clone()).ok().flatten(),
                     model: spec["model"].as_str().map(str::to_owned),
+                    effort: None,
                 };
                 self.cfg.model_for(kind, &choice).model
             });
