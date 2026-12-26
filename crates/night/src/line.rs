@@ -39,6 +39,10 @@ impl Line {
         if n.state().baseline.is_none() {
             let base = n.plan.base.clone();
             let (mut run, mut tests) = self.suite(n, &base, &Expect::default())?;
+            if n.stop.is_set() {
+                // Cut short: it says nothing of the commit.
+                return Ok(());
+            }
             // A test that fails only sometimes is not one that fails.
             if !run.failed.is_empty() {
                 let again = self.again(n, &run.failed)?;
@@ -298,6 +302,9 @@ impl Line {
 
     /// The last look: the probes, then the suite, on the final tip.
     pub fn close(&mut self, n: &Night) -> Result<()> {
+        // From nothing but the commits: no file or build that code of the night left behind.
+        git::wipe(&n.places.runs())?;
+        self.verified = None;
         while self.verify(n, false)? {
             if n.stop.is_set() {
                 return Ok(());
@@ -311,9 +318,6 @@ impl Line {
                 probes.extend(i.probes.iter().filter(|p| p.after).map(|p| (*item, p.clone())));
             }
         }
-        // From nothing but the commit: no file or build left from the night.
-        let (tree, _) = Self::tree(n);
-        let _ = std::fs::remove_dir_all(&tree);
         let expect = self.expect(n, &state.tip);
         let (mut run, _) = self.suite(n, &state.tip, &expect)?;
         if !run.green && !run.failed.is_empty() {
