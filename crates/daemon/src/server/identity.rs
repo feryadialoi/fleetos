@@ -43,6 +43,13 @@ pub(super) enum Caller {
 }
 
 impl Caller {
+    /// Whether this is the person's own terminal: the only viewer whose keys make a typed
+    /// turn (specs/typed-prompt.md R-001). A worker or an agent session above a worker may
+    /// join its terminal, and is still no one who types a prompt.
+    pub(super) fn is_person(&self) -> bool {
+        matches!(self, Caller::Free)
+    }
+
     /// The name a request claiming `claim` acts as, or why it may not.
     pub(super) fn resolve(&self, claim: &str) -> Result<String, String> {
         match self {
@@ -228,6 +235,20 @@ mod tests {
 
     fn map<T: Clone>(pairs: &[(u32, T)]) -> HashMap<u32, T> {
         pairs.iter().cloned().collect()
+    }
+
+    // spec: typed-prompt.AC-002
+    #[test]
+    fn only_the_persons_own_terminal_is_a_person_at_the_pane() {
+        let daemon = 10;
+        let workers = map(&[(20, "pi.repo.w1".to_owned())]);
+        let agents = map(&[(30, vec!["claude.home.1".to_owned()])]);
+        let who = |chain: &[u32], pgid| classify(chain, Some(pgid), daemon, &workers, &agents);
+        // A worker's shell and an agent session's shell may join a terminal they are above.
+        assert!(!who(&[40, 21, 20, 10, 5], 40).is_person());
+        assert!(!who(&[50, 31, 30, 5], 50).is_person());
+        // The person's own terminal.
+        assert!(who(&[70, 5], 70).is_person());
     }
 
     #[test]

@@ -170,6 +170,12 @@ fn default_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Permiss
     }
 }
 
+/// The name of the built-in `gh` hold rule in the default `[policy] hold`: it holds every `gh`
+/// command but five read-only ones (DESIGN.md section 16.39, specs/gh-read-only.md). Only an
+/// entry spelled exactly so gives way to them; a user's own rule matching `gh` holds all it
+/// matches.
+pub const BUILTIN_GH: &str = "builtin:gh";
+
 /// Default hold regexes for `[policy] hold` (DESIGN.md section 9.7).
 pub fn default_hold_rules() -> Vec<String> {
     default_hold_rules_with_home(std::env::var("HOME").ok().as_deref())
@@ -189,7 +195,7 @@ pub(crate) fn default_hold_rules_with_home(home: Option<&str>) -> Vec<String> {
     };
     vec![
         r"\bgit\s+(?:-[Cc]\s+\S+\s+|--\S+(?:=\S+)?\s+)*push\b".into(),
-        r#"(?:^|[\s;|&(/'"])gh\s+"#.into(),
+        BUILTIN_GH.into(),
         r"\bsudo\b".into(),
         r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|a)?sh\b".into(),
         r"\breset\b[^;\n]*--hard\b".into(),

@@ -446,7 +446,7 @@ impl Protocol for Codex {
                 self.followed_up = false;
                 self.start_turn(t, out)
             }
-            Command::StopBackground => {}
+            Command::StopBackground | Command::Defer { .. } => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.interrupt(out);

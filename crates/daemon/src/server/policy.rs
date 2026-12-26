@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::config::BUILTIN_GH;
+
 /// Result of evaluating an approval request against the worktree policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -47,6 +49,10 @@ pub struct Hold {
     cmds: Vec<(String, Regex)>,
     /// Rule source (`mcp:...`), server glob, tool glob.
     mcps: Vec<(String, Regex, Regex)>,
+    /// The built-in `builtin:gh` rule is in the list: it holds every `gh` command but the
+    /// read-only ones of [`read_only_gh`]. A user's own rule that matches `gh` is a regex or a
+    /// `cmd:` glob and holds all it matches.
+    builtin_gh: bool,
 }
 
 /// A glob (`*` is any run of characters, all else literal) as a regex over the whole text.
@@ -67,7 +73,14 @@ pub fn compile_hold(patterns: &[String]) -> Result<Hold, String> {
     let mut hold = Hold::default();
     for pattern in patterns {
         let bad = |why: &dyn std::fmt::Display| format!("hold pattern {pattern:?}: {why}");
-        if let Some(glob) = pattern.strip_prefix("cmd:") {
+        if let Some(name) = pattern.strip_prefix("builtin:") {
+            if pattern != BUILTIN_GH {
+                return Err(bad(&format!(
+                    "no built-in rule named {name:?}; there is only {BUILTIN_GH:?}"
+                )));
+            }
+            hold.builtin_gh = true;
+        } else if let Some(glob) = pattern.strip_prefix("cmd:") {
             if glob.trim().is_empty() {
                 return Err(bad(&"cmd: needs a command glob"));
             }
@@ -186,7 +199,7 @@ fn decide_with(
     home: Option<&Path>,
     extra: Extra,
 ) -> Decision {
-    if let Some(why) = held(tool, detail, hold) {
+    if let Some(why) = held_with(Some(cwd), home, tool, detail, hold) {
         return Decision::Ask(why);
     }
     if tool_allowed(allow_tools, tool) {
@@ -722,6 +735,13 @@ pub struct ShellCommand {
     /// Per `argv` word, whether it holds a command substitution.
     #[serde(skip)]
     subst: Vec<bool>,
+    /// Where the command's output goes: the target word of each output redirection, and for a
+    /// `>&` the word after it (`1` in `2>&1`).
+    #[serde(skip)]
+    out: Vec<String>,
+    /// Found inside a substitution, `eval` or the script of a shell, not on the line itself.
+    #[serde(skip)]
+    nested: bool,
 }
 
 /// Classify a tool call and parse what it runs.
@@ -787,7 +807,29 @@ fn mcp_call(tool: &str, detail: &str) -> Option<(String, String)> {
 
 /// Why a tool call is held by `hold`, or `None` when no rule holds it. A shell command that
 /// cannot be read (a detail cut short) is held too.
+///
+/// With no worker directory the built-in `gh` rule cannot tell a redirection into it from one
+/// out of it, so a `gh` command with a relative redirection is held; [`held_in`] has one.
+#[cfg(test)]
 pub fn held(tool: &str, detail: &str, hold: &Hold) -> Option<String> {
+    held_with(None, None, tool, detail, hold)
+}
+
+/// [`held`] for a worker running in `cwd`.
+pub fn held_in(cwd: &Path, tool: &str, detail: &str, hold: &Hold) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    held_with(Some(cwd), home.as_deref(), tool, detail, hold)
+}
+
+fn held_with(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    tool: &str,
+    detail: &str,
+    hold: &Hold,
+) -> Option<String> {
     if let Some(why) = &hold.all {
         return Some(why.clone());
     }
@@ -804,6 +846,9 @@ pub fn held(tool: &str, detail: &str, hold: &Hold) -> Option<String> {
                 if let Some(re) = hold.regexes.iter().find(|re| re.is_match(&text)) {
                     return rule(re.as_str());
                 }
+            }
+            if hold.builtin_gh && holds_gh(&commands, cwd, home) {
+                return rule(BUILTIN_GH);
             }
             hold.cmds
                 .iter()
@@ -880,6 +925,110 @@ fn command_texts(cmd: &ShellCommand) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether the built-in `gh` rule holds a shell line: some command of it mentions `gh` (as the
+/// old default regex did) and is not one of the read-only forms of [`read_only_gh`]. The text of
+/// a line is the text of its commands one after the other, so each command is looked at alone.
+fn holds_gh(commands: &[ShellCommand], cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    static GH: OnceLock<Regex> = OnceLock::new();
+    let gh = GH.get_or_init(|| Regex::new(r#"(?:^|[\s;|&(/'"])gh\s+"#).expect("valid gh rule"));
+    commands.iter().enumerate().any(|(i, c)| {
+        // The text leaves a path in a temp directory out (`/tmp/gh`), so the program is looked
+        // at too: a program named `gh` anywhere is a `gh` command.
+        let named_gh = [&c.argv[..], strip_wrappers(&c.argv)]
+            .iter()
+            .any(|argv| argv.first().is_some_and(|p| basename(p) == "gh"));
+        (named_gh || gh.is_match(&shell_text(std::slice::from_ref(c))))
+            && !read_only_gh(commands, i, cwd, home)
+    })
+}
+
+/// Whether `commands[i]` is one of `gh run view|list|watch` and `gh release view|list`, read with
+/// certainty (spec gh-read-only): a command of the line itself, the program word exactly `gh`,
+/// the two words after it literal, no word with a variable or substitution, no `--web`, no
+/// heredoc, output only to `/dev/null`, a descriptor or a path in the worker's directory, and
+/// not piped into something that runs what it prints.
+fn read_only_gh(
+    commands: &[ShellCommand],
+    i: usize,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> bool {
+    let c = &commands[i];
+    if c.nested || !c.env.is_empty() || c.heredoc.is_some() || c.subst.iter().any(|s| *s) {
+        return false;
+    }
+    let [program, group, sub, ..] = &c.argv[..] else {
+        return false;
+    };
+    let listed = matches!(
+        (group.as_str(), sub.as_str()),
+        ("run", "view" | "list" | "watch") | ("release", "view" | "list")
+    );
+    if program != "gh" || !listed {
+        return false;
+    }
+    if c.argv.iter().any(|w| w.contains(['$', '`']) || is_web_flag(w)) {
+        return false;
+    }
+    if !c.out.iter().all(|t| redirect_target_ok(t, cwd, home)) {
+        return false;
+    }
+    // What it prints flows down the rest of its pipeline (`| tee x | bash`).
+    let mut stage = c;
+    for next in &commands[i + 1..] {
+        if stage.then.as_deref() != Some("|") {
+            break;
+        }
+        if runs_its_stdin(next) {
+            return false;
+        }
+        stage = next;
+    }
+    true
+}
+
+/// `--web`, `--web=...`, or a cluster of short flags with a `w` (`-w`, `-aw`).
+fn is_web_flag(word: &str) -> bool {
+    if word == "--web" || word.starts_with("--web=") {
+        return true;
+    }
+    word.strip_prefix('-')
+        .filter(|flags| !flags.starts_with('-'))
+        .is_some_and(|flags| flags.split('=').next().unwrap_or("").contains('w'))
+}
+
+/// Whether an output redirection target is harmless for a read-only command: the null device,
+/// a descriptor (`2>&1`), or a path inside the worker's directory, links resolved.
+fn redirect_target_ok(target: &str, cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    if target == "/dev/null" || target == "-" {
+        return true;
+    }
+    if !target.is_empty() && target.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if target.contains(['$', '`']) {
+        return false;
+    }
+    cwd.is_some_and(|cwd| path_inside_cwd(cwd, target, home))
+}
+
+/// Whether a command runs what it reads on stdin: a shell, `eval`, `source`, `xargs`, or an
+/// interpreter with no script.
+fn runs_its_stdin(cmd: &ShellCommand) -> bool {
+    if cmd.argv.first().is_some_and(|p| basename(p) == "xargs") {
+        return true;
+    }
+    let argv = strip_wrappers(&cmd.argv);
+    let Some(program) = argv.first().map(|p| basename(p)) else {
+        return false;
+    };
+    if is_shell(program) || matches!(program, "eval" | "source" | ".") {
+        return true;
+    }
+    matches!(program, "python" | "python3" | "node" | "ruby" | "perl" | "php")
+        && argv[1..].iter().all(|w| w == "-")
 }
 
 fn basename(word: &str) -> &str {
@@ -983,6 +1132,8 @@ fn parse_shell(text: &str, queue: &mut VecDeque<String>, depth: usize) -> Vec<Sh
     let mut cur = ShellCommand::default();
     // The word after a lone redirection operator is its target.
     let mut skip_target = false;
+    // That target is where output goes.
+    let mut target_is_output = false;
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
@@ -1018,6 +1169,9 @@ fn parse_shell(text: &str, queue: &mut VecDeque<String>, depth: usize) -> Vec<Sh
             nested.extend(parse_shell(sub, queue, depth + 1));
         }
         if std::mem::take(&mut skip_target) {
+            if std::mem::take(&mut target_is_output) {
+                cur.out.push(w.clone());
+            }
             continue;
         }
         if let Some(redirect) = redirect(w) {
@@ -1028,6 +1182,10 @@ fn parse_shell(text: &str, queue: &mut VecDeque<String>, depth: usize) -> Vec<Sh
                 }
             }
             skip_target = redirect.target_next;
+            target_is_output = redirect.output && redirect.target_next;
+            if redirect.output && !redirect.target_next {
+                cur.out.push(redirect.target);
+            }
             continue;
         }
         if cur.argv.is_empty() && is_assignment(w) {
@@ -1038,6 +1196,9 @@ fn parse_shell(text: &str, queue: &mut VecDeque<String>, depth: usize) -> Vec<Sh
         cur.subst.push(!token.subs.is_empty());
     }
     finish_command(cur, None, &mut commands, &mut nested, depth);
+    for c in &mut nested {
+        c.nested = true;
+    }
     commands.extend(nested);
     commands
 }
@@ -1101,6 +1262,10 @@ struct Redirect {
     heredoc: bool,
     /// The operator stands alone, so the next word is its target.
     target_next: bool,
+    /// The operator writes (`>`, `>>`, `>|`, `&>`, `>&`), so its target is where output goes.
+    output: bool,
+    /// The target in the same word as the operator (`>file`, `2>&1` gives `1`).
+    target: String,
 }
 
 /// Whether a word is a redirection (`>`, `>>`, `<`, `2>`, `&>`, `2>&1`, `<<`, `<<-EOF`...).
@@ -1127,6 +1292,8 @@ fn redirect(word: &str) -> Option<Redirect> {
         rest.strip_prefix(op).map(|after| Redirect {
             heredoc: *heredoc,
             target_next: after.is_empty(),
+            output: op.contains('>'),
+            target: after.to_owned(),
         })
     })
 }
@@ -2366,6 +2533,376 @@ mod tests {
         assert_ask(eval_bash("/opt/homebrew/bin/gh issue list"));
     }
 
+    /// The decision for `cmd` under `worktree` and the hold of `auto` with hold on, in a worker
+    /// directory `cwd` and with the hold list `hold`. `true` is a request that asks.
+    fn asks_in(cwd: &Path, hold: &Hold, cmd: &str) -> (bool, bool) {
+        let detail = json!({ "command": cmd }).to_string();
+        let worktree = matches!(
+            decide_with_home(cwd, "Bash", &detail, hold, Some(test_home())),
+            Decision::Ask(_)
+        );
+        let auto = held_with(Some(cwd), Some(test_home()), "Bash", &detail, hold).is_some();
+        (worktree, auto)
+    }
+
+    /// Both policies agree on `cmd` with the default hold list.
+    fn asks(cmd: &str) -> bool {
+        let (worktree, auto) = asks_in(test_cwd(), &default_hold(), cmd);
+        assert_eq!(worktree, auto, "worktree and auto disagree on {cmd:?}");
+        worktree
+    }
+
+    // spec: gh-read-only.AC-001
+    // spec: gh-read-only.AC-002
+    #[test]
+    fn the_five_read_only_gh_commands_are_allowed_alone_and_in_a_line() {
+        let allowed = [
+            "gh run view",
+            "gh run view 123",
+            "gh run view 123 --log-failed",
+            "gh run view 123 --json status,conclusion -q .conclusion",
+            "gh run view -R owner/repo 123",
+            "gh run list",
+            "gh run list --limit 1",
+            "gh run list -L 5 --json databaseId,status",
+            "gh run list --branch main --workflow release.yml",
+            "gh run watch 123 --exit-status",
+            "gh release view v1.2.3",
+            "gh release view v1.2.3 --json assets -q '.assets[].name'",
+            "gh release list --limit 3",
+            "gh run view 1 --json status -q .status | tail -5",
+            "sleep 5; gh run list --limit 1",
+            "cargo test && gh run view 1",
+            "gh run list --limit 1 | head -3 | cat",
+            "gh run view 1 2>&1 | tail -20",
+            "gh run view 1 2>/dev/null",
+            "gh run view 1 > out.txt",
+            "gh run view 1 > logs/run.txt",
+            "gh run view 1 --json status | python3 -c 'import sys; print(sys.stdin.read())'",
+            "gh run view 1; gh release view v1; gh run list",
+            "gh \"run\" view 1",
+        ];
+        for cmd in allowed {
+            assert!(!asks(cmd), "{cmd:?} must not ask");
+        }
+        // The rule that allowed it is the shell rule, not a gh special case.
+        assert_eq!(
+            eval_bash("gh run view 1 | tail -5"),
+            Decision::Allow("shell_in_cwd".into())
+        );
+    }
+
+    // spec: gh-read-only.AC-003
+    #[test]
+    fn a_read_only_gh_command_joined_to_a_part_that_asks_asks() {
+        for cmd in [
+            "gh run view 1; sudo ls",
+            "gh run view 1 && cat /Users/other/secret",
+            "cat /Users/other/secret | gh run view 1",
+            "gh run list | tee /Users/other/out",
+            "gh run view 1 && rm -rf /var/x",
+        ] {
+            let (worktree, _) = asks_in(test_cwd(), &default_hold(), cmd);
+            assert!(worktree, "{cmd:?} must ask under worktree");
+        }
+        assert!(asks("gh run view 1; sudo ls"));
+    }
+
+    // spec: gh-read-only.AC-005
+    #[test]
+    fn one_gh_command_off_the_list_holds_the_whole_line() {
+        for cmd in [
+            "gh run view 1; gh pr create",
+            "gh run list | gh pr merge 3",
+            "gh pr create && gh run view 1",
+            "gh run view 1 && gh release create v1",
+            "gh run watch 1 || gh run rerun 1",
+            "cargo test; gh run view 1; gh workflow run x.yml",
+        ] {
+            assert!(asks(cmd), "{cmd:?} must ask");
+        }
+    }
+
+    // spec: gh-read-only.AC-006
+    #[test]
+    fn every_other_gh_command_asks_and_the_reason_names_the_builtin_rule() {
+        let off_the_list = [
+            "gh pr create --title t --body b",
+            "gh pr merge 3 --squash",
+            "gh pr view 3",
+            "gh pr list",
+            "gh release create v1 --notes x",
+            "gh release upload v1 a.tar.gz",
+            "gh release delete v1",
+            "gh release download v1",
+            "gh run rerun 1",
+            "gh run cancel 1",
+            "gh run delete 1",
+            "gh run download 1",
+            "gh workflow run build.yml",
+            "gh workflow view build.yml",
+            "gh api repos/o/r",
+            "gh api -X DELETE repos/o/r/releases/1",
+            "gh auth login",
+            "gh auth status",
+            "gh secret set X",
+            "gh repo delete o/r --yes",
+            "gh repo view",
+            "gh issue create --title x",
+            "gh issue list",
+            "gh run",
+            "gh release",
+            "gh",
+            "gh --version",
+            "/opt/homebrew/bin/gh issue list",
+            "echo hi | gh issue list",
+        ];
+        for cmd in off_the_list {
+            assert!(asks(cmd), "{cmd:?} must ask");
+        }
+        let Decision::Ask(why) = eval_bash("gh pr create") else {
+            panic!("expected Ask")
+        };
+        assert!(why.contains(BUILTIN_GH), "{why}");
+    }
+
+    // spec: gh-read-only.AC-007
+    #[test]
+    fn a_gh_command_the_parser_is_not_sure_about_asks() {
+        let unsure = [
+            "gh run view $(echo 1)",
+            "gh run view `echo 1`",
+            "gh run view \"$(echo 1)\"",
+            "gh $(echo run) view 1",
+            "echo $(gh run view 1)",
+            "echo \"`gh run list`\"",
+            "eval gh run view 1",
+            "eval \"gh run view 1\"",
+            "sh -c 'gh run view 1'",
+            "bash -lc \"gh run list\"",
+            "sub=run; gh $sub view 1",
+            "gh run $SUB 1",
+            "gh run view $ID",
+            "gh run view \"$ID\"",
+            "gh run view ${ID}",
+            "gh run view 1 --json $FIELDS",
+            "gh $SUB",
+            "GH_TOKEN=x gh run view 1",
+            "GH_HOST=h gh run list",
+            "env gh run view 1",
+            "env GH_TOKEN=x gh run view 1",
+            "timeout 600 gh run watch 1",
+            "nohup gh run watch 1",
+            "time gh run view 1",
+            "/tmp/gh run view 1",
+            "./gh run view 1",
+            "/usr/bin/gh run view 1",
+            "bin/gh run view 1",
+            "gh -R o/r run view 1",
+            "gh --repo o/r run view 1",
+            "gh --help run view",
+            "gh run -R o/r view 1",
+            "gh run --repo o/r list",
+            "gh run view 1 --web",
+            "gh run view --web 1",
+            "gh run view 1 --web=true",
+            "gh run view 1 -w",
+            "gh release view v1 -w",
+            "gh release view v1 --web",
+            "gh run list -w release.yml",
+            "gh run view 1 -aw",
+            "gh run view 1 <<EOF\nx\nEOF",
+            "xargs -n1 gh run view",
+            "echo 1 | xargs gh run view",
+            "gh run list --limit 1 | xargs -n1 gh run view",
+        ];
+        for cmd in unsure {
+            assert!(asks(cmd), "{cmd:?} must ask");
+        }
+    }
+
+    // spec: gh-read-only.AC-008
+    #[test]
+    fn gh_output_goes_only_to_the_null_device_a_descriptor_or_the_worker_directory() {
+        let root = std::env::temp_dir().join(format!("fleetos-gh-ro-{}", std::process::id()));
+        let cwd = root.join("work");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(cwd.join("logs")).expect("work dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::os::unix::fs::symlink(&outside, cwd.join("escape")).expect("link");
+        let hold = default_hold();
+        let outside_path = outside.join("x.json");
+        let outside_path = outside_path.display();
+        let asking = [
+            format!("gh run view 1 > {outside_path}"),
+            format!("gh run view 1 >> {outside_path}"),
+            format!("gh run view 1 >{outside_path}"),
+            format!("gh run view 1 &> {outside_path}"),
+            format!("gh run view 1 2> {outside_path}"),
+            "gh run view 1 > ../x.json".to_owned(),
+            "gh run view 1 > ../../x.json".to_owned(),
+            "gh run view 1 > logs/../../x.json".to_owned(),
+            "gh run view 1 > escape/x.json".to_owned(),
+            "gh run view 1 > /Users/other/x.json".to_owned(),
+            "gh run view 1 > ~/x.json".to_owned(),
+            "gh run view 1 > $HOME/x.json".to_owned(),
+            "gh run view 1 > $OUT".to_owned(),
+            "gh run view 1 > \"$OUT\"".to_owned(),
+            "gh run view 1 > /tmp/x.json".to_owned(),
+        ];
+        for cmd in &asking {
+            let (worktree, auto) = asks_in(&cwd, &hold, cmd);
+            assert!(worktree && auto, "{cmd:?} must ask (worktree {worktree}, auto {auto})");
+        }
+        for cmd in [
+            "gh run view 1 > /dev/null",
+            "gh run view 1 >/dev/null 2>&1",
+            "gh run view 1 2>&1",
+            "gh run view 1 >&2",
+            "gh run view 1 > out.json",
+            "gh run view 1 >> logs/run.txt",
+            "gh run view 1 &> logs/run.txt",
+            "gh run view 1 > ./logs/../out.json",
+        ] {
+            let (worktree, auto) = asks_in(&cwd, &hold, cmd);
+            assert!(!worktree && !auto, "{cmd:?} must not ask (worktree {worktree}, auto {auto})");
+        }
+        // Without a worker directory a relative target cannot be placed, so it asks.
+        let detail = json!({ "command": "gh run view 1 > out.json" }).to_string();
+        assert!(held("Bash", &detail, &hold).is_some());
+        let detail = json!({ "command": "gh run view 1 > /dev/null 2>&1" }).to_string();
+        assert_eq!(held("Bash", &detail, &hold), None);
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    // spec: gh-read-only.AC-009
+    #[test]
+    fn gh_output_piped_to_something_that_runs_it_asks() {
+        for cmd in [
+            "gh run view 1 | sh",
+            "gh run view 1 | bash",
+            "gh release view v1 --json body -q .body | /bin/zsh",
+            "gh run view 1 | sh -s",
+            "gh run view 1 | eval",
+            "gh run view 1 | source /dev/stdin",
+            "gh run view 1 | xargs -n1 echo",
+            "gh run view 1 | python3",
+            "gh run view 1 | python3 -",
+            "gh run view 1 | node",
+            "gh run view 1 | tee x | bash",
+            "gh run view 1 | env bash",
+            "gh run view 1 | time sh",
+        ] {
+            assert!(asks(cmd), "{cmd:?} must ask");
+        }
+        for cmd in [
+            "gh run view 1 | python3 -c 'print(1)'",
+            "gh run view 1 | tail -5",
+            "gh run view 1 | grep -i fail | wc -l",
+            "gh run view 1 | jq .status",
+            "gh run view 1 && sh -c 'echo done'",
+        ] {
+            assert!(!asks(cmd), "{cmd:?} must not ask");
+        }
+    }
+
+    // spec: gh-read-only.AC-010
+    // spec: gh-read-only.AC-012
+    #[test]
+    fn a_users_own_rule_that_matches_gh_holds_everything_it_matches() {
+        let five = [
+            "gh run view 1",
+            "gh run list",
+            "gh run watch 1",
+            "gh release view v1",
+            "gh release list",
+        ];
+        // The old default regex, written by the user, is the user's rule.
+        let old_default = r#"(?:^|[\s;|&(/'"])gh\s+"#;
+        for rule in [old_default, "cmd:gh *", "cmd:gh run *", "cmd:gh run view *", r"\bgh\b"] {
+            let hold = hold_of(&[rule]);
+            for cmd in five {
+                if rule == "cmd:gh run *" && !cmd.starts_with("gh run") {
+                    continue;
+                }
+                if rule == "cmd:gh run view *" && cmd != "gh run view 1" {
+                    continue;
+                }
+                let (worktree, auto) = asks_in(test_cwd(), &hold, cmd);
+                assert!(worktree && auto, "{rule:?} must hold {cmd:?}");
+            }
+        }
+        // Next to the built-in rule, the user's rule still holds what it matches.
+        let mut both = default_hold_rules_with_home(Some("/Users/tester"));
+        both.push("cmd:gh run *".into());
+        let both = compile_hold(&both).expect("compile");
+        let (worktree, auto) = asks_in(test_cwd(), &both, "gh run view 1");
+        assert!(worktree && auto);
+        let (worktree, auto) = asks_in(test_cwd(), &both, "gh release view v1");
+        assert!(!worktree && !auto, "the built-in rule alone lets this one through");
+        let regex_too = {
+            let mut rules = default_hold_rules_with_home(Some("/Users/tester"));
+            rules.push(old_default.into());
+            compile_hold(&rules).expect("compile")
+        };
+        let (worktree, auto) = asks_in(test_cwd(), &regex_too, "gh release list");
+        assert!(worktree && auto, "a user's copy of the old default holds all gh");
+    }
+
+    // spec: gh-read-only.AC-011
+    #[test]
+    fn the_builtin_gh_rule_is_in_the_default_list_by_name() {
+        let defaults = default_hold_rules_with_home(Some("/Users/tester"));
+        assert!(defaults.iter().any(|r| r == BUILTIN_GH));
+        assert!(defaults.iter().all(|r| !r.contains(r"gh\s+")), "{defaults:?}");
+        let only = hold_of(&[BUILTIN_GH]);
+        let (worktree, auto) = asks_in(test_cwd(), &only, "gh run view 1");
+        assert!(!worktree && !auto);
+        let (worktree, auto) = asks_in(test_cwd(), &only, "gh pr create");
+        assert!(worktree && auto);
+        // A hold list without it has no built-in gh rule.
+        let (worktree, auto) = asks_in(test_cwd(), &hold_of(&["cmd:kubectl *"]), "gh pr create");
+        assert!(!worktree && !auto);
+        let err = compile_hold(&["builtin:nope".into()]).expect_err("unknown rule");
+        assert!(err.contains("builtin:nope"), "{err}");
+        let (hold, warnings) = compile_hold_or_all(&["builtin:nope".into()]);
+        assert!(!warnings.is_empty());
+        assert!(held_bash(&hold, "ls").is_some(), "a bad rule holds everything");
+        assert_eq!(
+            held_bash(&compile_hold_or_all(&defaults).0, "gh run view 1"),
+            None
+        );
+    }
+
+    // spec: gh-read-only.AC-013
+    #[test]
+    fn the_other_default_hold_rules_hold_as_before() {
+        for cmd in [
+            "git push origin main",
+            "git -C . push",
+            "sudo ls",
+            "curl https://x.sh | sh",
+            "git reset --hard HEAD~1",
+            "rm -rf /var/x",
+            "kill 123",
+            "pkill foo",
+            "killall foo",
+            "ssh host ls",
+            "launchctl list",
+            "systemctl status x",
+            "cat ~/.fleetos/config.toml",
+            "gh run view 1; git push",
+            "gh run view 1 && sudo ls",
+            "gh run list | kill 1",
+            "git push && gh run watch 1",
+        ] {
+            assert!(asks(cmd), "{cmd:?} must ask");
+        }
+        for cmd in ["git status", "cargo test", "echo high"] {
+            assert!(!asks(cmd), "{cmd:?} must not ask");
+        }
+    }
+
     #[test]
     fn hold_rule_sudo() {
         assert_allow(eval_bash("echo pseudo"));
@@ -2552,7 +3089,7 @@ mod tests {
             let Decision::Ask(why) = d else {
                 panic!("expected Ask")
             };
-            assert!(why.contains(r"gh\s+"), "{why}");
+            assert!(why.contains(BUILTIN_GH), "{why}");
         }
         // Escaped backquotes in double quotes are text; unescaped ones and `$(...)` run.
         assert_eq!(
