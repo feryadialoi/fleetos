@@ -32,6 +32,9 @@ pub struct Settings {
     pub attempts: u32,
     /// The repository's full test command.
     pub suite: String,
+    /// Runs some tests again, `{tests}` being their names, to tell a flaky one from a broken
+    /// one. Empty: the whole suite again.
+    pub rerun: String,
     /// How to read the suite's output.
     pub format: SuiteFormat,
     /// Longest one run of the suite may take, in seconds.
@@ -44,6 +47,8 @@ pub struct Settings {
     pub max_cost_usd: Option<f64>,
     /// No new work after this, unix seconds.
     pub until: Option<i64>,
+    /// A shared build directory is emptied once it is over this.
+    pub slot_max_gb: u64,
     /// Variables that point a build at a directory, set to the slot in use: `CARGO_TARGET_DIR`.
     pub slot_env: Vec<String>,
     /// Commands that build, which take a slot while they run: `cargo`.
@@ -63,12 +68,14 @@ impl Default for Settings {
             slots: 2,
             attempts: 3,
             suite: String::new(),
+            rerun: String::new(),
             format: SuiteFormat::Exit,
             suite_wall_s: 1800,
             turn_wall_s: 3600,
             batch: 8,
             max_cost_usd: None,
             until: None,
+            slot_max_gb: 8,
             slot_env: Vec::new(),
             slot_commands: Vec::new(),
             worker_kind: "claude".into(),
@@ -119,21 +126,22 @@ impl Places {
     pub fn journal(&self) -> PathBuf {
         self.vault().join("journal.jsonl")
     }
-    /// The merge line's own clone.
+    /// The merge line's own repository, bare: merges are made without a work tree.
     pub fn line(&self) -> PathBuf {
         self.vault().join("line")
     }
-    /// The clone checker `n` works in.
+    /// Where the engine runs code that workers wrote: outside the vault, so that code can be
+    /// jailed away from it, and hidden from the workers, as probes are laid there.
+    pub fn runs(&self) -> PathBuf {
+        self.root.join("runs")
+    }
+    /// The clone checker `n` works in, from 1.
     pub fn check(&self, n: usize) -> PathBuf {
         self.vault().join("check").join(n.to_string())
     }
     /// Probes kept of an item's landed change.
     pub fn probes(&self, item: u32) -> PathBuf {
         self.vault().join("probes").join(item.to_string())
-    }
-    /// Build directories of the line and the checkers, never the workers'.
-    pub fn vault_slot(&self, name: &str) -> PathBuf {
-        self.vault().join("slots").join(name)
     }
     pub fn mirror(&self) -> PathBuf {
         self.root.join("base.git")
@@ -244,6 +252,8 @@ pub enum Event {
     Tested { items: Vec<u32>, run: SuiteRun },
     Landed { item: u32, commit: String, merge: String, run: SuiteRun },
     SetAside { item: u32, why: Aside },
+    /// A landed change was taken out again: `tip` is the line without it.
+    TakenOut { item: u32, tip: String, why: String },
     Paused { until: i64, why: String },
     Resumed,
     /// The engine started again after it stopped.
@@ -391,6 +401,12 @@ impl State {
                 i.stage = Stage::Aside(why.clone());
                 i.ended_at = Some(at);
             }
+            Event::TakenOut { item, tip, why } => {
+                let i = self.items.entry(*item).or_default();
+                i.stage = Stage::Aside(Aside::TakenOut(why.clone()));
+                i.ended_at = Some(at);
+                self.tip.clone_from(tip);
+            }
             Event::Paused { until, .. } => self.paused_until = Some(*until),
             Event::Resumed => self.paused_until = None,
             Event::Restarted => self.restarts += 1,
@@ -402,6 +418,11 @@ impl State {
                 self.closed_at = Some(at);
             }
         }
+    }
+
+    /// Whether every item has ended, one way or the other.
+    pub fn settled(&self) -> bool {
+        self.items.values().all(|i| matches!(i.stage, Stage::Landed | Stage::Aside(_)))
     }
 
     fn saw_flaky(&mut self, run: &SuiteRun) {
