@@ -186,6 +186,14 @@ pub struct Worker {
     /// included, instead of only `[workers] mcp` (spawn `mcp: "all"`, DESIGN.md 16.32).
     #[serde(default)]
     pub mcp_all: bool,
+    /// Its place in a night, the jail it runs in and its extra environment, as the spawn gave
+    /// them (specs/night-shift.md): a restart starts it again with the same.
+    #[serde(default)]
+    pub night: Option<serde_json::Value>,
+    #[serde(default)]
+    pub jail: Option<serde_json::Value>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -579,6 +587,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
     add("workers", "terminal", "INTEGER")?;
     add("workers", "mcp_all", "INTEGER")?;
+    for column in ["night", "jail", "env"] {
+        add("workers", column, "TEXT")?;
+    }
     add("tasks", "hold", "INTEGER")?;
     for column in ["done_when", "expects", "shape", "result_json"] {
         add("tasks", column, "TEXT")?;
@@ -606,6 +617,15 @@ pub fn unix_ms(t: OffsetDateTime) -> i64 {
 
 fn parse_ts(s: &str) -> rusqlite::Result<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+/// A column that holds JSON. One that cannot be read is an error and never nothing: a worker
+/// without its jail must not start.
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, name: &str) -> rusqlite::Result<Option<T>> {
+    let text: Option<String> = row.get(name)?;
+    text.map(|t| serde_json::from_str(&t)).transpose().map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })
 }
@@ -665,7 +685,7 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal,mcp_all) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from),w.mcp_all as i64])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal,mcp_all,night,jail,env) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from),w.mcp_all as i64,w.night.as_ref().map(ToString::to_string),w.jail.as_ref().map(ToString::to_string),(!w.env.is_empty()).then(|| serde_json::json!(w.env).to_string())])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -780,6 +800,9 @@ impl Store {
                     hold: r.get::<_, i64>("hold")? != 0,
                     terminal: r.get::<_, Option<i64>>("terminal")?.map(|v| v != 0),
                     mcp_all: r.get::<_, Option<i64>>("mcp_all")?.unwrap_or(0) != 0,
+                    night: json_column(r, "night")?,
+                    jail: json_column(r, "jail")?,
+                    env: json_column(r, "env")?.unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2100,6 +2123,9 @@ mod tests {
             hold: true,
             terminal: None,
             mcp_all: false,
+            night: None,
+            jail: None,
+            env: Vec::new(),
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -2271,6 +2297,9 @@ mod tests {
             hold: false,
             terminal: None,
             mcp_all: false,
+            night: None,
+            jail: None,
+            env: Vec::new(),
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");

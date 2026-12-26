@@ -25,6 +25,7 @@ mod human_ask;
 mod identity;
 mod live;
 mod mesh;
+mod night;
 mod nudge;
 mod policy;
 mod result;
@@ -269,6 +270,7 @@ pub async fn serve_in(
     daemon.restore_queued(queued_tasks);
     daemon.spawn_metrics_pruning();
     daemon.start_schedules();
+    daemon.start_nights();
     daemon.interrupt_scripts();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
@@ -472,7 +474,7 @@ impl Daemon {
         if self.schedules.any_on() {
             return false;
         }
-        if self.scripts.any() {
+        if self.scripts.any() || self.has_running_night() {
             return false;
         }
         if !self
@@ -526,6 +528,11 @@ impl Daemon {
         let mut registered: Option<String> = None;
         // Who the peer process is, worked out on its first request that needs it.
         let mut caller: Option<identity::Caller> = None;
+        // With jailed processes about it is worked out at once: one that ends right after
+        // connecting, its socket left to a child, could else not be told from the person's.
+        if self.has_jails() {
+            caller = Some(self.caller_of(peer));
+        }
         while let Some(line) = lines.next_line().await? {
             if line.trim().is_empty() {
                 continue;
@@ -635,6 +642,9 @@ impl Daemon {
                 "already_registered",
                 format!("this connection is already {name}"),
             ));
+        }
+        if let Some(ep) = p.name.as_deref().and_then(|n| self.night_endpoint(n)) {
+            return to_value(ep);
         }
         let mut store = self.store();
         if p.share
@@ -854,6 +864,12 @@ impl Daemon {
             }
             _ => None,
         };
+        if let Some(name) = worker.as_deref().filter(|w| self.is_night(w)) {
+            return Err(RpcError::app(
+                "night_worker",
+                format!("night_worker: {name} works for a night and takes no messages"),
+            ));
+        }
         let (to_endpoint, wake) = {
             let mut store = self.store();
             let resolved = match (self.resolve(&store, &env.to, caller.unwrap_or("")), &worker) {

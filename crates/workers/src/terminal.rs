@@ -417,10 +417,15 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
             pixel_height: 0,
         })
         .map_err(std::io::Error::other)?;
-    let mut cmd = CommandBuilder::new(&spec.program);
-    match spec.kind {
-        AgentKind::Agy => cmd.args(agy_args(spec)),
-        _ => cmd.args(args(spec, exe)),
+    let argv = match spec.kind {
+        AgentKind::Agy => agy_args(spec),
+        _ => args(spec, exe),
+    };
+    let (program, argv) = crate::Jailed::command(spec.jail.as_ref(), &spec.program, argv);
+    let mut cmd = CommandBuilder::new(program);
+    cmd.args(argv);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
     }
     cmd.cwd(&spec.cwd);
     cmd.env("PWD", &spec.cwd);
