@@ -12,6 +12,7 @@ pub mod mailtext;
 pub mod models;
 pub mod pane;
 pub mod paths;
+pub mod restart;
 pub mod rpc;
 pub mod server;
 pub mod summary;

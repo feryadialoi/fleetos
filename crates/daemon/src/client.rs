@@ -10,6 +10,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::config::Config;
 use crate::paths::Paths;
+use crate::restart;
 use crate::rpc::RpcError;
 
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +151,9 @@ impl Presence {
 }
 
 /// Make sure a daemon answers on the socket, starting `exe daemon` in the background if not.
+/// While a restart is under way (`restart.lock` held) it waits for the restart to start the
+/// daemon, up to `[daemon] restart_wait_s`, instead of starting one with its own environment
+/// (specs/restart-environment.md).
 pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError> {
     let client = Client::new(paths.clone());
     if client.call("ping", Value::Null).await.is_ok() {
@@ -158,9 +162,57 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
     paths.ensure_home()?;
     // A config the daemon cannot read stops it at once; say so here, where the caller (an
     // agent's MCP call) sees it, instead of a refused connection with the reason in the log.
+    let daemon = Config::load(&paths.config())
+        .map(|c| c.daemon)
+        .map_err(ClientError::Start)?;
+    restart::wait_for_restarter(paths, Duration::from_secs(daemon.restart_wait_s)).await;
+    if client.call("ping", Value::Null).await.is_ok() {
+        return Ok(());
+    }
+    start(paths, exe, daemon.idle_exit_s, Env::Autostart).await
+}
+
+/// Start the daemon of a restart, as the command that holds `restart.lock`. `previous` is what
+/// the daemon it stopped recorded: the new one gets that `PATH` and `TZ`, or, with `None`, this
+/// process's own.
+pub async fn start_restarted(
+    paths: &Paths,
+    exe: &Path,
+    previous: Option<&restart::Recorded>,
+    _held: &restart::Restarting,
+) -> Result<(), ClientError> {
     let idle_exit_s = Config::load(&paths.config())
         .map(|c| c.daemon.idle_exit_s)
         .map_err(ClientError::Start)?;
+    let env = previous.map_or(Env::Own, Env::Previous);
+    start(paths, exe, idle_exit_s, env).await
+}
+
+/// Where a new daemon's `PATH` and `TZ` come from.
+enum Env<'a> {
+    /// No daemon before it: this process's, with the login shell's `PATH` entries it lacks.
+    Autostart,
+    /// A restart that does not know the previous daemon's: this process's.
+    Own,
+    /// A restart: the previous daemon's, including a `TZ` that was not set.
+    Previous(&'a restart::Recorded),
+}
+
+async fn start(
+    paths: &Paths,
+    exe: &Path,
+    idle_exit_s: u64,
+    env: Env<'_>,
+) -> Result<(), ClientError> {
+    let client = Client::new(paths.clone());
+    let fuller_path = match env {
+        Env::Autostart => tokio::task::spawn_blocking(restart::login_shell_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|login| restart::merge_path(&std::env::var("PATH").unwrap_or_default(), &login)),
+        _ => None,
+    };
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -172,6 +224,21 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
         cmd.arg("daemon");
         if idle_exit_s > 0 {
             cmd.arg("--idle-exit").arg(idle_exit_s.to_string());
+        }
+        match env {
+            Env::Previous(was) => {
+                for (key, value) in [("PATH", &was.path), ("TZ", &was.tz)] {
+                    match value {
+                        Some(v) => cmd.env(key, v),
+                        None => cmd.env_remove(key),
+                    };
+                }
+            }
+            Env::Autostart | Env::Own => {
+                if let Some(path) = &fuller_path {
+                    cmd.env("PATH", path);
+                }
+            }
         }
         cmd.env("FLEETOS_HOME", &paths.home)
             // Whoever starts it, the daemon and what it runs are no worker.

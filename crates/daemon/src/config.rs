@@ -3,6 +3,7 @@
 //! ```toml
 //! [daemon]              # DESIGN.md section 9.8
 //! idle_exit_s = 600     # stop an auto-started daemon after this many idle seconds (0 disables)
+//! restart_wait_s = 60   # longest to wait for a restart under way before starting a daemon
 //!
 //! [wake]
 //! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
@@ -218,11 +219,15 @@ pub struct DaemonConfig {
     /// Seconds an auto-started daemon stays up with no connections, live workers, or running
     /// wakes. 0 disables idle exit.
     pub idle_exit_s: u64,
+    /// Seconds a process that finds no daemon waits for a restart that is under way, before it
+    /// starts one itself (specs/restart-environment.md). A restarter that died releases its lock
+    /// at once; this only covers one that is alive and stuck.
+    pub restart_wait_s: u64,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
-        DaemonConfig { idle_exit_s: 600 }
+        DaemonConfig { idle_exit_s: 600, restart_wait_s: 60 }
     }
 }
 

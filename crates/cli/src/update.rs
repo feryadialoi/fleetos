@@ -6,15 +6,17 @@
 //! busy, awaiting approval or checking unless `--force`, through `systemctl --user restart
 //! fleetosd` when a `fleetosd` user unit is active (Linux), else SIGTERM the pid in
 //! `<FLEETOS_HOME>/fleetosd.lock`, wait for it to go, and start it again with
-//! [`fleetos_daemon::ensure_running`], the same call `fleetos mcp` uses, so the mesh reconnects
-//! at once. The restart decision itself is the pure [`restart_action`].
+//! [`fleetos_daemon::client::start_restarted`] with the `PATH` and `TZ` the old daemon had, so the
+//! mesh reconnects at once. The restart holds `restart.lock` meanwhile: nothing else starts the
+//! new daemon (specs/restart-environment.md). The restart decision itself is the pure
+//! [`restart_action`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use fleetos_daemon::client::ClientError;
-use fleetos_daemon::{Client, Paths};
+use fleetos_daemon::{Client, Paths, restart};
 use serde_json::{Value, json};
 
 /// The installer fetched when no `--from` checkout is given.
@@ -43,7 +45,7 @@ pub enum RestartAction {
     Busy(Vec<String>),
     /// Restart the systemd user unit `fleetosd`.
     Systemd,
-    /// Send SIGTERM to fleetosd and start it again with `ensure_running`.
+    /// Send SIGTERM to fleetosd and start it again, as the only process that may.
     Manual,
 }
 
@@ -413,7 +415,8 @@ async fn restart_systemd(paths: &Paths, client: &Client, doing: Doing) -> ExitCo
     closing_restarted(paths, client, pid_before, doing).await
 }
 
-/// SIGTERM the daemon, wait for it to go, start it again with `ensure_running`.
+/// Take `restart.lock`, SIGTERM the daemon, wait for it to go, start it again with the
+/// environment it had (`start_restarted`).
 async fn restart_manual(paths: &Paths, client: &Client, exe: &Path, doing: Doing) -> ExitCode {
     let pid_before = match read_pid(&paths.lock()) {
         Some(pid) => pid,
@@ -427,6 +430,18 @@ async fn restart_manual(paths: &Paths, client: &Client, exe: &Path, doing: Doing
         }
     };
 
+    // From before the old daemon stops until the new one answers, only this command starts a
+    // daemon: everything else that finds none waits for the lock (specs/restart-environment.md).
+    let held = match restart::begin(paths) {
+        Ok(held) => held,
+        Err(e) => {
+            eprintln!("{}: {e}", doing.command);
+            return ExitCode::FAILURE;
+        }
+    };
+    // Read before the old daemon goes: what it started with is what the new one gets.
+    let previous = restart::recorded(paths, pid_before);
+
     if let Err(e) = send_sigterm(pid_before) {
         eprintln!("{}: cannot signal fleetosd pid {pid_before}: {e}", doing.command);
         return ExitCode::FAILURE;
@@ -436,11 +451,14 @@ async fn restart_manual(paths: &Paths, client: &Client, exe: &Path, doing: Doing
         return ExitCode::FAILURE;
     }
 
-    // Start it again with the same call `fleetos mcp` uses, so the mesh reconnects at once.
-    if let Err(e) = fleetos_daemon::ensure_running(paths, exe).await {
+    // Start it again, so the mesh reconnects at once.
+    let started =
+        fleetos_daemon::client::start_restarted(paths, exe, previous.as_ref(), &held).await;
+    if let Err(e) = started {
         eprintln!("{}: cannot restart fleetosd: {e}", doing.command);
         return ExitCode::FAILURE;
     }
+    drop(held);
     closing_restarted(paths, client, Some(pid_before), doing).await
 }
 
@@ -656,6 +674,7 @@ mod tests {
 
     #[test]
     fn systemd_when_active_else_manual() {
+        // spec: restart-environment.AC-015
         assert_eq!(
             restart_action(&[], true, false, true),
             RestartAction::Systemd

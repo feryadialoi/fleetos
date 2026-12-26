@@ -200,6 +200,11 @@ pub async fn serve_in(
         l.set_len(0)?;
         write!(l, "{}", std::process::id())?;
     }
+    // What a restart gives the next daemon (specs/restart-environment.md); a failure only means
+    // the restart uses its own environment.
+    if let Err(e) = crate::restart::record(&paths) {
+        eprintln!("fleetosd: cannot record PATH and TZ: {e}");
+    }
 
     let sock = paths.socket();
     if sock.exists() {
