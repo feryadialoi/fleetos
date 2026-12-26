@@ -425,18 +425,14 @@ cat orphan
     let e = mcp.request("tools/call", json!({ "name": "fleetos_ask", "arguments": { "to": worker, "text": "hi" } }));
     assert!(e["isError"] == json!(true) && e.to_string().contains("night_worker"), "{e}");
     assert!(!w.call("peers", json!({})).to_string().contains(&worker));
-    // Nor may an agent session, which is not the human, ask for a jail or a night.
+    // This process is now that MCP server's agent session, and no longer the person.
     let refused = w.try_call(
         "spawn",
-        json!({ "as": ordinary, "kind": "claude", "cwd": clone, "env": [["A", "b"]] }),
-    );
-    assert_eq!(reason(refused.expect_err("refused")), "night_human_only");
-    let unjailed = w.try_call(
-        "spawn",
         json!({ "as": "human", "kind": "claude", "cwd": clone,
+            "jail": { "write": [clone], "keep": [], "hide": [] },
             "night": { "id": "n1", "item": 1, "role": "worker" } }),
     );
-    assert!(unjailed.expect_err("refused").to_string().contains("needs a jail"));
+    assert_eq!(reason(refused.expect_err("refused")), "night_human_only");
 }
 
 // spec: night-shift.AC-008

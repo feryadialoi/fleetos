@@ -882,16 +882,16 @@ mod tests {
         let text = profile(&jail.plan().expect("plan"));
         let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("{line} is not in\n{text}"));
         let all = at("(deny file-write* (subpath \"/\"))");
-        let hidden = at("(deny file-read* file-write* (subpath \"/u/night\"))");
-        let clone = at("(allow file-read* file-write* (subpath \"/u/night/1/work/3\"))");
-        let state = at("(allow file-read* file-write* (subpath \"/u/.claude\"))");
+        let hidden = at("(deny file-read* file-write* network-outbound (subpath \"/u/night\"))");
+        let clone = at("(allow file-read* file-write* network-outbound (subpath \"/u/night/1/work/3\"))");
+        let state = at("(allow file-read* file-write* network-outbound (subpath \"/u/.claude\"))");
         let kept = at("(deny file-write* (subpath \"/u/.claude/a \\\"b\\\"/settings.json\"))");
         assert!(all < hidden && hidden < clone && all < state && state < kept, "{text}");
         // Neither a writable place nor a directory above a kept file can be moved away.
         at("(deny file-write-unlink (literal \"/u/.claude\"))");
         at("(deny file-write-unlink (literal \"/u/.claude/a \\\"b\\\"\"))");
         // The sandbox knows /tmp only by its real name.
-        at("(allow file-read* file-write* (subpath \"/private/tmp\"))");
+        at("(allow file-read* file-write* network-outbound (subpath \"/private/tmp\"))");
         assert!(!text.contains("\"/tmp"), "{text}");
         // The way down to the clone can be looked up, not listed.
         at("(allow file-read-metadata (literal \"/u/night/1/work\"))");

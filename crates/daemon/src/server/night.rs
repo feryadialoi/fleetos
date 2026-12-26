@@ -431,4 +431,23 @@ mod tests {
         assert!(engines.0["n1"].child.is_some());
         wait_for("the engine", || started(home) == 1);
     }
+
+    // spec: night-shift.AC-007
+    #[test]
+    fn only_the_human_spawns_for_a_night_and_never_without_a_jail() {
+        let night = Night { id: "n1".into(), item: 1, role: Role::Worker, limit: None };
+        let jailed = Shift { night: Some(night.clone()), jail: Some(Jail::default()), env: Vec::new() };
+        jailed.check(HUMAN, HUMAN, false).expect("the human's");
+        let env = |name: &str| Shift { env: vec![(name.into(), "x".into())], ..Shift::default() };
+        for shift in [&jailed, &env("A")] {
+            for (caller, supervisor) in [("claude.p.w1", "claude.p.w1"), (HUMAN, "claude.p.w1")] {
+                let e = shift.check(caller, supervisor, false).expect_err("refused");
+                assert_eq!(e.reason(), Some("night_human_only"));
+            }
+        }
+        jailed.check(HUMAN, HUMAN, true).expect_err("a worktree");
+        let bare = Shift { night: Some(night), ..Shift::default() };
+        bare.check(HUMAN, HUMAN, false).expect_err("no jail");
+        env("FLEETOS_HOME").check(HUMAN, HUMAN, false).expect_err("FleetOS's own");
+    }
 }
