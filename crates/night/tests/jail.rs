@@ -24,7 +24,8 @@ mod linux {
     use fleetos_night::suite::{Ran, Runner};
     use fleetos_night::{Places, Settings, git};
 
-    const TESTS: [(&str, fn()); 10] = [
+    const TESTS: [(&str, fn()); 11] = [
+        ("no_login_to_anything_outside_is_seen", no_login_to_anything_outside_is_seen),
         ("it_ends_as_the_program_does", it_ends_as_the_program_does),
         ("signals_reach_the_program_and_nothing_outlives_it", signals_reach_the_program_and_nothing_outlives_it),
         ("no_process_outside_is_seen", no_process_outside_is_seen),
@@ -238,6 +239,21 @@ mod linux {
     }
 
     // spec: night-shift.R-004
+    fn no_login_to_anything_outside_is_seen() {
+        let h = home();
+        let logins = [".cargo/credentials.toml", ".npmrc", ".pypirc", ".aws/credentials", ".kube/config", ".docker/config.json", ".config/gh/hosts.yml", ".ssh/id"];
+        logins.iter().for_each(|l| write(&h.user.join(l), "a secret"));
+        let files = logins.map(|l| h.user.join(l).display().to_string()).join(" ");
+        let ran = h.suite(&h.tree(), &format!("cat {files}; echo end"));
+        assert!(!ran.output.contains("a secret") && ran.output.ends_with("end\n"), "{}", ran.output);
+
+        let jail: Jail = serde_json::from_str(r#"{"write":[],"keep":[],"hide":[]}"#).expect("jail");
+        let vars = ["GH_TOKEN", "CARGO_REGISTRY_TOKEN", "CARGO_REGISTRIES_OURS_TOKEN", "NPM_TOKEN"];
+        let out = jailed(&jail, "env").envs(vars.map(|v| (v, "a secret"))).env("ANTHROPIC_API_KEY", "needed").output().expect("jail");
+        let seen = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(!seen.contains("a secret") && seen.contains("needed"), "{seen}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
     fn a_suite_sees_no_sockets_and_no_agents_state() {
         let h = home();
         write(&h.user.join(".claude/projects/-checker/s.jsonl"), "a probe");

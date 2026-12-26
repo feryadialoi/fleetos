@@ -91,8 +91,22 @@ const CLAUDE_KEPT: [&str; 13] = [
 
 /// The user's logins to other machines and to code hosts: nothing of a night may reach a remote
 /// (R-016), and `ssh localhost` would be a way out.
-const LOGINS: [&str; 6] = [
+const LOGINS: [&str; 17] = [
     ".ssh", ".gnupg", ".config/gh", ".git-credentials", ".config/git/credentials", ".netrc",
+    // Package registries: a worker must not be able to publish.
+    ".cargo/credentials.toml", ".cargo/credentials", ".npmrc", ".pypirc", ".gem/credentials",
+    ".m2/settings.xml", ".docker/config.json",
+    // Machines of others.
+    ".kube", ".azure", ".terraform.d/credentials.tfrc.json", ".config/op",
+];
+
+/// Clouds' logins, each with the variable that says claude itself reaches its model through it.
+const CLOUDS: [(&str, &str); 2] = [(".aws", "CLAUDE_CODE_USE_BEDROCK"), (".config/gcloud", "CLAUDE_CODE_USE_VERTEX")];
+
+/// The same logins as variables.
+const LOGIN_VARS: [&str; 11] = [
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "CARGO_REGISTRY_TOKEN",
+    "NPM_TOKEN", "NODE_AUTH_TOKEN", "TWINE_PASSWORD", "SSH_AUTH_SOCK", "KUBECONFIG", "DOCKER_HOST",
 ];
 
 /// What of `/run` is shown: name resolution and, on NixOS, the system itself. The rest holds
@@ -258,7 +272,10 @@ impl Jail {
             self.hide.push("/run".into());
             self.keep.extend(RUN_SHOWN.iter().map(PathBuf::from));
         }
-        self.hide.extend(LOGINS.iter().chain(&SOCKETS).map(|n| user.join(n)).filter(|p| p.exists()));
+        let clouds = CLOUDS.iter().filter(|(_, needs)| std::env::var_os(needs).is_none()).map(|(dir, _)| dir);
+        let cargo = moved("CARGO_HOME", user, ".cargo");
+        let moved = ["credentials.toml", "credentials"].map(|f| cargo.join(f));
+        self.hide.extend(LOGINS.iter().chain(&SOCKETS).chain(clouds).map(|n| user.join(n)).chain(moved).filter(|p| p.exists()));
     }
 
     fn temp(&mut self) {
@@ -353,6 +370,14 @@ type Plan = Vec<(PathBuf, Place)>;
 /// Run `program` in `jail` and end as it does. Returns only when that failed: nothing ever runs
 /// without its jail. The process must still have one thread.
 pub fn run(jail: &Jail, program: &OsStr, args: &[OsString]) -> NightError {
+    let registry = |k: &str| k.starts_with("CARGO_REGISTRIES_") && k.ends_with("_TOKEN");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| LOGIN_VARS.contains(&k) || registry(k)) {
+            // SAFETY: a jail is entered by a process of one thread, as its namespaces need.
+            #[allow(unsafe_code)]
+            unsafe { std::env::remove_var(k) };
+        }
+    }
     match enter(jail, program, args) {
         Ok(never) => match never {},
         Err(e) => e,
