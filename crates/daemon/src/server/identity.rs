@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::lineage;
 use crate::rpc::{Request, RpcError};
 
-use super::Daemon;
+use super::{Daemon, night};
 use super::control::HUMAN;
 
 /// Who a connection's process is.
@@ -38,6 +38,8 @@ pub(super) enum Caller {
     Worker(String),
     /// Inside the agent session these endpoints registered under (nearest agent first).
     Agent(Vec<String>),
+    /// In a night worker's jail, but no longer under its process: nobody's.
+    Jailed,
     /// Not inside a worker or an agent session: its claim stands.
     Free,
 }
@@ -47,6 +49,7 @@ impl Caller {
     pub(super) fn resolve(&self, claim: &str) -> Result<String, String> {
         match self {
             Caller::Free => Ok(claim.to_owned()),
+            Caller::Jailed => Err("this process runs in a night worker's jail".into()),
             Caller::Worker(w) if claim == w || claim == HUMAN => Ok(w.clone()),
             Caller::Worker(w) => Err(format!(
                 "this process runs inside worker {w}, so it acts as {w}, not as {claim}"
@@ -145,6 +148,7 @@ impl Daemon {
         let shown = |who: &Caller| match who {
             Caller::Worker(w) => format!("worker {w}"),
             Caller::Agent(names) => format!("the agent session {}", names[0]),
+            Caller::Jailed => "a night worker's jail".to_owned(),
             Caller::Free => HUMAN.to_owned(),
         };
         match method {
@@ -171,6 +175,7 @@ impl Daemon {
                         Caller::Worker(w) => name != w,
                         // An agent session is attended by the person: any name but `human`.
                         Caller::Agent(_) | Caller::Free => false,
+                        Caller::Jailed => true,
                     };
                     if taken {
                         return Err(refused(format!(
@@ -184,6 +189,7 @@ impl Daemon {
                 let worker = req.params.get("worker").and_then(Value::as_str).unwrap_or("");
                 let allowed = match &who {
                     Caller::Free => true,
+                    Caller::Jailed => false,
                     Caller::Worker(w) => self.is_above(w, worker),
                     Caller::Agent(names) => names.iter().any(|n| self.is_above(n, worker)),
                 };
@@ -203,9 +209,13 @@ impl Daemon {
         Ok(())
     }
 
-    /// Who the process `peer` is. Free when its pid or the process table cannot be read.
+    /// Who the process `peer` is. Free when its pid or the process table cannot be read, unless
+    /// a jailed process could be the one that hides so.
     pub(super) fn caller_of(&self, peer: Option<u32>) -> Caller {
         let Some((chain, pgid)) = peer.and_then(lineage::chain_of) else {
+            if self.has_jails() {
+                return Caller::Jailed;
+            }
             if peer.is_some() {
                 eprintln!("fleetosd: cannot read the process table; a caller's claim stands");
             }
@@ -218,7 +228,10 @@ impl Daemon {
             .collect();
         workers.extend(self.delegated.lock().iter().map(|(p, w)| (*p, w.clone())));
         let agents = self.nudges.agents();
-        classify(&chain, pgid, std::process::id(), &workers, &agents)
+        match classify(&chain, pgid, std::process::id(), &workers, &agents) {
+            Caller::Free if self.has_jails() && night::in_a_jail(chain[0]) => Caller::Jailed,
+            who => who,
+        }
     }
 }
 

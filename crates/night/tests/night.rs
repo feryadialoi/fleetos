@@ -224,6 +224,26 @@ fn a_change_that_does_not_do_what_was_asked_goes_back_and_lands_once_it_does() {
     assert!(!back.contains("lib.sh") && !back.contains("probe_1"), "the probe leaked: {back}");
 }
 
+// spec: night-shift.AC-013
+#[test]
+fn a_raised_test_limit_goes_back_and_the_line_keeps_the_old_one() {
+    let set = repo();
+    let limit = "#[test]\nfn small() {\n    let size = size();\n    assert!(size <= NNNN);\n}\n";
+    std::fs::create_dir_all(set.repo.join("tests")).expect("mkdir");
+    std::fs::write(set.repo.join("tests/size.rs"), limit.replace("NNNN", "9800")).expect("write");
+    sh(&set.repo, "git add -A; git commit -qm limit");
+    begin(&set, items(1), settings());
+    let work: Box<Work> = Box::new(move |dir, nth, _| {
+        std::fs::write(dir.join("tests/size.rs"), limit.replace("NNNN", if nth == 1 { "9900" } else { "9800" })).expect("write");
+        adds(1)(dir, nth, "")
+    });
+    let crew = crew(vec![(1, work)], vec![]);
+    let s = go_on(&set, &crew, Arc::default());
+    assert_eq!(landed(&s), [1]);
+    assert!(s.items[&1].sent_back.iter().any(|(stage, why)| stage == "tests" && why.contains("9900")), "{:?}", s.items[&1].sent_back);
+    assert!(sh(&set.repo, "git show night/n1:tests/size.rs").contains("9800"));
+}
+
 // spec: night-shift.AC-011
 #[test]
 fn a_block_whose_probe_passes_blocks_nothing_and_is_reported() {
@@ -678,4 +698,34 @@ fn a_limit_that_outlasts_the_hour_does_not_hold_the_night_up() {
     let s = go_on(&set, &crew(vec![(1, adds(1))], vec![(1, limited)]), Arc::default());
     assert!(matches!(&s.items[&1].stage, Stage::Aside(Aside::Bounds(why)) if why.contains("not checked")), "{:?}", s.items);
     assert!(s.closed.is_some());
+}
+
+// spec: night-shift.AC-014
+#[test]
+fn an_accepted_edit_is_reported_also_when_something_else_sent_the_change_back() {
+    let set = repo();
+    std::fs::create_dir_all(set.repo.join("tests")).expect("mkdir");
+    let test = |name: &str| format!("#[test]\nfn names() {{\n    assert_eq!(name(), \"{name}\");\n}}\n");
+    std::fs::write(set.repo.join("tests/name.rs"), test("old")).expect("write");
+    sh(&set.repo, "git add -A; git commit -qm name");
+    begin(&set, items(1), settings());
+    let new = test("new");
+    let work: Box<Work> = Box::new(move |dir, nth, _| {
+        std::fs::write(dir.join("tests/name.rs"), &new).expect("write");
+        sh(dir, &format!("[ {nth} = 1 ] || touch blue; mkdir -p f t; echo 'f1() {{ :; }}' > f/1.sh; git add -A; git commit -qm try{nth}"));
+        done("done")
+    });
+    let check: Box<Check> = Box::new(|_, nth, prompt| {
+        if nth == 1 {
+            assert!(prompt.contains("- E1: \""), "{prompt}");
+            let blue = probe("blue", "it is blue", "test -e blue || { echo GONE; exit 1; }");
+            return json!({ "verdict": "block", "probes": [has(1), blue], "accept": [{ "label": "E1", "why": "the name is new" }] });
+        }
+        assert!(!prompt.contains("- E1: \""), "asked again: {prompt}");
+        json!({ "verdict": "pass", "probes": [has(1)] })
+    });
+    let s = go_on(&set, &crew(vec![(1, work)], vec![(1, check)]), Arc::default());
+    assert_eq!(landed(&s), [1], "{:?}", s.items);
+    assert_eq!(s.items[&1].accepted.len(), 1);
+    assert!(s.items[&1].accepted[0].contains("the name is new"));
 }

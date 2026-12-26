@@ -90,6 +90,31 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Make the tree this build runs in newer than anything another clone left in `slot`. Cargo names
+/// a workspace's own crates by their place in it, the same in every clone, and tells old from new
+/// by time: without this a clone gets another clone's crate, and tests that crate.
+fn claim(slot: &Path) -> std::io::Result<()> {
+    let git = |args: &[&str]| Command::new("git").args(args).stderr(std::process::Stdio::null()).output();
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let top = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let last = slot.join("tree");
+    if top.is_empty() || std::fs::read_to_string(&last).is_ok_and(|l| l == top) {
+        return Ok(());
+    }
+    // Forgotten first: a claim cut short is made again.
+    let _ = std::fs::remove_file(&last);
+    let files = git(&["-C", &top, "ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+    let now = std::time::SystemTime::now();
+    for f in files.stdout.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(&top).join(std::ffi::OsStr::from_bytes(f));
+        if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            File::options().append(true).open(&path)?.set_modified(now)?;
+        }
+    }
+    std::fs::write(last, top)
+}
+
 pub fn run(args: &SlotArgs) -> ExitCode {
     let Some((program, rest)) = args.command.split_first() else {
         return crate::fail("nothing to run");
@@ -110,6 +135,11 @@ pub fn run(args: &SlotArgs) -> ExitCode {
     let n: u64 = std::fs::read_to_string(&uses).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0) + 1;
     let _ = std::fs::write(&uses, n.to_string());
     if n.is_multiple_of(10) && size(&target) > args.max_gb.saturating_mul(1 << 30) {
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    if let Err(e) = claim(&dir) {
+        // Rather a slow build than one of someone else's code.
+        let _ = writeln!(std::io::stderr(), "building from nothing: {e}");
         let _ = std::fs::remove_dir_all(&target);
     }
     let mut c = Command::new(program);

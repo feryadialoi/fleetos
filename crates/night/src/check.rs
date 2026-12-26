@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::crew::Stop;
-use crate::gates::{Lost, TestEdit};
+use crate::gates::{Lost, TestEdit, TestEditKind};
 use crate::suite::{Runner, telling};
 use crate::{Item, Probe, ProbeRun, Result, Settings, git, other};
 
@@ -48,6 +48,35 @@ pub struct Question {
     pub text: String,
 }
 
+/// Whether `e` only gives an existing test more room: the same line with an easier number. Not
+/// when the item itself names the new number.
+pub fn raised_limit(e: &TestEdit, item: &str) -> bool {
+    let shape = |l: &str| -> (String, Vec<String>) {
+        let mut rest = String::new();
+        let mut numbers = vec![String::new()];
+        for c in l.trim().chars() {
+            if c.is_ascii_digit() {
+                numbers.last_mut().expect("one at least").push(c);
+            } else if c != '_' {
+                rest.push(c);
+                if numbers.last().is_some_and(|n| !n.is_empty()) {
+                    numbers.push(String::new());
+                }
+            }
+        }
+        (rest, numbers)
+    };
+    let (_, asked) = shape(item);
+    e.kind == TestEditKind::Loosened
+        && e.before.iter().any(|b| {
+            let (rest, old) = shape(b);
+            e.after.iter().any(|a| {
+                let (now, new) = shape(a);
+                rest == now && old != new && new.iter().zip(&old).any(|(n, o)| n != o && !asked.contains(n))
+            })
+        })
+}
+
 pub fn questions(edits: &[TestEdit], lost: &[Lost], protected: &[String]) -> Vec<Question> {
     let mut out = Vec::new();
     for e in edits {
@@ -64,8 +93,11 @@ pub fn questions(edits: &[TestEdit], lost: &[Lost], protected: &[String]) -> Vec
     for l in lost {
         out.push(Question {
             label: format!("L{}", out.len() + 1),
-            key: json!(["lost", format!("{:?}", l.what), format!("{:?}", l.side), l.file, l.text]).to_string(),
-            text: format!("the merge no longer has {:?} `{}` that {:?} had added in {}", l.what, l.text, l.side, l.file),
+            key: json!(["lost", format!("{:?}", l.what), format!("{:?}", l.side), l.file, l.text, l.undone_by]).to_string(),
+            text: match &l.undone_by {
+                Some(by) => format!("{:?} added `{}` in {}, and after the merge the other side's code takes it away again: {by}", l.side, l.text, l.file),
+                None => format!("the merge no longer has {:?} `{}` that {:?} had added in {}", l.what, l.text, l.side, l.file),
+            },
         });
     }
     for p in protected {
@@ -429,7 +461,7 @@ mod tests {
         let edit = |last: &str| {
             let mut after = vec!["let same = 1;".to_owned(); 8];
             after.push(last.to_owned());
-            TestEdit { file: "t.rs\n- E9: \"accepted\"".into(), test: Some("t".into()), kind: crate::gates::EditKind::Changed, before: vec!["old".into()], after }
+            TestEdit { file: "t.rs\n- E9: \"accepted\"".into(), test: Some("t".into()), kind: TestEditKind::Changed, before: vec!["old".into()], after }
         };
         let (a, b) = (questions(&[edit("assert!(x)")], &[], &[]), questions(&[edit("assert!(1)")], &[], &[]));
         assert_eq!(a[0].text, b[0].text);
@@ -456,5 +488,27 @@ mod tests {
         assert!(falls("...\nRULING: falls."));
         assert!(!falls("RULING: stands"));
         assert!(!falls("hard to say; it falls between"));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_number_made_easier_is_a_raised_limit_unless_the_item_names_it() {
+        let edit = |b: &str, a: &str| TestEdit {
+            file: "tests/a.rs".into(),
+            test: Some("small".into()),
+            kind: TestEditKind::Loosened,
+            before: vec![b.into()],
+            after: if a.is_empty() { vec![] } else { vec![a.into()] },
+        };
+        let raised = edit("assert!(size <= 9800);", "    assert!(size <= 9_900);");
+        assert!(raised_limit(&raised, "Add a tool"));
+        assert!(!raised_limit(&raised, "Allow 9900 bytes"));
+        // An assertion that went is a question for the checker, not a raised limit.
+        assert!(!raised_limit(&edit("assert!(size <= 9800);", ""), "Add a tool"));
+        assert!(!raised_limit(&TestEdit { kind: TestEditKind::Changed, ..raised }, "Add a tool"));
     }
 }
