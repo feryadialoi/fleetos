@@ -2051,3 +2051,17 @@ policy: allowed is allowed, held is left to the CLI's own dialog in the pane (`E
 prompt reports idle. The refusal for a turn the worker started itself stays, and says what to
 do next. agy follows the same rule. Limit: the one of 16.24, and an automatic turn that begins
 within 5 seconds of an unrelated Enter of the person's is taken for typed.
+
+### 16.39 Read-only gh commands no longer ask (built 2026-12-26)
+
+On 2026-12-26, 12 of 22 approval requests were `gh run view|list|watch` and
+`gh release view|list`, which only read. specs/gh-read-only.md: the default hold entry for `gh`
+is now the named rule `builtin:gh`, which holds every `gh` command except those five, under
+`worktree` and under `auto` with hold on. A user's own rule that matches `gh` (a regex, even a
+copy of the old default, or `cmd:gh *`) is not `builtin:gh` and holds all it matches. The rule
+lets a command through only when the parser is sure: a command of the line itself (not in a
+substitution, `eval` or `sh -c`), program word exactly `gh`, literal `run view` and so on, no
+`$` or `--web`/`-w`, no heredoc, output only to `/dev/null`, a descriptor or a path inside the
+worker's directory, and not piped into a shell, `eval`, `xargs` or a bare interpreter. One other
+`gh` command in the line holds all of it. `policy::held_in` takes the worker's directory for the
+redirection check. Limit: a wrapper (`timeout 600 gh run watch`) still asks.

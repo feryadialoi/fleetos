@@ -347,7 +347,7 @@ fn approval_verdict(
         // As under worktree, a hold rule wins over `[policy] allow_tools`.
         Permissions::Auto => {
             if mode.hold
-                && let Some(why) = policy::held(tool, full, hold)
+                && let Some(why) = policy::held_in(cwd, tool, full, hold)
                     .or_else(|| policy::touches_real_fleetos(tool, full))
             {
                 return Verdict::Ask(Some(why));
@@ -4952,6 +4952,39 @@ pub(super) mod tests {
         let hold = task_with(None, Some(true));
         let got = effective_mode(worker, Some(&hold));
         assert_eq!((got.permissions, got.hold), (Permissions::Auto, true));
+    }
+
+    // spec: gh-read-only.AC-004
+    #[test]
+    fn auto_with_hold_on_lets_the_read_only_gh_commands_through() {
+        use super::{Mode, Permissions, Verdict, approval_verdict};
+        let hold = policy::compile_hold(&crate::config::default_hold_rules()).expect("defaults");
+        let auto = |cmd: &str| {
+            approval_verdict(
+                Mode { permissions: Permissions::Auto, hold: true },
+                std::path::Path::new("/w"),
+                "Bash",
+                &serde_json::json!({ "command": cmd }).to_string(),
+                &hold,
+                &[],
+                policy::Extra::default(),
+            )
+        };
+        for cmd in [
+            "gh run view 1",
+            "gh run list --limit 1",
+            "gh run watch 1 --exit-status",
+            "gh release view v1",
+            "gh release list",
+            "gh run view 1 --json status -q .status | tail -5",
+            "gh run view 1 > out.txt",
+        ] {
+            assert_eq!(auto(cmd), Verdict::Allow("auto".into()), "{cmd}");
+        }
+        for cmd in ["gh pr create", "gh run view 1; gh pr create", "gh run view 1 --web"] {
+            let asked = matches!(auto(cmd), Verdict::Ask(Some(why)) if why.contains("builtin:gh"));
+            assert!(asked, "{cmd}");
+        }
     }
 
     #[test]
