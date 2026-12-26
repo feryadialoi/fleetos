@@ -68,6 +68,16 @@ enum Cmd {
         #[arg(long, value_name = "SECONDS")]
         idle_exit: Option<u64>,
     },
+    /// Run a program that may write and see only what a spec allows (specs/night-shift.md): the
+    /// jail of a night's workers. It fails rather than run the program without it.
+    #[command(hide = true)]
+    Jail {
+        /// The jail as JSON, or the path of a file with it.
+        #[arg(long)]
+        spec: String,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Stdio MCP server for one agent session. Register it in each agent's MCP config.
     #[command(hide = true)]
     Mcp {
@@ -601,6 +611,8 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
+        // Must have one thread, and becomes the program.
+        Cmd::Jail { spec, command } => jail(&spec, &command),
         // Reads the local time offset and then builds its own runtime.
         Cmd::Console {
             web: true,
@@ -628,6 +640,22 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
     }
+}
+
+fn jail(spec: &str, command: &[std::ffi::OsString]) -> ExitCode {
+    let text = if spec.trim_start().starts_with('{') {
+        Ok(spec.to_owned())
+    } else {
+        std::fs::read_to_string(spec).map_err(|e| format!("cannot read {spec}: {e}"))
+    };
+    let jail = text.and_then(|t| serde_json::from_str(&t).map_err(|e| format!("jail spec: {e}")));
+    let (jail, Some((program, args))) = (match jail {
+        Ok(jail) => jail,
+        Err(e) => return fail(e),
+    }, command.split_first()) else {
+        return fail("no program to run");
+    };
+    fail(fleetos_night::jail::run(&jail, program, args))
 }
 
 fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
@@ -1070,6 +1098,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             .await
         }
         Cmd::Kinds
+        | Cmd::Jail { .. }
         | Cmd::Remark
         | Cmd::Parse { .. }
         | Cmd::Console { .. }
