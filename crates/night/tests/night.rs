@@ -17,11 +17,11 @@ use serde_json::{Value, json};
 
 struct NoJail;
 impl Jails for NoJail {
-    fn worker(&self, _: &Path) -> Jail {
-        Jail::default()
+    fn worker(&self, _: &Path) -> fleetos_night::Result<Jail> {
+        Ok(Jail::default())
     }
-    fn checker(&self, _: &Path) -> Jail {
-        Jail::default()
+    fn checker(&self, _: &Path) -> fleetos_night::Result<Jail> {
+        Ok(Jail::default())
     }
 }
 
@@ -151,7 +151,7 @@ fn begin(set: &Set, items: Vec<Item>, settings: Settings) {
 }
 
 fn go_on(set: &Set, crew: &Arc<Scripted>, stop: Arc<Stop>) -> State {
-    let runner = Runner { jail: None, hide: vec![] };
+    let runner = Runner::Open;
     let night = Night::load(set.places.clone(), crew.clone(), Arc::new(NoJail), runner, stop).expect("load");
     night.run().expect("run");
     State::fold(&journal::read(&set.places.journal()).expect("journal"))
@@ -402,7 +402,7 @@ fn a_panic_in_one_thread_ends_the_process_and_not_the_night() {
     let add = adds(1);
     let panics: Box<Work> = Box::new(move |dir, nth, p| if nth == 1 { panic!("a bug") } else { add(dir, nth, p) });
     let crew = crew(vec![(1, panics), (2, adds(2)), (3, adds(3))], vec![]);
-    let runner = Runner { jail: None, hide: vec![] };
+    let runner = Runner::Open;
     let night = Night::load(set.places.clone(), crew.clone(), Arc::new(NoJail), runner, Arc::default()).expect("load");
     assert!(night.run().expect_err("it stops").to_string().contains("a bug"));
     drop(night);

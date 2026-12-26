@@ -365,16 +365,16 @@ async fn serve(paths: Paths, id: String, zone: time::UtcOffset) -> ExitCode {
     let stop: Arc<Stop> = Arc::default();
     let trouble = places.root.join("trouble");
     let rt = tokio::runtime::Handle::current();
+    let Some(plan) = state(&places).ok().and_then(|s| s.plan) else { return crate::fail(format!("no night {id}")) };
     let seats = places.root.join(SEATS);
     let crew: Arc<dyn Crew> = if seats.is_dir() {
         Arc::new(crew::Seats { dir: seats })
     } else {
-        let plan = state(&places).ok().and_then(|s| s.plan);
-        let Some(plan) = plan else { return crate::fail(format!("no night {id}")) };
-        Arc::new(crew::Fleet::new(Client::new(paths.clone()), rt, plan, zone))
+        Arc::new(crew::Fleet::new(Client::new(paths.clone()), rt, plan.clone(), zone))
     };
-    let runner = Runner { jail: Some(exe.clone()), hide: vec![places.vault(), places.root.join("work")] };
-    let jails = Arc::new(crew::AgentJails { places: places.clone() });
+    let Some(user) = std::env::var_os("HOME").map(PathBuf::from) else { return crate::fail("HOME is not set") };
+    let runner = Runner::Jailed { exe: exe.clone(), home: paths.home.clone(), user: user.clone() };
+    let jails = Arc::new(crew::AgentJails { places: places.clone(), home: paths.home.clone(), user, set: plan.settings.clone() });
     let watch = (stop.clone(), places.root.join(RUNNING));
     std::thread::spawn(move || {
         while watch.1.exists() {

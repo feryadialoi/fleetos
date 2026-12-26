@@ -9,21 +9,36 @@ use fleetos_daemon::Client;
 use fleetos_daemon::client::ClientError;
 use fleetos_night::crew::{Crew, Outcome, Stop, Turn, TurnEnd};
 use fleetos_night::engine::Jails;
-use fleetos_night::jail::Jail;
-use fleetos_night::{Places, Plan, Role, Usage};
+use fleetos_night::jail::{Jail, Seat};
+use fleetos_night::{NightError, Places, Plan, Role, Settings, Usage};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 pub struct AgentJails {
     pub places: Places,
+    /// `$FLEETOS_HOME`.
+    pub home: PathBuf,
+    /// The user's home directory.
+    pub user: PathBuf,
+    pub set: Settings,
+}
+
+impl AgentJails {
+    fn seat<'a>(&'a self, kind: &'a str, dir: &'a Path) -> Seat<'a> {
+        Seat { kind, dir, night: &self.places, home: &self.home, user: &self.user }
+    }
 }
 
 impl Jails for AgentJails {
-    fn worker(&self, dir: &Path) -> Jail {
-        Jail { write: vec![dir.to_owned(), self.places.slots()], keep: vec![], hide: vec![self.places.vault(), self.places.runs()] }
+    fn worker(&self, dir: &Path) -> Result<Jail, NightError> {
+        let mut jail = Jail::for_worker(&self.seat(&self.set.worker_kind, dir), &self.set.checker_kind, self.set.checkers)?;
+        jail.hide.push(self.places.vault());
+        Ok(jail)
     }
-    fn checker(&self, dir: &Path) -> Jail {
-        Jail { write: vec![dir.to_owned(), self.places.vault().join("slots")], keep: vec![], hide: vec![self.places.root.join("work")] }
+    fn checker(&self, dir: &Path) -> Result<Jail, NightError> {
+        let mut jail = Jail::for_checker(&self.seat(&self.set.checker_kind, dir), &self.places.vault().join("slots"))?;
+        jail.keep.push(self.places.vault().join("bin"));
+        Ok(jail)
     }
 }
 

@@ -31,8 +31,8 @@ const LIMIT_WAIT_S: i64 = 15 * 60;
 /// The jails of a night's agents, which the caller knows how to make: they depend on where each
 /// CLI keeps its files.
 pub trait Jails: Send + Sync {
-    fn worker(&self, dir: &Path) -> Jail;
-    fn checker(&self, dir: &Path) -> Jail;
+    fn worker(&self, dir: &Path) -> Result<Jail>;
+    fn checker(&self, dir: &Path) -> Result<Jail>;
 }
 
 pub struct Night {
@@ -367,7 +367,7 @@ impl Night {
             }
             let prompt = self.worker_prompt(item, i.feedback.as_deref());
             let resume = i.turn.filter(|(r, ..)| *r == Role::Worker).map(|(_, a, t)| (a, t));
-            let end = self.turn(item, Role::Worker, format!("w{item}"), dir.clone(), prompt, self.jails.worker(&dir), resume)?;
+            let end = self.turn(item, Role::Worker, format!("w{item}"), dir.clone(), prompt, self.jails.worker(&dir)?, resume)?;
             match end.outcome {
                 Outcome::Stopped => return Ok(()),
                 Outcome::Limit(until) => self.pause(until, &end.text)?,
@@ -630,7 +630,7 @@ HOW
             let dir = self.places.vault().join("referee").join(item.to_string());
             std::fs::create_dir_all(&dir)?;
             let prompt = check::referee(self.item(item), &probe.claim, objection.trim());
-            let end = self.turn(item, Role::Checker, format!("r{item}"), dir.clone(), prompt, self.jails.checker(&dir), None)?;
+            let end = self.turn(item, Role::Checker, format!("r{item}"), dir.clone(), prompt, self.jails.checker(&dir)?, None)?;
             self.crew.release(&format!("r{item}"));
             if end.outcome == Outcome::Done && check::falls(&end.text) {
                 self.record(Event::Note { text: format!("Item {item}: a second checker dropped the claim \"{}\". The worker had said: {}", probe.claim, objection.trim()) })?;
@@ -796,7 +796,7 @@ HOW
             if !extra.is_empty() {
                 prompt = format!("{extra}\n\nWhat you were asked, once more:\n\n{prompt}");
             }
-            let end = self.turn(item, Role::Checker, seat.clone(), dir.clone(), prompt, self.jails.checker(&dir), None)?;
+            let end = self.turn(item, Role::Checker, seat.clone(), dir.clone(), prompt, self.jails.checker(&dir)?, None)?;
             let read = match end.outcome {
                 Outcome::Stopped => return Ok(()),
                 Outcome::Limit(until) => {

@@ -178,6 +178,18 @@ impl Jail {
         Ok(jail)
     }
 
+    /// The jail of a command the engine runs over code that workers wrote: the suite, a probe.
+    /// It writes `tree` and `build`, sees nothing else of `home` (`$FLEETOS_HOME`), and has a
+    /// temp directory of its own.
+    pub fn for_suite(tree: &Path, build: &Path, home: &Path, user: &Path) -> Jail {
+        let mut jail = Jail { write: vec![tree.to_owned(), build.to_owned()], ..Jail::default() };
+        jail.hide.push(home.to_owned());
+        jail.hide.extend(LOGINS.iter().map(|n| user.join(n)).filter(|p| p.exists()));
+        jail.temp();
+        jail.caches(user);
+        jail
+    }
+
     fn common(seat: &Seat<'_>) -> Result<Jail> {
         let user = seat.user;
         let mut jail = Jail { write: vec![seat.dir.to_owned()], ..Jail::default() };
@@ -188,13 +200,7 @@ impl Jail {
             seat.night.mirror(),
             seat.night.root.join("bin"),
         ]);
-        // Its own: another program's sockets and leavings (tmux, a checker's output) are not.
-        for dir in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev/shm".into()] {
-            if dir.is_dir() {
-                jail.hide.push(dir.clone());
-                jail.write.push(dir);
-            }
-        }
+        jail.temp();
         if Path::new("/run").is_dir() {
             jail.hide.push("/run".into());
             jail.keep.extend(RUN_SHOWN.iter().map(PathBuf::from));
@@ -208,6 +214,22 @@ impl Jail {
             jail.claude(seat, dir)?;
         }
 
+        jail.caches(user);
+        Ok(jail)
+    }
+
+    fn temp(&mut self) {
+        // Its own: another program's sockets and leavings (tmux, a checker's output) are not.
+        for dir in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev/shm".into()] {
+            if dir.is_dir() {
+                self.hide.push(dir.clone());
+                self.write.push(dir);
+            }
+        }
+    }
+
+    /// What builds share between them: downloaded packages, never build output.
+    fn caches(&mut self, user: &Path) {
         let cargo = moved("CARGO_HOME", user.join(".cargo"));
         if cargo.join("registry").is_dir() {
             // cargo's lock on them. Without it a hundred workers unpack the same crate at once.
@@ -222,8 +244,7 @@ impl Jail {
             user.join(".cache"), user.join(".npm"), user.join(".bun/install/cache"),
             user.join("go/pkg"), user.join("Library/Caches"),
         ];
-        jail.write.extend(caches.into_iter().filter(|p| p.exists()));
-        Ok(jail)
+        self.write.extend(caches.into_iter().filter(|p| p.exists()));
     }
 
     fn claude(&mut self, seat: &Seat<'_>, dir: &Path) -> Result<()> {

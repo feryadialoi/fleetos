@@ -15,12 +15,11 @@ const TAIL: usize = 4000;
 
 /// How the engine runs commands over code that workers wrote.
 #[derive(Debug, Clone)]
-pub struct Runner {
-    /// The fleetos binary, whose `jail` command wraps every run. `None` runs without a jail:
-    /// for this crate's tests only.
-    pub jail: Option<PathBuf>,
-    /// What such a run must never see: the vault and the workers' clones.
-    pub hide: Vec<PathBuf>,
+pub enum Runner {
+    /// In a jail, which `exe jail` makes: `exe` is the fleetos binary.
+    Jailed { exe: PathBuf, home: PathBuf, user: PathBuf },
+    /// As it is. For this crate's tests, whose agents are scripts of its own.
+    Open,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,20 +35,18 @@ impl Runner {
     /// Run `sh -c command` in `dir`, its builds in `build`, for at most `wall`.
     pub fn run(&self, command: &str, dir: &Path, build: &Path, set: &Settings, wall: Duration, stop: &Stop) -> Result<Ran> {
         std::fs::create_dir_all(build)?;
-        let tmp = build.join("tmp");
-        std::fs::create_dir_all(&tmp)?;
         let log = build.join("run.log");
         let out = File::create(&log)?;
-        let mut c = match &self.jail {
-            None => Command::new("sh"),
-            Some(exe) => {
-                let jail = Jail { write: vec![dir.into(), build.into()], keep: Vec::new(), hide: self.hide.clone() };
+        let mut c = match self {
+            Runner::Open => Command::new("sh"),
+            Runner::Jailed { exe, home, user } => {
+                let jail = Jail::for_suite(dir, build, home, user);
                 let mut c = Command::new(exe);
                 c.args(["jail", "--spec", &serde_json::to_string(&jail)?, "--", "sh"]);
                 c
             }
         };
-        c.arg("-c").arg(command).current_dir(dir).env("PWD", dir).env("TMPDIR", &tmp);
+        c.arg("-c").arg(command).current_dir(dir).env("PWD", dir);
         for var in &set.slot_env {
             c.env(var, build.join("target"));
         }
@@ -81,7 +78,6 @@ impl Runner {
         }
         let _ = child.wait();
         let output = String::from_utf8_lossy(&std::fs::read(&log)?).into_owned();
-        let _ = std::fs::remove_dir_all(&tmp);
         Ok(Ran { code: status.and_then(|s| s.code()), output, seconds: started.elapsed().as_secs(), timed_out })
     }
 }
