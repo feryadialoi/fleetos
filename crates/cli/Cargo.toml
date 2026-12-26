@@ -19,7 +19,7 @@ fleetos-mcp.workspace = true
 fleetos-night.workspace = true
 fleetos-proto.workspace = true
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-rustix = { version = "1", features = ["system", "event", "pipe", "stdio"] }
+rustix = { version = "1", features = ["system", "fs", "event", "pipe", "stdio"] }
 serde.workspace = true
 serde_json.workspace = true
 terminal_size.workspace = true

@@ -73,6 +73,12 @@ fn take(args: &SlotArgs) -> std::io::Result<(PathBuf, File)> {
     }
 }
 
+/// GB free where `dir` is, or nothing when the system does not say.
+pub fn free_gb(dir: &Path) -> Option<u64> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    Some((s.f_bavail * s.f_frsize) >> 30)
+}
+
 fn size(dir: &Path) -> u64 {
     let Ok(all) = std::fs::read_dir(dir) else { return 0 };
     all.flatten()

@@ -169,11 +169,23 @@ async fn start(paths: &Paths, cmd: NightCmd, zone: time::UtcOffset) -> Result<()
         Some(t) => t,
         None => git::git(&root, &["symbolic-ref", "--short", "HEAD"]).map_err(|e| format!("which branch? give --target: {e}"))?,
     };
+    if !git::holds(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{target}")]) {
+        // `accept` moves this branch: a tag, a commit or a remote's branch is not one it can move.
+        return Err(format!("{target} is not a local branch of {}", root.display()));
+    }
     let id = name(paths, now);
     let plan = engine::plan(&id, &root, &target, items, set).map_err(|e| e.to_string())?;
     println!("{}", planned(&plan));
     if dry_run {
         return Ok(());
+    }
+    let (need, free) = (room(&plan), slot::free_gb(&paths.home));
+    if free.is_some_and(|f| f < need) {
+        return Err(format!(
+            "this night needs about {need} GB of disk and {} has {} GB free: use fewer --slots",
+            paths.home.display(),
+            free.unwrap_or(0)
+        ));
     }
     if !seats && plan.settings.max_cost_usd.is_none() {
         println!("No --max-cost: nothing but the accounts' own limits bounds what this spends.");
@@ -187,6 +199,15 @@ async fn start(paths: &Paths, cmd: NightCmd, zone: time::UtcOffset) -> Result<()
     crate::start_daemon(paths).await?;
     println!("\nNight {id} has begun. It goes on without this terminal.\n  fleetos night status {id}\n  fleetos night report {id}");
     Ok(())
+}
+
+/// GB for the build directories: the shared ones, each up to its cap, and the line's own.
+/// Work trees share their history with the mirror and are small beside these.
+fn room(plan: &Plan) -> u64 {
+    if plan.settings.slot_env.is_empty() {
+        return 1;
+    }
+    (plan.settings.slots as u64 + 2) * plan.settings.slot_max_gb
 }
 
 fn planned(plan: &Plan) -> String {
