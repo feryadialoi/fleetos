@@ -388,10 +388,10 @@ async fn serve(paths: Paths, id: String, zone: time::UtcOffset) -> ExitCode {
     let rt = tokio::runtime::Handle::current();
     let Some(plan) = state(&places).ok().and_then(|s| s.plan) else { return crate::fail(format!("no night {id}")) };
     let seats = places.root.join(SEATS);
-    let crew: Arc<dyn Crew> = if seats.is_dir() {
-        Arc::new(crew::Seats { dir: seats })
-    } else {
-        Arc::new(crew::Fleet::new(Client::new(paths.clone()), rt, plan.clone(), zone))
+    let fleet = (!seats.is_dir()).then(|| Arc::new(crew::Fleet::new(Client::new(paths.clone()), rt, plan.clone(), zone)));
+    let crew: Arc<dyn Crew> = match &fleet {
+        Some(f) => f.clone(),
+        None => Arc::new(crew::Seats { dir: seats }),
     };
     let Some(user) = std::env::var_os("HOME").map(PathBuf::from) else { return crate::fail("HOME is not set") };
     let runner = Runner::Jailed { exe: exe.clone(), home: paths.home.clone(), user: user.clone() };
@@ -404,11 +404,19 @@ async fn serve(paths: Paths, id: String, zone: time::UtcOffset) -> ExitCode {
         watch.0.set();
     });
     let ran = tokio::task::spawn_blocking(move || {
-        let night = Night::load(places.clone(), crew, jails, runner, stop)?;
+        let night = Night::load(places.clone(), crew, jails, runner, stop.clone())?;
         slot::write_shims(&night.shims(Role::Worker), &exe, &places.slots(), &night.plan.settings)?;
         slot::write_shims(&night.shims(Role::Checker), &exe, &places.vault().join("slots"), &night.plan.settings)?;
+        if let Some(f) = &fleet {
+            f.begin(&stop).map_err(fleetos_night::NightError::Other)?;
+        }
         night.run()?;
-        if night.state().closed.is_some() {
+        let over = night.state().closed.is_some();
+        if let Some(f) = &fleet {
+            // Before their directories go.
+            if over { f.end() } else { f.rest() }
+        }
+        if over {
             // Its clones and builds are of no more use; the journal, the probes and git stay.
             for dir in [places.root.join("work"), places.runs(), places.slots(), places.vault().join("slots"), places.vault().join("check")] {
                 let _ = std::fs::remove_dir_all(dir);
