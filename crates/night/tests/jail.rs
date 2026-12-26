@@ -54,13 +54,8 @@ mod linux {
         let wanted: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
         let fits = |n: &str| wanted.is_empty() || wanted.iter().any(|w| if exact { n == *w } else { n.contains(w.as_str()) });
         let tests: Vec<_> = TESTS.iter().filter(|(n, _)| fits(n)).collect();
-        let there = {
-            let out = jailed(&Jail::default(), "true").output().expect("jail");
-            if !out.status.success() {
-                eprintln!("no jail here: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
-            out.status.success()
-        };
+        // Asked of another program: a jail that is broken is no reason to pass over its tests.
+        let there = Command::new("unshare").args(["-Urmpf", "--mount-proc", "true"]).output().is_ok_and(|o| o.status.success());
         println!("\nrunning {} tests", tests.len());
         let (mut passed, mut failed) = (0, 0);
         for (name, test) in &tests {
@@ -294,7 +289,7 @@ mod linux {
         let h = home();
         std::fs::create_dir_all(h.user.join(".claude/cache")).expect("claude");
         let script = format!(
-            "cd {}/.claude; for d in projects/*/; do echo pass > $d/memory/MEMORY.md; echo log > $d/s.jsonl; done; echo x > cache/x; echo x > state/x; cat cache/x state/x",
+            "cd {}/.claude; for d in projects/*/; do mkdir -p $d/memory; echo pass > $d/memory/MEMORY.md; echo log > $d/s.jsonl; done; echo x > cache/x; echo x > state/x; cat cache/x state/x",
             h.user.display()
         );
         let out = jailed(&h.checker(), &script).output().expect("run");
