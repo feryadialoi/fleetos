@@ -2038,3 +2038,41 @@ an effort, and choosing either in the consoles. (16.36 is the desktop app, on it
   waits on a CLI.
 
 Asks, wakes and schedules still choose by tier or model only.
+
+### 16.39 The night shift (first version 2026-12-26)
+
+A list of work goes in in the evening; in the morning each item is merged, tested code on one
+branch with proof, or set aside with the reason (specs/night-shift.md). It exists because of what
+happened to parallel branches: 16 of 25 merges conflicted, one dropped a feature without a
+conflict (`dd8ddbe`), and a test's size limit was raised twice to get a green run.
+
+- **A process of its own.** `fleetos night start` writes `$FLEETOS_HOME/night/<id>/` and fleetosd
+  keeps `fleetos night serve <id>` running (`server/night.rs`): it starts it within 3 s and again
+  after a crash. All state is a fold of `vault/journal.jsonl`, so a stop at any moment loses at
+  most the turn under way. `crates/night` knows agents only through the `Crew` trait: FleetOS
+  workers over RPC, scripts in tests, or files (`--seats`) for agents of another program.
+- **Working.** Each item has a clone (`--shared`) of a bare mirror of the line. Builds go through
+  a `cargo` script that waits for one of a few build directories, so disk grows with those. Cargo
+  tells old from new by time and names a workspace's crates alike in every clone, so a directory
+  that changes hands has the new tree's sources touched first; else a clone tests another's code.
+- **Checking.** Another agent tries to break the change as merged with the line, by writing
+  probes the worker never sees. Its word alone neither blocks nor passes: the engine runs each
+  probe on the line with and without the change. One that fails with it blocks; a pass needs one
+  that fails without it and holds with it, or a stated reason why there can be none. The worker is
+  told the behaviour, not the probe.
+- **Gates that need no judgement** (`gates.rs`). A number made easier in an existing test is
+  refused, unless the item names the number. Other edits of existing tests, names a merge lost,
+  names the other side's code strips, and CI or lint files are asked of the checker by name. On
+  this repository's 71 merges the loss gate named 1 real loss and 12 false ones, which is why it
+  asks and does not refuse.
+- **Landing.** One line, tested in batches that are halved when red. The suite runs on exactly
+  the commit that becomes the tip. No test may vanish, and one that was repaired must stay so.
+  Probes of landed items run again when the line is idle and at the end; one that fails is traced
+  to the change that broke it, which is taken out.
+- **The jail** (`jail.rs`). Agents and suites run where the vault, other items and other agents'
+  transcripts are not there, in a user and mount namespace on Linux and under `sandbox-exec` on a
+  Mac. A night worker has a socket of its own that answers four calls. It is against an agent that
+  cuts corners, not one that attacks the kernel.
+- **The owner's yes.** The night lands on `night/<id>` in the owner's repository.
+  `fleetos night accept` moves the target there, only forward and only from a green end. Nothing
+  is pushed.

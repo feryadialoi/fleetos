@@ -55,6 +55,7 @@ Crates (`crates/*`, one binary `fleetos` from `crates/cli`):
 - **adapters**: pure argv building and output parsing for one headless "wake" turn of each CLI.
 - **workers**: persistent workers over each CLI's own control protocol (claude stream-json or a terminal TUI held in a PTY, codex app-server, agy and opencode ACP, pi RPC), normalized to one `Command`/`Event` model.
 - **mesh**: daemon to daemon over QUIC with pinned self-signed certificates.
+- **night**: the night shift (DESIGN.md 16.39): a backlog worked by many agents, checked by others and landed on one tested line. A process of its own, `fleetos night serve`; all its state is an append-only journal.
 - **rex** (`fleetos-rex-api`): Rex as the screen (DESIGN.md 16.35): worker panes, labels that follow the worker, the floating console, through `rex api call`.
 - **cli**: subcommands, the console TUI (`top/`) and web console (`web.rs`), and agent hooks (`hook.rs`).
 

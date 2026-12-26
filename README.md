@@ -580,6 +580,24 @@ check's output and every step its worker took.
   one that exists. With `[workers] mcp_allow = true` their tools are allowed, so the run is not
   denied them. `fleetos spawn --mcp all` does the same for one worker.
 
+## The night shift
+
+Hand over a list of work in the evening and read in the morning what shipped, with proof of each.
+
+```sh
+fleetos night start backlog.md --dry-run      # what it reads, and what it would do
+fleetos night start backlog.md --workers 100 --max-cost 200 --until 07:00
+fleetos night status
+fleetos night report                          # what shipped, what did not and why
+fleetos night accept                          # move main there; nothing is pushed
+```
+
+The list can be Markdown, plain lines or JSON; `after: 3` makes an item wait for another. Each
+item gets an agent and a clone of its own. A second agent, whose tests the first never sees, tries
+to break the change, and one line lands what is left, running the full suite on exactly the tree
+that becomes the tip. Everything stays on `night/<id>` until you accept it. Defaults are in
+`[night]` in `config.toml`. It is new: on a Mac the agents' jail has not been tried yet.
+
 ## Across machines
 
 Pair two daemons once, each with the other's fingerprint. The machine that can be reached
