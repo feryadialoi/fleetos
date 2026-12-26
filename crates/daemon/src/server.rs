@@ -320,7 +320,7 @@ pub async fn serve_in(
                 let guard = ConnectionGuard(d.clone());
                 tokio::spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = d.connection(stream).await {
+                    if let Err(e) = d.connection(stream, None).await {
                         eprintln!("fleetosd: connection error: {e}");
                     }
                 });
@@ -517,7 +517,12 @@ impl Daemon {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    async fn connection(self: Arc<Self>, stream: UnixStream) -> std::io::Result<()> {
+    /// Serve one connection. `door` is the night worker whose own socket it came in by.
+    async fn connection(
+        self: Arc<Self>,
+        stream: UnixStream,
+        door: Option<String>,
+    ) -> std::io::Result<()> {
         let peer = stream
             .peer_cred()
             .ok()
@@ -538,13 +543,18 @@ impl Daemon {
                 continue;
             }
             let parsed = serde_json::from_str::<Request>(&line).map(|mut req| {
+                if let Some(jailed) = self.jailed_caller(door.as_deref(), caller.as_ref()) {
+                    let answer = self.answer_night(jailed.as_deref(), &req);
+                    return (req, answer);
+                }
                 let checked = self.check_identity(&mut caller, peer, &mut req);
-                (req, checked)
+                (req, checked.map(|()| None))
             });
             let resp = match parsed {
                 Ok((req, Err(e))) => response(req.id, Err(e)),
+                Ok((req, Ok(Some(answer)))) => response(req.id, Ok(answer)),
                 // From a good answer on, the connection carries a terminal worker's PTY.
-                Ok((req, Ok(()))) if req.method == "attach" => {
+                Ok((req, Ok(None))) if req.method == "attach" => {
                     let id = req.id.clone();
                     match self.attach_target(req.params) {
                         Ok((term, p)) => {
@@ -557,7 +567,7 @@ impl Daemon {
                         Err(e) => response(id, Err(e)),
                     }
                 }
-                Ok((req, Ok(()))) => {
+                Ok((req, Ok(None))) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
                     if let Err(refusal) = &out {
@@ -642,9 +652,6 @@ impl Daemon {
                 "already_registered",
                 format!("this connection is already {name}"),
             ));
-        }
-        if let Some(ep) = p.name.as_deref().and_then(|n| self.night_endpoint(n)) {
-            return to_value(ep);
         }
         let mut store = self.store();
         if p.share

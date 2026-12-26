@@ -139,9 +139,6 @@ impl Daemon {
         peer: Option<u32>,
         req: &mut Request,
     ) -> Result<(), RpcError> {
-        if let Some(who) = cache.as_ref() {
-            self.check_night(who, req)?;
-        }
         let method = req.method.as_str();
         let claims = req.params.get("as").is_some_and(Value::is_string);
         if !claims && !matches!(method, "pair" | "unpair" | "register" | "attach") {

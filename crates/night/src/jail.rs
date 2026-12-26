@@ -144,7 +144,8 @@ fn state_of(kind: &str, user: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 
 impl Jail {
     /// The jail of a worker: it writes its clone, the build slots and its CLI's own state, and
-    /// sees nothing of `$FLEETOS_HOME` but these, the mirror and the socket. The checkers are
+    /// sees nothing of `$FLEETOS_HOME` but these, the mirror and the socket of its own that fleetosd
+    /// adds. The checkers are
     /// of `checker_kind`, `checkers` of them.
     ///
     /// An error is a pair of kinds whose transcripts cannot be told apart: only claude files
@@ -186,7 +187,6 @@ impl Jail {
         // The database, the journal, the config, the mesh key and every other night are in here.
         jail.hide.push(seat.home.to_owned());
         jail.keep.extend([
-            seat.home.join("fleetosd.sock"),
             seat.night.mirror(),
             seat.night.root.join("bin"),
         ]);
@@ -502,14 +502,17 @@ fn profile(plan: &Plan) -> String {
         match place {
             // There is no mounting on a Mac: what would be its own is the real one.
             Place::Write | Place::Empty | Place::Copy => {
-                out += &format!("(allow file-read* file-write* (subpath {p}))\n");
+                out += &format!("(allow file-read* file-write* network-outbound (subpath {p}))\n");
                 out += &format!("(deny file-write-unlink (literal {p}))\n");
             }
             Place::Keep => {
-                out += &format!("(allow file-read* (subpath {p}))\n");
+                out += &format!("(allow file-read* network-outbound (subpath {p}))\n");
                 out += &format!("(deny file-write* (subpath {p}))\n");
             }
-            Place::Hide => out += &format!("(deny file-read* file-write* (subpath {p}))\n"),
+            // Connecting to a socket there is the network's to refuse, not the files'.
+            Place::Hide => {
+                out += &format!("(deny file-read* file-write* network-outbound (subpath {p}))\n");
+            }
         }
     }
     // The way down to what is shown inside a hidden directory: its directories' names only.

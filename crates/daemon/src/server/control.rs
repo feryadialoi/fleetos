@@ -13,7 +13,7 @@ use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
-use super::night::{Night, Shift};
+use super::night::{Door, Night, Shift};
 use super::*;
 
 /// What a worker is told when it asks for approval and no turn of a task is running.
@@ -69,6 +69,8 @@ pub(super) struct WorkerSlot {
     pub(super) shift: Shift,
     /// The jail as its process was started in it, for the done check of its tasks.
     jailed: Option<Jailed>,
+    /// Its own socket, while its process is up.
+    door: Option<Door>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -2090,12 +2092,20 @@ impl Daemon {
         }
         .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
         let program = self.cfg.program(row.kind);
-        let jailed = match &shift.jail {
-            Some(jail) => Some(self.jailed(jail, &program, &user_mcp)?),
-            None => None,
+        let mut env = shift.env.clone();
+        let (jailed, door) = match &shift.jail {
+            Some(jail) => {
+                let door = self
+                    .open_door(&row.name)
+                    .map_err(|e| RpcError::internal(format!("a socket for {}: {e}", row.name)))?;
+                let path = std::path::absolute(&door.path).unwrap_or(door.path.clone());
+                env.push(("FLEETOS_SOCKET".into(), path.display().to_string()));
+                (Some(self.jailed(jail, path, &program, &user_mcp)?), Some(door))
+            }
+            None => (None, None),
         };
         let spec = Spec {
-            env: shift.env.clone(),
+            env,
             jail: jailed.clone(),
             mcp_all: row.mcp_all,
             user_mcp,
@@ -2187,6 +2197,7 @@ impl Daemon {
                 pid: handle.pgid,
                 shift,
                 jailed,
+                door,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2215,16 +2226,28 @@ impl Daemon {
         Ok(info)
     }
 
-    /// `jail` with what fleetosd itself must show the worker: its program, the socket and its
-    /// MCP config, which `$FLEETOS_HOME` or `/tmp` being hidden would else take away.
+    /// `jail` with what fleetosd itself must show the worker: its program, its own socket `door`
+    /// and its MCP config, which `$FLEETOS_HOME` or `/tmp` being hidden would else take away.
     fn jailed(
         &self,
         jail: &fleetos_night::jail::Jail,
+        door: PathBuf,
         program: &str,
         user_mcp: &fleetos_workers::UserMcp,
     ) -> Result<Jailed, RpcError> {
         let mut jail = jail.clone();
-        let own = [Some(self.exe.clone()), Some(Paths::new(&self.home).socket()), user_mcp.config.clone()];
+        // Whatever the jail says, the daemon's own socket is not in it.
+        let home = std::path::absolute(&self.home).unwrap_or_else(|_| self.home.clone());
+        let socket = Paths::new(&home).socket();
+        if [&jail.write, &jail.keep].iter().any(|l| l.contains(&home) || l.contains(&socket)) {
+            return Err(RpcError::invalid_params(
+                "a jail may show neither $FLEETOS_HOME nor fleetosd's socket",
+            ));
+        }
+        if !jail.hide.contains(&home) {
+            jail.hide.push(home);
+        }
+        let own = [Some(self.exe.clone()), Some(door), user_mcp.config.clone()];
         // A program without a path is found on PATH, and so in no hidden place.
         let program = Some(PathBuf::from(program)).filter(|p| p.is_absolute());
         for path in own.into_iter().chain([program]).flatten() {
@@ -2576,6 +2599,7 @@ impl Daemon {
         };
         reserved.insert(name.to_owned(), None);
         w.info.state = "exited";
+        w.door = None;
         w.ready = false;
         w.approvals.clear();
         w.walls.clear();
@@ -4514,6 +4538,7 @@ pub(super) mod tests {
             pid: None,
             shift: Shift::default(),
             jailed: None,
+            door: None,
         }
     }
 

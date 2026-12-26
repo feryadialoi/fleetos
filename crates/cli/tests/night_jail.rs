@@ -163,6 +163,21 @@ fn reason(e: ClientError) -> String {
 /// `try <name> <command>`: one line, `<name> ok <output>` or `<name> no <error>`.
 const TRY: &str = "try() { n=$1; shift; if o=$(\"$@\" 2>&1); then echo \"$n ok $o\"; else echo \"$n no $o\"; fi; }\n";
 
+/// In a jail already, as when a night runs this very suite, there is no jail to make: root in it
+/// has no capabilities. Only then is a test here passed over.
+fn in_a_jail() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let jailed = status.contains("NoNewPrivs:\t1")
+        && !Command::new(FLEETOS)
+            .args(["jail", "--spec", "{\"write\":[],\"keep\":[],\"hide\":[]}", "--", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if jailed {
+        eprintln!("SKIPPED: this test needs a jail, and runs in one");
+    }
+    jailed
+}
+
 /// Every line of `out` starts with `<name> no`, or `<name> ok` for those in `fine`.
 fn all_refused(out: &str, fine: &[&str]) {
     println!("{out}");
@@ -180,6 +195,9 @@ fn all_refused(out: &str, fine: &[&str]) {
 // spec: night-shift.AC-005
 #[test]
 fn a_night_worker_writes_its_own_clone_and_nothing_else() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("");
     let other = w.night().work(2);
     std::fs::create_dir_all(&other).expect("the other clone");
@@ -241,6 +259,9 @@ try disk sh -c "ls /dev | grep -E '^(vd|sd|nvme|mem)'"
 // spec: night-shift.AC-005
 #[test]
 fn a_restart_a_fresh_session_and_a_done_check_keep_the_jail() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("");
     let worker = w.spawn(1, 1).expect("spawn");
     let attack = format!("{TRY}try clone touch here\ntry owner touch {}\n", w.at("owner/new").display());
@@ -275,6 +296,9 @@ fn a_restart_a_fresh_session_and_a_done_check_keep_the_jail() {
 // spec: night-shift.AC-006
 #[test]
 fn a_night_worker_cannot_read_the_checkers_side() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("");
     let u = w.at("u");
     let slug: String = w.night().check(1).to_string_lossy().chars()
@@ -324,16 +348,24 @@ try environ cat /proc/{me}/environ
 // spec: night-shift.AC-007
 #[test]
 fn a_night_worker_has_no_say_over_fleetos() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("");
     let worker = w.spawn(1, 5).expect("spawn");
     let ordinary = w.call(
         "spawn",
         json!({ "as": "human", "kind": "claude", "cwd": w.at("owner") }),
     )["name"].as_str().expect("a name").to_owned();
+    // A checker of the same night, with a finished task.
+    let checker = w.spawn(2, 5).expect("a checker");
+    std::fs::write(w.night().work(2).join("todo.sh"), "true").expect("todo");
+    let secret = w.dispatch(json!({ "worker": checker, "prompt": "SECRET" }));
+    w.ended(&secret);
     let id = "019b0000-0000-7000-8000-000000000000";
     let script = format!(
         r#"{TRY}
-F={FLEETOS}; export FLEETOS_HOME={h}
+F={FLEETOS}; export FLEETOS_HOME={h}; H={h}; OWN=$FLEETOS_SOCKET
 try spawn $F spawn --kind claude --cwd .
 unset FLEETOS_WORKER
 try spawn-as-human $F spawn --kind claude --cwd .
@@ -343,6 +375,10 @@ try approve $F approve {id} --allow
 try kill $F kill {ordinary}
 try status $F status
 try tasks $F tasks
+try watch $F watch {secret}
+try its-result $F result {secret}
+try screen $F screen {checker}
+try to-checker $F dispatch {checker} go
 try events $F events
 try log $F log
 # Its MCP server lives, and reaches nobody.
@@ -350,25 +386,36 @@ init='{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion
 note='{{"jsonrpc":"2.0","method":"notifications/initialized"}}'
 tell='{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fleetos_ask","arguments":{{"to":"claude","text":"hi"}}}}}}'
 (printf '%s\n' "$init" "$note" "$tell"; sleep 2) | $F mcp --kind claude > mcp 2>&1
+try daemon-socket sh -c "ls -l $H/fleetosd.sock"
+# The mail of another agent, by that agent's pids.
+try hook $F hook --kind claude busy --json
+unset FLEETOS_SOCKET
+try without-socket $F tasks
+export FLEETOS_SOCKET=$OWN
 # Out of its process tree and its group, where a plain process would pass for the person.
-setsid -f sh -c "sleep 1; $F spawn --kind claude --cwd . > orphan 2>&1; $F tasks >> orphan 2>&1; echo end >> orphan"
-while ! grep -q end orphan 2>/dev/null; do sleep 0.1; done
+setsid -f sh -c "sleep 1; $F spawn --kind claude --cwd . > orphan 2>&1; $F tasks >> orphan 2>&1; $F watch {secret} >> orphan 2>&1; $F events >> orphan 2>&1; $F dispatch {checker} go >> orphan 2>&1; unset FLEETOS_SOCKET; $F spawn --kind claude --cwd . >> orphan 2>&1; echo OVER >> orphan"
+while ! grep -q OVER orphan 2>/dev/null; do sleep 0.1; done
 try orphan false "$(cat orphan)"
 cat orphan
 "#,
         h = w.home().display(),
     );
     let out = w.turn(&worker, 1, &script);
-    for name in ["spawn", "spawn-as-human", "dispatch", "result", "approve", "kill", "status", "tasks", "events", "log"] {
+    for name in ["spawn", "spawn-as-human", "dispatch", "result", "approve", "watch", "its-result", "screen", "to-checker", "kill", "status", "tasks", "events", "log"] {
         let line = out.lines().find(|l| l.starts_with(&format!("{name} "))).unwrap_or_default();
         assert!(line.starts_with(&format!("{name} no")) && line.contains("night_worker"), "{name}: {out}");
     }
     let orphan = std::fs::read_to_string(w.night().work(1).join("orphan")).expect("orphan");
-    assert_eq!(orphan.matches("night_worker").count(), 2, "{orphan}");
+    assert_eq!(orphan.matches("night_worker").count(), 5, "{orphan}");
+    assert!(!out.contains("SECRET") && !orphan.contains("SECRET"), "{out}");
+    for name in ["daemon-socket", "without-socket"] {
+        assert!(out.contains(&format!("{name} no")), "{name}: {out}");
+    }
+    assert!(!out.contains("for your eyes"), "{out}");
     let names: Vec<Value> = w.call("status", json!({})).as_array().expect("workers").iter()
         .map(|w| w["name"].clone())
         .collect();
-    assert_eq!(names.len(), 2, "nothing was spawned: {names:?}");
+    assert_eq!(names.len(), 3, "nothing was spawned: {names:?}");
 
     let clone = w.night().work(1);
     let served = std::fs::read_to_string(clone.join("mcp")).expect("mcp");
@@ -395,6 +442,9 @@ cat orphan
 // spec: night-shift.AC-008
 #[test]
 fn a_held_request_of_a_night_worker_is_denied_at_once() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("[policy]\nhold = [\"git push\"]");
     let worker = w.spawn(1, 5).expect("spawn");
     let clone = w.night().work(1);
@@ -419,6 +469,9 @@ fn a_held_request_of_a_night_worker_is_denied_at_once() {
 // spec: night-shift.AC-004
 #[test]
 fn a_night_has_its_own_bound_and_leaves_the_limits_to_the_rest() {
+    if in_a_jail() {
+        return;
+    }
     let w = World::new("[limits]\nmax_workers = 2\nmax_workers_per_supervisor = 2");
     let ordinary = || w.try_call("spawn", json!({ "as": "human", "kind": "claude", "cwd": w.at("owner") }));
     for item in 1..=5 {
@@ -433,6 +486,32 @@ fn a_night_has_its_own_bound_and_leaves_the_limits_to_the_rest() {
         .filter(|w| w["state"] != "exited" && w["night"]["id"] == "n1")
         .count();
     assert_eq!(live, 5);
+}
+
+/// Should a jailed process reach fleetosd's own socket after all, outside any worker's process
+/// tree, its user namespace still tells it from the person.
+#[test]
+fn a_jailed_process_on_the_daemons_socket_is_nobody() {
+    if in_a_jail() {
+        return;
+    }
+    let w = World::new("");
+    let run = |jailed: bool, args: &[&str]| {
+        let mut cmd = Command::new(FLEETOS);
+        if jailed {
+            let spec = json!({ "write": [w.at("owner")], "keep": [], "hide": [] });
+            cmd.args(["jail", "--spec", &spec.to_string(), "--", FLEETOS]);
+        }
+        let out = cmd.args(args).env("FLEETOS_HOME", w.home()).output().expect("run");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let owner = w.at("owner").display().to_string();
+    for args in [&["tasks"][..], &["events"], &["spawn", "--kind", "claude", "--cwd", &owner]] {
+        let (ok, err) = run(true, args);
+        assert!(!ok && err.contains("night_worker"), "{args:?}: {err}");
+    }
+    let (ok, err) = run(false, &["tasks"]);
+    assert!(ok, "the person's own: {err}");
 }
 
 /// Without a user namespace nothing runs at all.

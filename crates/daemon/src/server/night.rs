@@ -2,13 +2,14 @@
 //! and holds the night's workers to their work.
 //!
 //! A night worker runs in a jail, counts toward its own night's bound and not `[limits]`, and has
-//! no say over FleetOS: the socket is in its reach, for its hooks and MCP server, but it may only
-//! say there that it is up. Whoever is in a jail and no longer under its worker's process is
-//! refused the same, or a process that left its group would be taken for the person.
+//! no say over FleetOS: its jail hides fleetosd's socket and shows it one of its own, for its hooks
+//! and MCP server, where nothing but their signs of life is answered. A process that leaves its
+//! worker's process tree still has no other socket; should it reach fleetosd's all the same, it is
+//! known by its user namespace.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -27,10 +28,6 @@ const TEND_EVERY: Duration = Duration::from_secs(3);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// An engine that ran this long had started well.
 const STEADY: Duration = Duration::from_secs(60);
-
-/// What a process in a night worker's jail may ask of fleetosd: what its own MCP server and hooks
-/// need to live.
-const ALLOWED: [&str; 4] = ["ping", "register", "nudge", "terminal_hook"];
 
 /// A worker's place in a night.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,8 +92,10 @@ impl Shift {
                 ),
             ));
         }
-        if self.night.is_some() && self.jail.is_none() {
-            return Err(RpcError::invalid_params("a night worker needs a jail"));
+        if self.night.is_some() != self.jail.is_some() {
+            return Err(RpcError::invalid_params(
+                "a night worker needs a jail, and only a night worker has one",
+            ));
         }
         if worktree {
             return Err(RpcError::invalid_params(
@@ -206,7 +205,7 @@ fn serve(home: &Path, dir: &Path, id: &str, program: &Path) -> std::io::Result<O
         .stderr(log)
         .process_group(0);
     // It is the person's, even under a daemon started from a worker's or an agent's shell.
-    for var in ["FLEETOS_WORKER", "FLEETOS_MANAGED", "FLEETOS_ENDPOINT", "FLEETOS_HOPS"] {
+    for var in ["FLEETOS_WORKER", "FLEETOS_MANAGED", "FLEETOS_ENDPOINT", "FLEETOS_HOPS", "FLEETOS_SOCKET"] {
         cmd.env_remove(var);
     }
     cmd.spawn().map(Some)
@@ -257,35 +256,82 @@ impl Daemon {
         self.home.join("night").is_dir() || self.workers().values().any(|w| w.shift.jail.is_some())
     }
 
-    /// Hold a request of `who` to what a jailed process may ask.
-    pub(super) fn check_night(&self, who: &Caller, req: &mut Request) -> Result<(), RpcError> {
-        let name = match who {
-            Caller::Jailed => return if req.method == "ping" {
-                Ok(())
-            } else {
-                Err(refused("this process", &req.method))
-            },
-            Caller::Worker(w) if self.is_night(w) => w,
-            _ => return Ok(()),
-        };
-        let own_hook = || req.params.get("worker").and_then(Value::as_str) == Some(name);
-        if !ALLOWED.contains(&req.method.as_str()) || req.method == "terminal_hook" && !own_hook() {
-            return Err(refused(name, &req.method));
+    /// The night worker whose jail a connection comes from, the inner `None` when it cannot be
+    /// said which: by its own socket, or by what its process is.
+    pub(super) fn jailed_caller(
+        &self,
+        door: Option<&str>,
+        caller: Option<&Caller>,
+    ) -> Option<Option<String>> {
+        match (door, caller) {
+            (Some(name), _) => Some(Some(name.to_owned())),
+            (None, Some(Caller::Jailed)) => Some(None),
+            (None, Some(Caller::Worker(w))) if self.is_night(w) => Some(Some(w.clone())),
+            _ => None,
         }
-        if req.method == "register" && req.params.is_object() {
-            // Whatever its server calls itself: `register` keeps this name off the peers.
-            req.params["name"] = json!(name);
-        }
-        Ok(())
     }
 
-    /// The endpoint a night worker's MCP server is told it has. It is not stored, so no message
-    /// finds it and no bare kind resolves to it.
-    pub(super) fn night_endpoint(&self, name: &str) -> Option<fleetos_store::Endpoint> {
-        let workers = self.workers();
-        let w = workers.get(name).filter(|w| w.shift.night.is_some())?;
-        let now = OffsetDateTime::now_utc();
-        Some(w.info.dormant_endpoint(now))
+    /// Answer a request from the jail of `name`: only what its own MCP server and hooks need to
+    /// live, and nothing about any task or worker, itself included. `None` passes it on.
+    pub(super) fn answer_night(&self, name: Option<&str>, req: &Request) -> Result<Option<Value>, RpcError> {
+        let me = name.unwrap_or("this process");
+        match req.method.as_str() {
+            "ping" => Ok(Some(json!("pong"))),
+            // Not stored, so no message finds it and no bare kind resolves to it.
+            "register" => {
+                let workers = self.workers();
+                let own = name.and_then(|n| workers.get(n)).ok_or_else(|| refused(me, "register"))?;
+                to_value(own.info.dormant_endpoint(OffsetDateTime::now_utc())).map(Some)
+            }
+            // It has no mail. The pids it sends could be another agent's.
+            "nudge" => Ok(Some(json!({ "endpoint": name, "messages": [] }))),
+            "terminal_hook"
+                if name.is_some() && req.params.get("worker").and_then(Value::as_str) == name =>
+            {
+                Ok(None)
+            }
+            method => Err(refused(me, method)),
+        }
+    }
+
+    /// Open the socket of its own that the night worker `name` has: whoever comes in by it is that
+    /// worker, whatever became of its process tree, and the daemon's own socket is hidden from it.
+    pub(super) fn open_door(self: &Arc<Self>, name: &str) -> std::io::Result<Door> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = Paths::new(&self.home).door(NEXT.fetch_add(1, Ordering::Relaxed));
+        std::fs::create_dir_all(path.parent().unwrap_or(&self.home))?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let (d, name) = (self.clone(), name.to_owned());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    // Out of file descriptors, say: not for ever.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                let (d, name) = (d.clone(), name.clone());
+                tokio::spawn(async move { d.connection(stream, Some(name)).await });
+            }
+        });
+        Ok(Door { path, task })
+    }
+}
+
+/// A night worker's own socket, open until this is dropped.
+#[derive(Debug)]
+pub(super) struct Door {
+    pub path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
