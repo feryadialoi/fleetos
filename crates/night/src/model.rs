@@ -1,6 +1,6 @@
 //! What a night is made of, as the journal stores it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -230,6 +230,11 @@ pub enum Aside {
     Bounds(String),
     /// It had landed and was taken out again.
     TakenOut(String),
+    /// No checker gave a probe that shows it works, or a verdict that could be used.
+    Unchecked(String),
+    /// It landed and no longer works, and what broke it could not be taken out: it is still on
+    /// the line.
+    Broken(String),
 }
 
 /// One line of the journal.
@@ -247,10 +252,18 @@ pub enum Event {
     HandedIn { item: u32, commit: String },
     /// Sent back to its worker with `why`. `attempt` counts those that used a try.
     SentBack { item: u32, stage: String, why: String, attempt: u32 },
-    Checked { item: u32, commit: String, probes: Vec<ProbeRun>, notes: Vec<String>, accepted: Vec<String> },
+    Checked { item: u32, commit: String, probes: Vec<ProbeRun>, notes: Vec<String>, accepted: Vec<String>,
+        /// Why no probe can show it, when its checker said so and gave none.
+        #[serde(default)]
+        unprobed: Option<String>,
+    },
     /// The line tested `items` merged together.
     Tested { items: Vec<u32>, run: SuiteRun },
+    /// One change landed. Only older journals have it: the changes of a batch are tested as one
+    /// tree, so they land in one entry, [`Event::LandedTogether`].
     Landed { item: u32, commit: String, merge: String, run: SuiteRun },
+    /// `changes` landed, one on another; `run` is of the last one's merge, the new tip.
+    LandedTogether { changes: Vec<Change>, run: SuiteRun },
     SetAside { item: u32, why: Aside },
     /// A landed change was taken out again: `tip` is the line without it.
     TakenOut { item: u32, tip: String, why: String },
@@ -261,6 +274,15 @@ pub enum Event {
     Note { text: String },
     /// The last look at the final tip.
     Closed { tip: String, run: SuiteRun, probes: Vec<(u32, ProbeRun)> },
+}
+
+/// A change on the line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub item: u32,
+    /// What its worker handed in.
+    pub commit: String,
+    pub merge: String,
 }
 
 /// A journal line with its time, unix milliseconds.
@@ -297,7 +319,15 @@ pub struct ItemState {
     pub probes: Vec<ProbeRun>,
     pub notes: Vec<String>,
     pub accepted: Vec<String>,
+    /// Why its checker gave no probe.
+    pub unprobed: Option<String>,
+    /// The commit last seen by a checker and found good.
+    pub checked: Option<String>,
+    /// Since then it came back for nothing but conflicts.
+    pub only_conflicts: bool,
     pub merge: Option<String>,
+    /// Tests that failed before the night and pass since it landed.
+    pub repaired: Vec<String>,
     pub run: Option<SuiteRun>,
     pub usage: Usage,
     pub started_at: Option<i64>,
@@ -311,6 +341,8 @@ pub struct State {
     pub plan: Option<Plan>,
     pub items: BTreeMap<u32, ItemState>,
     pub baseline: Option<SuiteRun>,
+    /// Tests that fail since before the night, less those a landing repaired.
+    pub known: BTreeSet<String>,
     pub tip: String,
     pub spent: Usage,
     pub paused_until: Option<i64>,
@@ -351,7 +383,10 @@ impl State {
                 self.opened_at = at;
                 self.plan = Some(plan.clone());
             }
-            Event::Baseline { run } => self.baseline = Some(run.clone()),
+            Event::Baseline { run } => {
+                self.known = run.known.iter().cloned().collect();
+                self.baseline = Some(run.clone());
+            }
             Event::Started { item, .. } => {
                 let i = self.items.entry(*item).or_default();
                 i.stage = Stage::Working;
@@ -377,24 +412,25 @@ impl State {
                 let i = self.items.entry(*item).or_default();
                 i.stage = Stage::Working;
                 i.attempt = *attempt;
+                i.only_conflicts &= stage == "conflict";
                 i.feedback = Some(why.clone());
                 i.sent_back.push((stage.clone(), why.clone()));
             }
-            Event::Checked { item, probes, notes, accepted, .. } => {
+            Event::Checked { item, commit, probes, notes, accepted, unprobed } => {
                 let i = self.items.entry(*item).or_default();
                 i.stage = Stage::Ready;
                 i.probes.clone_from(probes);
                 i.notes.clone_from(notes);
                 i.accepted.clone_from(accepted);
+                i.unprobed.clone_from(unprobed);
+                i.checked = Some(commit.clone());
+                i.only_conflicts = true;
             }
             Event::Tested { run, .. } => self.saw_flaky(run),
-            Event::Landed { item, merge, run, .. } => {
-                let i = self.items.entry(*item).or_default();
-                i.stage = Stage::Landed;
-                i.merge = Some(merge.clone());
-                i.run = Some(run.clone());
-                i.ended_at = Some(at);
-                self.tip.clone_from(merge);
+            Event::Landed { item, merge, run, .. } => self.landed(at, &[(*item, merge)], run),
+            Event::LandedTogether { changes, run } => {
+                let merges: Vec<(u32, &String)> = changes.iter().map(|c| (c.item, &c.merge)).collect();
+                self.landed(at, &merges, run);
             }
             Event::SetAside { item, why } => {
                 let i = self.items.entry(*item).or_default();
@@ -403,8 +439,15 @@ impl State {
             }
             Event::TakenOut { item, tip, why } => {
                 let i = self.items.entry(*item).or_default();
-                i.stage = Stage::Aside(Aside::TakenOut(why.clone()));
                 i.ended_at = Some(at);
+                // Older journals say so too of a change that could not be taken out.
+                if *tip == self.tip {
+                    i.stage = Stage::Aside(Aside::Broken(why.clone()));
+                    return;
+                }
+                i.stage = Stage::Aside(Aside::TakenOut(why.clone()));
+                // What it had repaired is broken again.
+                self.known.extend(i.repaired.iter().cloned());
                 self.tip.clone_from(tip);
             }
             Event::Paused { until, .. } => self.paused_until = Some(*until),
@@ -423,6 +466,22 @@ impl State {
     /// Whether every item has ended, one way or the other.
     pub fn settled(&self) -> bool {
         self.items.values().all(|i| matches!(i.stage, Stage::Landed | Stage::Aside(_)))
+    }
+
+    fn landed(&mut self, at: i64, merges: &[(u32, &String)], run: &SuiteRun) {
+        let known: BTreeSet<String> = run.known.iter().cloned().collect();
+        let repaired: Vec<String> = self.known.difference(&known).cloned().collect();
+        for (item, merge) in merges {
+            let i = self.items.entry(*item).or_default();
+            i.stage = Stage::Landed;
+            i.merge = Some((*merge).clone());
+            i.run = Some(run.clone());
+            i.repaired.clone_from(&repaired);
+            i.ended_at = Some(at);
+            self.tip.clone_from(merge);
+        }
+        self.known = known;
+        self.saw_flaky(run);
     }
 
     fn saw_flaky(&mut self, run: &SuiteRun) {

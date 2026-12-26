@@ -166,7 +166,9 @@ impl Crew for Fleet {
     fn release(&self, seat: &str) {
         let had = self.seats.lock().unwrap_or_else(|p| p.into_inner()).remove(seat);
         // After a restart the seat is known by its name only.
-        let names = had.map_or_else(|| vec![format!("{}.night-{}-{seat}", self.plan.settings.worker_kind, self.plan.id)], |n| vec![n]);
+        let set = &self.plan.settings;
+        let kind = if seat.starts_with('w') { &set.worker_kind } else { &set.checker_kind };
+        let names = had.map_or_else(|| vec![format!("{kind}.night-{}-{seat}", self.plan.id)], |n| vec![n]);
         for worker in names {
             let _ = self.rt.block_on(self.client.call("kill", json!({ "as": "human", "worker": worker })));
         }

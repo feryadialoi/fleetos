@@ -12,7 +12,7 @@ use fleetos_night::crew::{Crew, Outcome, Stop, Turn, TurnEnd};
 use fleetos_night::engine::{self, Jails, Night};
 use fleetos_night::jail::Jail;
 use fleetos_night::suite::Runner;
-use fleetos_night::{Aside, Item, Places, Role, Settings, Stage, State, SuiteFormat, Usage, journal};
+use fleetos_night::{Aside, Event, Item, Places, Role, Settings, Stage, State, SuiteFormat, Usage, journal};
 use serde_json::{Value, json};
 
 struct NoJail;
@@ -37,6 +37,8 @@ struct Scripted {
     told: Mutex<Vec<(u32, bool, String)>>,
     live: AtomicUsize,
     most: AtomicUsize,
+    /// Seats released before the first turn.
+    freed: Mutex<Vec<String>>,
 }
 
 fn done(text: &str) -> TurnEnd {
@@ -69,13 +71,21 @@ impl Crew for Scripted {
             Some(c) => c(&t.dir, nth, &t.prompt),
             None => json!({ "verdict": "pass", "probes": [has(t.item)] }),
         };
+        if v["limit"] == true {
+            let soon = journal::now_ms() / 1000 + v["for"].as_i64().unwrap_or(1);
+            return TurnEnd { outcome: Outcome::Limit(Some(soon)), ..done("hit your limit") };
+        }
         if let Some(ruling) = v["ruling"].as_str() {
             return done(&format!("RULING: {ruling}"));
         }
         std::fs::write(t.dir.join("verdict.json"), v.to_string()).expect("verdict");
         done(&format!("VERDICT: {}", v["verdict"].as_str().unwrap_or("")))
     }
-    fn release(&self, _: &str) {}
+    fn release(&self, seat: &str) {
+        if self.told.lock().expect("told").is_empty() {
+            self.freed.lock().expect("freed").push(seat.to_owned());
+        }
+    }
 }
 
 /// A probe that item `n`'s feature is there.
@@ -142,6 +152,7 @@ fn crew(work: Vec<(u32, Box<Work>)>, check: Vec<(u32, Box<Check>)>) -> Arc<Scrip
         told: Mutex::default(),
         live: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
+        freed: Mutex::default(),
     })
 }
 
@@ -157,6 +168,10 @@ fn go_on(set: &Set, crew: &Arc<Scripted>, stop: Arc<Stop>) -> State {
     State::fold(&journal::read(&set.places.journal()).expect("journal"))
 }
 
+fn checks(crew: &Scripted, item: u32) -> usize {
+    crew.told.lock().expect("told").iter().filter(|(i, w, _)| *i == item && !w).count()
+}
+
 fn landed(s: &State) -> Vec<u32> {
     s.items.iter().filter(|(_, i)| i.stage == Stage::Landed).map(|(n, _)| *n).collect()
 }
@@ -170,6 +185,13 @@ fn a_backlog_lands_on_one_tested_line_and_main_stays_where_it_was() {
     let crew = crew((1..=12).map(|n| (n, adds(n))).collect(), vec![]);
     let s = go_on(&set, &crew, Arc::default());
     assert_eq!(landed(&s), (1..=12).collect::<Vec<_>>(), "{:?}", s.items);
+    // Wherever it had been cut short, the tip is a tree the suite ran on.
+    let log = journal::read(&set.places.journal()).expect("journal");
+    for upto in 1..=log.len() {
+        let s = State::fold(&log[..upto]);
+        let green = |i: &fleetos_night::ItemState| i.run.as_ref().is_some_and(|r| r.green && r.commit == s.tip);
+        assert!(s.tip == main || s.items.values().any(green), "after {upto} entries the tip was never tested");
+    }
     let (run, probes) = s.closed.expect("closed");
     assert!(run.green && run.passed == 13, "{run:?}");
     assert_eq!(probes.len(), 12);
@@ -434,4 +456,226 @@ fn a_claim_the_item_does_not_make_is_dropped_by_a_second_checker() {
     let s = go_on(&set, &crew(vec![(1, work)], vec![(1, twice)]), Arc::default());
     assert_eq!(landed(&s), [1], "{:?}", s.items);
     assert!(s.notes.iter().any(|n| n.contains("dropped the claim")), "{:?}", s.notes);
+}
+
+/// A probe that a change to the code can make useless, not only wrong, is not held against it.
+#[test]
+fn a_probe_that_no_longer_runs_takes_no_landed_work_out() {
+    let set = repo();
+    begin(&set, items(1), settings());
+    let work: Box<Work> = Box::new(|dir, nth, _| {
+        let to = if nth == 1 { "echo 'f1() { return 0; }' > f/1.sh; echo ':' > t/1.sh" } else { "git mv f/1.sh f/one.sh; touch whole" };
+        sh(dir, &format!("{to}; git add -A; git commit -qm try{nth}"));
+        done("done")
+    });
+    let check: Box<Check> = Box::new(|_, nth, _| {
+        if nth > 1 {
+            return json!({ "verdict": "pass", "probes": [has(1)] });
+        }
+        json!({ "verdict": "block", "probes": [probe("by_file", "f1 is there", "sh ./f/1.sh"), probe("whole", "it is whole", "test -e whole || { echo GONE; exit 1; }")] })
+    });
+    let crew = crew(vec![(1, work)], vec![(1, check)]);
+    let s = go_on(&set, &crew, Arc::default());
+    assert_eq!(landed(&s), [1], "{:?}", s.items);
+    let told = crew.told.lock().expect("told");
+    let last = &told.iter().rfind(|(_, w, _)| !w).expect("a second check").2;
+    assert!(last.contains("EARLIER PROBES") && last.contains("f1 is there"), "{last}");
+}
+
+/// Two items that conflict, both checked before either lands. `also` runs in the clone of the one
+/// that has to merge. Gives how often that one was checked.
+fn checks_of_a_merge(also: &'static str) -> usize {
+    let set = repo();
+    begin(&set, items(2), settings());
+    let work = (1..=2u32)
+        .map(|n| {
+            let w: Box<Work> = Box::new(move |dir, nth, _| {
+                if nth > 1 {
+                    sh(dir, "git pull -q --no-rebase origin line || { sed -i '/^[<=>]\\{7\\}/d' f/0.sh; }");
+                    sh(dir, &format!("{also}; git add -A; git commit -qm merged"));
+                } else {
+                    sh(dir, &format!("echo 'f{n}() {{ return 0; }}' >> f/0.sh; echo '. ./lib.sh; f{n}' > t/{n}.sh; git add -A; git commit -qm f{n}"));
+                }
+                done("done")
+            });
+            (n, w)
+        })
+        .collect();
+    let both = Arc::new(std::sync::Barrier::new(2));
+    let check = (1..=2u32)
+        .map(|n| {
+            let both = both.clone();
+            let c: Box<Check> = Box::new(move |_, nth, _| {
+                if nth == 1 {
+                    both.wait();
+                }
+                json!({ "verdict": "pass", "probes": [has(n)] })
+            });
+            (n, c)
+        })
+        .collect();
+    let crew = crew(work, check);
+    let s = go_on(&set, &crew, Arc::default());
+    assert_eq!(landed(&s), [1, 2], "{:?}", s.items);
+    let merged = s.items.iter().find(|(_, i)| !i.sent_back.is_empty()).expect("one had to merge");
+    checks(&crew, *merged.0)
+}
+
+#[test]
+fn only_a_merge_and_nothing_more_lands_on_the_check_it_had() {
+    assert_eq!(checks_of_a_merge(":"), 1);
+    assert_eq!(checks_of_a_merge("echo 'sneaked() { :; }' > f/new.sh"), 2);
+}
+
+#[test]
+fn a_feature_that_broke_and_whose_breaker_must_stay_is_not_called_taken_out() {
+    let set = repo();
+    // Once item 2 was made, the suite fails without it: something else stands on it.
+    let mark = set.repo.with_file_name("mark");
+    let stands = format!("[ ! -e {} ] || [ -e f/2.sh ]", mark.display());
+    sh(&set.repo, &format!("echo '{stands}' > t/00.sh; git add -A; git commit -qm stands"));
+    let mut list = items(2);
+    list[1].after = vec![1];
+    begin(&set, list, settings());
+    let one: Box<Work> = Box::new(|dir, _, _| {
+        sh(dir, "echo 'f1() { return 0; }' > f/1.sh; echo ':' > t/1.sh; git add -A; git commit -qm one");
+        done("done")
+    });
+    let two: Box<Work> = Box::new(move |dir, _, _| {
+        sh(dir, &format!("touch {}; echo 'f2() {{ return 0; }}; f1() {{ return 1; }}' > f/2.sh; git add -A; git commit -qm two", mark.display()));
+        done("done")
+    });
+    let s = go_on(&set, &crew(vec![(1, one), (2, two)], vec![]), Arc::default());
+    assert!(matches!(&s.items[&1].stage, Stage::Aside(Aside::Broken(why)) if why.contains("item 2")), "{:?}", s.items);
+    assert_eq!(landed(&s), [2]);
+    let m = fleetos_night::report::morning(&s);
+    assert!(m.accept.is_none() && m.set_aside[0].kind == "broken", "{m:?}");
+}
+
+// spec: night-shift.AC-018
+#[test]
+fn a_test_that_a_landing_repaired_may_not_break_again() {
+    let set = repo();
+    sh(&set.repo, "echo '. ./lib.sh; f9' > t/9.sh; git add -A; git commit -qm broken");
+    let mut list = items(2);
+    list[1].after = vec![1];
+    begin(&set, list, settings());
+    let one: Box<Work> = Box::new(|dir, _, _| {
+        sh(dir, "echo 'f1() { :; }; f9() { :; }' > f/1.sh; git add -A; git commit -qm one");
+        done("done")
+    });
+    let two: Box<Work> = Box::new(|dir, nth, _| {
+        let f9 = if nth == 1 { "f9() { return 1; }" } else { ":" };
+        sh(dir, &format!("echo 'f2() {{ :; }}; {f9}' > f/2.sh; git add -A; git commit -qm two{nth}"));
+        done("done")
+    });
+    let s = go_on(&set, &crew(vec![(1, one), (2, two)], vec![]), Arc::default());
+    assert_eq!(landed(&s), [1, 2], "{:?}", s.items);
+    assert_eq!(s.items[&1].repaired, ["t t9"]);
+    assert!(s.items[&2].sent_back.iter().any(|(at, why)| at == "suite" && why.contains("t9")), "{:?}", s.items[&2]);
+}
+
+#[test]
+fn a_stop_while_the_first_suite_runs_records_nothing_of_it() {
+    let set = repo();
+    let suite = "sh suite.sh; sleep 30";
+    begin(&set, items(1), Settings { suite: suite.into(), ..settings() });
+    let stop: Arc<Stop> = Arc::default();
+    let (log, s2) = (set.places.runs().join("lb/run.log"), stop.clone());
+    let t = std::thread::spawn(move || {
+        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("... ok")) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s2.set();
+    });
+    let s = go_on(&set, &crew(vec![(1, adds(1))], vec![]), stop);
+    t.join().expect("timer");
+    assert!(s.baseline.is_none(), "{:?}", s.baseline);
+}
+
+#[test]
+fn a_limit_on_the_second_checker_costs_no_try() {
+    let set = repo();
+    begin(&set, items(1), Settings { attempts: 2, ..settings() });
+    let add = adds(1);
+    let work: Box<Work> = Box::new(move |dir, nth, p| if nth == 1 { add(dir, nth, p) } else { done("DISPUTED: the item never asks for blue") });
+    let check: Box<Check> = Box::new(|_, nth, _| match nth {
+        1 => json!({ "verdict": "block", "probes": [has(1), probe("blue", "it is blue", "echo GONE; exit 1")] }),
+        2 => json!({ "limit": true }),
+        3 => json!({ "ruling": "falls" }),
+        _ => json!({ "verdict": "pass", "probes": [has(1)] }),
+    });
+    let s = go_on(&set, &crew(vec![(1, work)], vec![(1, check)]), Arc::default());
+    assert_eq!((landed(&s), s.items[&1].attempt), (vec![1], 1), "{:?}", s.items);
+}
+
+// spec: night-shift.AC-025
+#[test]
+fn a_night_goes_on_while_its_branch_is_checked_out() {
+    let set = repo();
+    sh(&set.repo, "git checkout -q -b night/n1");
+    begin(&set, items(2), settings());
+    let s = go_on(&set, &crew(vec![(1, adds(1)), (2, adds(2))], vec![]), Arc::default());
+    assert_eq!(landed(&s), [1, 2]);
+    assert_eq!(s.notes.iter().filter(|n| n.contains("could not be moved")).count(), 1, "{:?}", s.notes);
+    assert_eq!(sh(&set.repo, "git rev-parse refs/night/n1"), s.tip);
+}
+
+#[test]
+fn a_suite_without_names_is_asked_again_before_a_change_is_blamed() {
+    let set = repo();
+    let mark = set.repo.with_file_name("mark");
+    // It fails once, on the first tree that has the change.
+    let suite = format!("sh suite.sh && {{ [ ! -e f/1.sh ] || [ -e {0} ] || {{ touch {0}; false; }}; }}", mark.display());
+    begin(&set, items(1), Settings { attempts: 1, suite, format: SuiteFormat::Exit, ..settings() });
+    let s = go_on(&set, &crew(vec![(1, adds(1))], vec![]), Arc::default());
+    assert_eq!(landed(&s), [1], "{:?}", s.items);
+    assert_eq!(s.flaky, ["(the whole suite)"]);
+}
+
+// spec: night-shift.AC-026
+#[test]
+fn nothing_lands_that_no_probe_shows_to_work() {
+    let set = repo();
+    begin(&set, items(3), settings());
+    // Nothing it says can be run; it holds with and without the change; and no probe can exist.
+    let mute: Box<Check> = Box::new(|_, _, _| json!({ "verdict": "block", "probes": [probe("mute", "it is lost", "exit 3")] }));
+    let always: Box<Check> = Box::new(|_, _, _| json!({ "verdict": "pass", "probes": [probe("always", "it is true", "true")] }));
+    let words: Box<Check> = Box::new(|_, _, _| json!({ "verdict": "pass", "unprobed": "only a comment changed" }));
+    let crew = crew((1..=3).map(|n| (n, adds(n))).collect(), vec![(1, mute), (2, always), (3, words)]);
+    let s = go_on(&set, &crew, Arc::default());
+    assert_eq!(landed(&s), [3], "{:?}", s.items);
+    for n in [1, 2] {
+        assert!(matches!(&s.items[&n].stage, Stage::Aside(Aside::Unchecked(_))), "{:?}", s.items[&n]);
+        assert_eq!(checks(&crew, n), 4);
+    }
+    let m = fleetos_night::report::morning(&s);
+    assert_eq!(m.shipped[0].gaps, ["No hidden probe: only a comment changed"]);
+}
+
+#[test]
+fn a_checker_from_before_a_restart_is_let_go_before_another_begins() {
+    let set = repo();
+    begin(&set, items(1), settings());
+    let (mut j, s) = journal::Journal::open(&set.places.journal()).expect("journal");
+    j.append(Event::Started { item: 1, tip: s.tip.clone() }).expect("append");
+    j.append(Event::HandedIn { item: 1, commit: s.tip }).expect("append");
+    j.append(Event::Turn { item: 1, role: Role::Checker, agent: "c1".into(), task: "t".into() }).expect("append");
+    drop(j);
+    let crew = crew(vec![(1, adds(1))], vec![]);
+    let stop: Arc<Stop> = Arc::default();
+    stop.set();
+    go_on(&set, &crew, stop);
+    assert_eq!(*crew.freed.lock().expect("freed"), ["c1", "r1"]);
+}
+
+// spec: night-shift.AC-027
+#[test]
+fn a_limit_that_outlasts_the_hour_does_not_hold_the_night_up() {
+    let set = repo();
+    begin(&set, items(1), Settings { until: Some(journal::now_ms() / 1000 + 15), ..settings() });
+    let limited: Box<Check> = Box::new(|_, _, _| json!({ "limit": true, "for": 86_400 }));
+    let s = go_on(&set, &crew(vec![(1, adds(1))], vec![(1, limited)]), Arc::default());
+    assert!(matches!(&s.items[&1].stage, Stage::Aside(Aside::Bounds(why)) if why.contains("not checked")), "{:?}", s.items);
+    assert!(s.closed.is_some());
 }

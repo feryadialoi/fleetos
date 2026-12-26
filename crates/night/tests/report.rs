@@ -62,7 +62,7 @@ impl Night {
         self.landed(item);
     }
     fn checked(&mut self, item: u32, probes: Vec<ProbeRun>, notes: Vec<String>, accepted: Vec<String>) {
-        self.ev(Event::Checked { item, commit: hash(item), probes, notes, accepted });
+        self.ev(Event::Checked { item, commit: hash(item), probes, notes, accepted, unprobed: None });
     }
     fn landed(&mut self, item: u32) {
         let merge = hash(item + 1000);

@@ -2,6 +2,7 @@
 //! (specs/night-shift.md R-011 to R-014).
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,27 +10,26 @@ use crate::check::{Bench, Seen};
 use crate::engine::Night;
 use crate::git::Merged;
 use crate::suite::{Expect, Tests, bare, judge, parse};
-use crate::{Event, Probe, Result, Stage, SuiteFormat, SuiteRun, git, other};
+use crate::{Aside, Change, Event, Probe, ProbeRun, Result, Stage, SuiteFormat, SuiteRun, git, other};
 
 /// Reds in a row, each of another change, after which the line asks whether the tip itself
 /// still passes: a full disk fails every change alike.
 const REDS: u32 = 3;
+/// Failing tests that are asked again at most: more than this is no flaky test.
+const AGAIN: usize = 30;
+/// What is called flaky when the suite's output names no tests.
+const WHOLE: &str = "(the whole suite)";
 
 /// The line's own memory. All of it can be made again from the journal and the repository.
 #[derive(Default)]
 pub struct Line {
     /// The tests that passed or were known to fail on the tip.
     inventory: BTreeSet<String>,
-    known: BTreeSet<String>,
     reds: u32,
-    /// The tip on which every landed item's probes were last seen to hold.
+    /// The tip on which every landed item's probes were last run and none failed.
     verified: Option<String>,
-}
-
-struct Stacked {
-    item: u32,
-    commit: String,
-    merge: String,
+    /// Those of them that said nothing there: item, probe and what was seen.
+    void: Vec<(u32, String, String)>,
 }
 
 impl Line {
@@ -38,22 +38,12 @@ impl Line {
         let kept = n.places.vault().join("inventory.json");
         if n.state().baseline.is_none() {
             let base = n.plan.base.clone();
-            let (mut run, mut tests) = self.suite(n, &base, &Expect::default())?;
-            // A test that fails only sometimes is not one that fails.
-            if !run.failed.is_empty() {
-                let again = self.again(n, &run.failed)?;
-                for t in run.failed.clone() {
-                    if again.passed.contains(&t) {
-                        tests.failed.remove(&t);
-                        tests.passed.insert(t.clone());
-                        run.flaky.push(t);
-                    }
-                }
-            }
+            // What a stopped run did not come to would be taken for new when it fails later.
+            let Some((mut run, tests, ended)) = self.tested(n, &base, &Expect::default(), usize::MAX)? else { return Ok(()) };
             run.known = tests.failed.iter().cloned().collect();
             run.failed.clear();
             let names = matches!(n.plan.settings.format, SuiteFormat::Cargo);
-            let broken = if names { tests.passed.is_empty() } else { !run.green };
+            let broken = !ended || if names { tests.passed.is_empty() } else { !run.green };
             if broken {
                 return Err(other(format!(
                     "the suite does not run on the starting commit, so nothing could be judged by it:\n{}",
@@ -65,8 +55,15 @@ impl Line {
             write_whole(&kept, &serde_json::to_vec(&all)?)?;
             n.record(Event::Baseline { run })?;
         }
-        self.known = n.state().baseline.map(|b| b.known.into_iter().collect()).unwrap_or_default();
-        self.inventory = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        self.inventory = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(all) => all,
+            // Lost: what runs on the tip is what must go on running.
+            None => {
+                let tip = n.state().tip;
+                let Some((_, tests, _)) = self.tested(n, &tip, &self.expect(n, &tip), AGAIN)? else { return Ok(()) };
+                tests.passed.union(&tests.failed).cloned().collect()
+            }
+        };
         Ok(())
     }
 
@@ -91,12 +88,12 @@ impl Line {
     fn land(&mut self, n: &Night, batch: &[(u32, String)]) -> Result<()> {
         let repo = n.places.line();
         let tip = n.state().tip;
-        let mut stacked: Vec<Stacked> = Vec::new();
+        let mut stacked: Vec<Change> = Vec::new();
         for (item, commit) in batch {
             let ours = stacked.last().map_or(&tip, |s| &s.merge).clone();
             let message = format!("Night {}: item {item}, {}", n.plan.id, n.item(*item).title);
             match git::merge(&repo, &ours, commit, None, &message)? {
-                Merged::Clean(merge) => stacked.push(Stacked { item: *item, commit: commit.clone(), merge }),
+                Merged::Clean(merge) => stacked.push(Change { item: *item, commit: commit.clone(), merge }),
                 Merged::Conflict(files) if ours == tip => n.conflict(*item, &files)?,
                 // It conflicts with one landing just before it: the next round tells.
                 Merged::Conflict(_) => {}
@@ -108,29 +105,22 @@ impl Line {
         self.test_and_land(n, &tip, &stacked)
     }
 
-    fn test_and_land(&mut self, n: &Night, tip: &str, stacked: &[Stacked]) -> Result<()> {
+    fn test_and_land(&mut self, n: &Night, tip: &str, stacked: &[Change]) -> Result<()> {
         let Some(top) = stacked.last() else { return Ok(()) };
         let expect = self.expect(n, &top.merge);
-        let (mut run, mut tests) = self.suite(n, &top.merge, &expect)?;
-        if n.stop.is_set() {
-            return Ok(());
-        }
-        if !run.green && !run.failed.is_empty() && run.failed.len() <= 30 {
-            let again = self.again(n, &run.failed)?;
-            let (flaky, still): (Vec<_>, Vec<_>) = run.failed.iter().cloned().partition(|t| again.passed.contains(t));
-            // Only when these failures were all that was wrong.
-            let absent = expect.present.iter().any(|t| !tests.passed.contains(t) && !tests.failed.contains(t));
-            if still.is_empty() && !absent {
-                run.green = true;
-                run.tail.clear();
-                for t in &flaky {
-                    tests.failed.remove(t);
-                    tests.passed.insert(t.clone());
-                }
-                run.passed = tests.passed.len();
+        let Some((mut run, tests, _)) = self.tested(n, &top.merge, &expect, AGAIN)? else { return Ok(()) };
+        // Failing since before the night, and passing here: from now on it must pass, unless it
+        // only does so now and then.
+        let repaired: Vec<String> = expect.known.intersection(&tests.passed).cloned().collect();
+        if run.green && !repaired.is_empty() {
+            let again = self.again(n, &repaired)?;
+            if n.stop.is_set() {
+                return Ok(());
             }
-            run.failed = still;
-            run.flaky = flaky;
+            for t in repaired.into_iter().filter(|t| !steady(&again, t)) {
+                run.known.push(t.clone());
+                run.flaky.push(t);
+            }
         }
         let items: Vec<u32> = stacked.iter().map(|s| s.item).collect();
         n.record(Event::Tested { items, run: run.clone() })?;
@@ -139,8 +129,9 @@ impl Line {
             self.inventory = tests.passed.union(&tests.failed).cloned().collect();
             write_whole(&n.places.vault().join("inventory.json"), &serde_json::to_vec(&self.inventory)?)?;
             n.offer(&top.merge)?;
+            // One entry: a tree with only some of them was never tested, so none may be the tip.
+            n.record(Event::LandedTogether { changes: stacked.to_vec(), run })?;
             for s in stacked {
-                n.record(Event::Landed { item: s.item, commit: s.commit.clone(), merge: s.merge.clone(), run: run.clone() })?;
                 n.crew.release(&format!("w{}", s.item));
             }
             return n.publish();
@@ -148,9 +139,8 @@ impl Line {
         if let [one] = stacked {
             self.reds += 1;
             if self.reds >= REDS {
-                let (at_tip, _) = self.suite(n, tip, &self.expect(n, tip))?;
-                if !at_tip.green && at_tip.failed.is_empty() {
-                    return Err(other(format!("the suite no longer runs on the tip, which passed before; look at the machine:\n{}", at_tip.tail)));
+                if !self.tip_runs(n, tip)? {
+                    return Ok(());
                 }
                 self.reds = 0;
             }
@@ -186,7 +176,7 @@ impl Line {
             // Doc tests are named by their line, which any edit above them moves.
             present.retain(|t| !t.starts_with("doc:") && named.contains(bare(t).rsplit("::").next().unwrap_or(t)));
         }
-        Expect { known: self.known.clone(), present }
+        Expect { known: n.state().known, present }
     }
 
     fn tree(n: &Night) -> (PathBuf, PathBuf) {
@@ -194,14 +184,65 @@ impl Line {
         (runs.join("line"), runs.join("lb"))
     }
 
-    fn suite(&self, n: &Night, commit: &str, expect: &Expect) -> Result<(SuiteRun, Tests)> {
+    /// The suite on `commit`, and whether it ran to its end.
+    fn suite(&self, n: &Night, commit: &str, expect: &Expect) -> Result<(SuiteRun, Tests, bool)> {
         let (tree, build) = Self::tree(n);
         git::stand_at(&tree, &n.places.line(), commit)?;
         let set = &n.plan.settings;
         let ran = n.runner.run(&set.suite, &tree, &build, set, Duration::from_secs(set.suite_wall_s), &n.stop)?;
         let (mut run, tests) = judge(set.format, commit, &ran, &moved(expect, &parse(set.format, &ran.output)));
         run.passed = tests.passed.len();
-        Ok((run, tests))
+        Ok((run, tests, ran.code.is_some()))
+    }
+
+    /// The suite on `commit`, what failed asked once more if it is `most` tests or fewer. `None`:
+    /// the stop was set, and what was seen says nothing.
+    fn tested(&self, n: &Night, commit: &str, expect: &Expect, most: usize) -> Result<Option<(SuiteRun, Tests, bool)>> {
+        let (mut run, mut tests, ended) = self.suite(n, commit, expect)?;
+        if n.stop.is_set() {
+            return Ok(None);
+        }
+        if run.green || !ended {
+            return Ok(Some((run, tests, ended)));
+        }
+        if n.plan.settings.format == SuiteFormat::Exit {
+            let (mut second, tests, ended) = self.suite(n, commit, expect)?;
+            if second.green {
+                second.flaky.push(WHOLE.into());
+            }
+            return Ok((!n.stop.is_set()).then_some((second, tests, ended)));
+        }
+        if !run.failed.is_empty() && run.failed.len() <= most {
+            let again = self.again(n, &run.failed)?;
+            if n.stop.is_set() {
+                return Ok(None);
+            }
+            let (flaky, still): (Vec<_>, Vec<_>) = run.failed.iter().cloned().partition(|t| steady(&again, t));
+            for t in &flaky {
+                tests.failed.remove(t);
+                tests.passed.insert(t.clone());
+            }
+            // Only when these failures were all that was wrong.
+            let absent = moved(expect, &tests).present.iter().any(|t| !tests.passed.contains(t) && !tests.failed.contains(t));
+            if still.is_empty() && !absent {
+                run.green = true;
+                run.tail.clear();
+            }
+            run.passed = tests.passed.len();
+            run.failed = still;
+            run.flaky = flaky;
+        }
+        Ok(Some((run, tests, ended)))
+    }
+
+    /// Whether the suite still gets to its end on the tip. An error when it does not: then the
+    /// machine is at fault and no change is. `false`: the stop was set.
+    fn tip_runs(&self, n: &Night, tip: &str) -> Result<bool> {
+        let Some((run, ..)) = self.tested(n, tip, &self.expect(n, tip), AGAIN)? else { return Ok(false) };
+        if !run.green && run.failed.is_empty() {
+            return Err(other(format!("the suite no longer runs on the tip, which passed before; look at the machine:\n{}", run.tail)));
+        }
+        Ok(true)
     }
 
     /// The failed tests once more, on the tree as it stands.
@@ -219,7 +260,7 @@ impl Line {
         Ok(parse(set.format, &ran.output))
     }
 
-    /// Run the probes of every landed item on the tip. What no longer holds is traced to the
+    /// Run the probes of every landed item on the tip. What fails is traced to the
     /// change that broke it, and that change is taken out. With `idle`, gives way as soon as
     /// something is ready to land. Says whether it did anything.
     pub fn verify(&mut self, n: &Night, idle: bool) -> Result<bool> {
@@ -228,19 +269,28 @@ impl Line {
             return Ok(false);
         }
         let Some(bench) = n.bench_now(idle) else { return Ok(false) };
+        let mut void = Vec::new();
         for (item, i) in &state.items {
             if i.stage != Stage::Landed {
                 continue;
             }
-            for probe in n.probes_of(*item) {
+            for probe in n.probes_of(*item)? {
                 if n.stop.is_set() || (idle && !n.ready().is_empty()) {
                     return Ok(true);
                 }
-                if holds(&bench.bench(n), &probe, &state.tip)? {
-                    continue;
-                }
+                let seen = seen(&bench.bench(n), &probe, &state.tip)?;
                 if n.stop.is_set() {
                     return Ok(true);
+                }
+                match seen {
+                    Seen::Holds => continue,
+                    // It may no longer build since a name changed: that is no reason to take
+                    // work out, and none to call it proven.
+                    Seen::Void(why) => {
+                        void.push((*item, probe.name, why));
+                        continue;
+                    }
+                    Seen::Fails(_) => {}
                 }
                 self.trace(n, &bench.bench(n), *item, &probe)?;
                 // The tip is another now: from the start.
@@ -248,6 +298,7 @@ impl Line {
             }
         }
         self.verified = Some(state.tip);
+        self.void = void;
         Ok(true)
     }
 
@@ -266,9 +317,13 @@ impl Line {
         let (mut lo, mut hi) = (0, landed.len() - 1);
         while lo < hi {
             let mid = usize::midpoint(lo, hi);
-            if holds(bench, probe, &landed[mid].1)? { lo = mid + 1 } else { hi = mid }
+            if seen(bench, probe, &landed[mid].1)? == Seen::Holds { lo = mid + 1 } else { hi = mid }
         }
         let (culprit, merge) = landed[hi].clone();
+        let fails_there = matches!(seen(bench, probe, &merge)?, Seen::Fails(_));
+        if n.stop.is_set() {
+            return Ok(());
+        }
         let why = if culprit == item {
             format!("on the line as it landed, this does not hold: {}", probe.claim)
         } else {
@@ -276,24 +331,27 @@ impl Line {
         };
         let before = git::commit_of(&n.places.line(), &format!("{merge}^1"))?;
         let message = format!("Night {}: take out item {culprit}\n\n{why}", n.plan.id);
-        if let Merged::Clean(without) = git::merge(&n.places.line(), &state.tip, &before, Some(&merge), &message)? {
-            // Its own tests go with it, so they are not missed.
-            let (run, _) = self.suite(n, &without, &self.expect(n, &without))?;
-            if run.green && (culprit == item || holds(bench, probe, &without)?) {
+        if fails_there && let Merged::Clean(without) = git::merge(&n.places.line(), &state.tip, &before, Some(&merge), &message)? {
+            // Its own tests go with it, so they are not missed, and what it repaired fails again.
+            let mut expect = self.expect(n, &without);
+            expect.known.extend(state.items[&culprit].repaired.iter().cloned());
+            let Some((run, ..)) = self.tested(n, &without, &expect, AGAIN)? else { return Ok(()) };
+            if run.green && (culprit == item || seen(bench, probe, &without)? == Seen::Holds) {
                 n.offer(&without)?;
                 n.record(Event::TakenOut { item: culprit, tip: without, why })?;
                 return n.publish();
             }
         }
-        if n.stop.is_set() {
+        // A machine that builds nothing would condemn every item in turn.
+        if n.stop.is_set() || !self.tip_runs(n, &state.tip)? {
             return Ok(());
         }
         // Later work stands on it. The feature that is gone must not be called shipped.
-        n.record(Event::Note {
-            text: format!("Item {item} no longer does all it should since item {culprit} landed, and item {culprit} could not be taken out because later work builds on it. It needs you: {}", probe.claim),
-        })?;
-        let tip = n.state().tip;
-        n.record(Event::TakenOut { item, tip, why: format!("item {culprit} broke it: {}", probe.claim) })
+        let by = if culprit == item { "it did not hold when it landed".to_owned() } else { format!("it stopped when item {culprit} landed") };
+        n.record(Event::SetAside {
+            item,
+            why: Aside::Broken(format!("{} This does not hold; {by}, and item {culprit} could not be taken out.", probe.claim)),
+        })
     }
 
     /// The last look: the probes, then the suite, on the final tip.
@@ -307,25 +365,24 @@ impl Line {
         let mut probes = Vec::new();
         for (item, i) in &state.items {
             if i.stage == Stage::Landed {
-                // Seen to hold on this very tip by `verify`.
-                probes.extend(i.probes.iter().filter(|p| p.after).map(|p| (*item, p.clone())));
+                // Seen to hold on this very tip by `verify`, which ran those that are kept.
+                let kept = n.probes_of(*item)?;
+                let ran = |p: &&ProbeRun| {
+                    p.after && kept.iter().any(|k| k.name == p.name) && !self.void.iter().any(|(of, name, _)| of == item && *name == p.name)
+                };
+                probes.extend(i.probes.iter().filter(ran).map(|p| (*item, p.clone())));
             }
         }
         // From nothing but the commit: no file or build left from the night.
         let (tree, _) = Self::tree(n);
         let _ = std::fs::remove_dir_all(&tree);
         let expect = self.expect(n, &state.tip);
-        let (mut run, _) = self.suite(n, &state.tip, &expect)?;
-        if !run.green && !run.failed.is_empty() {
-            let again = self.again(n, &run.failed)?;
-            let (flaky, still): (Vec<_>, Vec<_>) = run.failed.iter().cloned().partition(|t| again.passed.contains(t));
-            run.green = still.is_empty();
-            run.failed = still;
-            run.flaky = flaky;
+        let Some((run, ..)) = self.tested(n, &state.tip, &expect, AGAIN)? else { return Ok(()) };
+        for (item, name, why) in &self.void {
+            let why = why.lines().find(|l| !l.trim().is_empty()).unwrap_or("it printed nothing");
+            n.record(Event::Note { text: format!("Item {item}: the probe {name} could not be used on the final commit, so it shows nothing there: {}", why.trim()) })?;
         }
-        if n.stop.is_set() {
-            return Ok(());
-        }
+        n.publish()?;
         n.record(Event::Closed { tip: state.tip, run, probes })
     }
 }
@@ -341,18 +398,46 @@ fn moved(expect: &Expect, ran: &Tests) -> Expect {
     }
 }
 
-/// Whether a probe holds, asked twice before the answer is no.
-fn holds(bench: &Bench<'_>, probe: &Probe, commit: &str) -> Result<bool> {
-    Ok(bench.run(probe, commit)? == Seen::Holds || bench.run(probe, commit)? == Seen::Holds)
+/// What a probe says, asked twice before the answer is no: it fails only if it did so both times.
+fn seen(bench: &Bench<'_>, probe: &Probe, commit: &str) -> Result<Seen> {
+    let first = bench.run(probe, commit)?;
+    if first == Seen::Holds {
+        return Ok(first);
+    }
+    let second = bench.run(probe, commit)?;
+    Ok(if matches!(first, Seen::Void(_)) && second != Seen::Holds { first } else { second })
 }
 
-/// Write a file so that a crash leaves the old one or the new one.
+/// Whether `test` passed when asked again, wherever a test of that name ran.
+fn steady(again: &Tests, test: &str) -> bool {
+    again.passed.contains(test) && !again.failed.contains(test)
+}
+
+/// Write a file so that a crash or a power cut leaves the old one or the new one.
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let part = path.with_extension("part");
-    std::fs::write(&part, bytes)?;
+    let mut file = std::fs::File::create(&part)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     std::fs::rename(part, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_that_passed_in_one_place_and_failed_in_another_is_not_flaky() {
+        let set = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        let again = Tests { passed: set(&["t a", "t b"]), failed: set(&["t b"]) };
+        assert!(steady(&again, "t a"));
+        assert!(!steady(&again, "t b") && !steady(&again, "t c"));
+    }
 }

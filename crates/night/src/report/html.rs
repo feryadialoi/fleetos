@@ -61,6 +61,7 @@ pub fn html(m: &Morning) -> String {
                 "refused" => "worker said no",
                 "blocked" => "needs another item",
                 "bounds" => "limit reached",
+                "unchecked" => "not checked",
                 "taken_out" => "taken out again",
                 _ => "broken at the end",
             };

@@ -18,6 +18,8 @@ fn raw(dir: &Path, args: &[&str]) -> Result<Output> {
         "user.email=night@fleetos.invalid",
         "safe.directory=*",
         "gc.auto=0",
+        // The journal is synced, and names commits: they must outlive a power cut as well.
+        "core.fsync=committed",
         "advice.detachedHead=false",
     ] {
         c.args(["-c", set]);
@@ -102,6 +104,19 @@ pub fn merge(dir: &Path, ours: &str, theirs: &str, base: Option<&str>, message: 
         }
         _ => Err(failed(&args, &out)),
     }
+}
+
+/// The tree git makes of `theirs` merged into `ours`, and the files in it that it could not merge.
+pub fn merged_tree(dir: &Path, ours: &str, theirs: &str) -> Result<(String, Vec<String>)> {
+    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs];
+    let out = raw(dir, &args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(failed(&args, &out));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut parts = text.split('\0').map(|p| p.trim_matches('\n').to_owned()).filter(|p| !p.is_empty());
+    let tree = parts.next().ok_or_else(|| failed(&args, &out))?;
+    Ok((tree, parts.collect()))
 }
 
 /// Make the work tree at `tree`, a clone of `line` that shares nothing with it, stand at
