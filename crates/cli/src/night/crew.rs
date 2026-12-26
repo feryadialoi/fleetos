@@ -1,8 +1,8 @@
 //! The agents of a night: FleetOS workers, or seats that anyone may take.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fleetos_daemon::Client;
@@ -42,8 +42,13 @@ impl Jails for AgentJails {
     }
 }
 
-/// How long a turn waits for fleetosd to come back before its agent counts as broken.
+/// How long a turn waits for fleetosd to come back, or for room in the night, before its agent
+/// counts as broken.
 const GONE: Duration = Duration::from_secs(300);
+/// How long to wait for a stopped agent's process to end.
+const ENDING: Duration = Duration::from_secs(30);
+/// Times one turn is begun again because fleetosd or its agent went away under it.
+const LOST: u32 = 10;
 
 /// Agents that are workers of fleetosd.
 pub struct Fleet {
@@ -51,20 +56,36 @@ pub struct Fleet {
     rt: tokio::runtime::Handle,
     plan: Plan,
     zone: time::UtcOffset,
-    /// Seat to the worker that has it.
-    seats: Mutex<HashMap<String, String>>,
+    /// Seats with a turn under way. The idle agent of any other may have to make room.
+    at_work: Mutex<BTreeSet<String>>,
+}
+
+/// A live worker of this night, as fleetosd lists it.
+struct Agent {
+    name: String,
+    seat: String,
+    role: Role,
+    cwd: PathBuf,
+    /// It has no task and will take one.
+    free: bool,
+    /// Told to end, and not gone yet.
+    ending: bool,
 }
 
 impl Fleet {
     pub fn new(client: Client, rt: tokio::runtime::Handle, plan: Plan, zone: time::UtcOffset) -> Fleet {
-        Fleet { client, rt, plan, zone, seats: Mutex::default() }
+        Fleet { client, rt, plan, zone, at_work: Mutex::default() }
     }
 
-    /// Call fleetosd, waiting for it while it restarts.
+    fn once(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        self.rt.block_on(self.client.call(method, params))
+    }
+
+    /// Call fleetosd, waiting for it while it restarts. For what may be asked twice.
     fn call(&self, method: &str, params: Value, stop: &Stop) -> Result<Value, String> {
         let from = Instant::now();
         loop {
-            match self.rt.block_on(self.client.call(method, params.clone())) {
+            match self.once(method, params.clone()) {
                 Ok(v) => return Ok(v),
                 Err(ClientError::Rpc(e)) => return Err(e.to_string()),
                 Err(e) if stop.is_set() || from.elapsed() > GONE => return Err(e.to_string()),
@@ -73,37 +94,115 @@ impl Fleet {
         }
     }
 
+    /// The night's live agents. fleetosd knows them also when another engine started them.
+    fn agents(&self, status: &Value) -> Vec<Agent> {
+        let prefix = format!("night-{}-", self.plan.id);
+        let read = |w: &Value| {
+            let name = w["name"].as_str()?;
+            // A name still taken gets a number behind it: `claude.night-<id>-w1-2`.
+            let seat = name.split_once('.')?.1.strip_prefix(&prefix)?.split('-').next()?;
+            let state = w["state"].as_str()?;
+            if w["night"]["id"].as_str() != Some(&self.plan.id) || state == "exited" {
+                return None;
+            }
+            let ending = w["killed"] == json!(true);
+            Some(Agent {
+                name: name.to_owned(),
+                seat: seat.to_owned(),
+                role: serde_json::from_value(w["night"]["role"].clone()).ok()?,
+                cwd: w["cwd"].as_str()?.into(),
+                free: !ending && matches!(state, "idle" | "starting") && w["current_task"].is_null() && w["queued"] == json!(0),
+                ending,
+            })
+        };
+        status.as_array().into_iter().flatten().filter_map(read).collect()
+    }
+
+    fn dismiss(&self, a: &Agent) {
+        if !a.ending {
+            let _ = self.once("kill", json!({ "as": "human", "worker": a.name }));
+        }
+    }
+
+    /// End the night's agents that `which` picks, and see them gone.
+    fn sweep(&self, which: impl Fn(&Agent) -> bool, stop: &Stop) -> Result<(), String> {
+        let from = Instant::now();
+        loop {
+            let mut left = self.agents(&self.call("status", json!({}), stop)?);
+            left.retain(&which);
+            if left.is_empty() || from.elapsed() > ENDING {
+                return Ok(());
+            }
+            left.iter().for_each(|a| self.dismiss(a));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Before an engine's first turn: the checks an engine before it had under way are made
+    /// anew, in the same directories, so nobody may be at work in those.
+    pub fn begin(&self, stop: &Stop) -> Result<(), String> {
+        self.sweep(|a| a.role == Role::Checker, stop)
+    }
+
+    /// The night was stopped: only a worker in the middle of its turn is waited for later.
+    pub fn rest(&self) {
+        let _ = self.sweep(|a| a.free || a.role == Role::Checker, &Stop::default());
+    }
+
+    /// The night is over: none of its agents stays.
+    pub fn end(&self) {
+        let _ = self.sweep(|_| true, &Stop::default());
+    }
+
+    fn at_work(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.at_work.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// The live worker of this turn's seat, or a new one.
     fn worker(&self, t: &Turn<'_>, stop: &Stop) -> Result<String, String> {
-        let had = self.seats.lock().unwrap_or_else(|p| p.into_inner()).get(&t.seat).cloned();
-        let name = format!("night-{}-{}", self.plan.id, t.seat);
-        let status = self.call("status", json!({}), stop)?;
-        let live = status.as_array().cloned().or_else(|| status["workers"].as_array().cloned()).unwrap_or_default().into_iter().find_map(|w| {
-            let n = w["name"].as_str()?.to_owned();
-            let ours = Some(&n) == had.as_ref() || n.split_once('.').is_some_and(|(_, rest)| rest == name);
-            (ours && w["state"] == json!("idle") && w["cwd"].as_str() == t.dir.to_str()).then_some(n)
-        });
-        if let Some(n) = live {
-            return Ok(n);
-        }
+        let from = Instant::now();
         let set = &self.plan.settings;
         let (kind, tier, role) = match t.role {
             Role::Worker => (&set.worker_kind, &set.worker_tier, "worker"),
             Role::Checker => (&set.checker_kind, &set.checker_tier, "checker"),
         };
-        let spawned = self.call(
-            "spawn",
-            json!({
-                "as": "human", "kind": kind, "tier": tier, "cwd": t.dir, "name": name,
-                "permissions": "auto", "mcp": "config", "interactive": false,
-                "night": { "id": self.plan.id, "item": t.item, "role": role, "limit": set.workers + set.checkers + 4 },
-                "jail": t.jail, "env": t.env,
-            }),
-            stop,
-        )?;
-        let n = spawned["name"].as_str().ok_or("spawn gave no name")?.to_owned();
-        self.seats.lock().unwrap_or_else(|p| p.into_inner()).insert(t.seat.clone(), n.clone());
-        Ok(n)
+        loop {
+            let all = self.agents(&self.call("status", json!({}), stop)?);
+            if let Some(a) = all.iter().find(|a| a.seat == t.seat && a.free && a.cwd == t.dir) {
+                return Ok(a.name.clone());
+            }
+            // At something this engine never heard of, in the very directory: it goes first.
+            if all.iter().any(|a| a.seat == t.seat) {
+                self.sweep(|a| a.seat == t.seat, stop)?;
+            }
+            let spawned = self.once(
+                "spawn",
+                json!({
+                    "as": "human", "kind": kind, "tier": tier, "cwd": t.dir, "name": format!("night-{}-{}", self.plan.id, t.seat),
+                    "permissions": "auto", "mcp": "config", "interactive": false,
+                    "night": { "id": self.plan.id, "item": t.item, "role": role, "limit": set.workers + set.checkers + 4 },
+                    "jail": t.jail, "env": t.env,
+                }),
+            );
+            let full = match spawned {
+                Ok(v) => return Ok(v["name"].as_str().ok_or("spawn gave no name")?.to_owned()),
+                Err(ClientError::Rpc(e)) if e.reason() == Some("night_limit") => e.to_string(),
+                Err(ClientError::Rpc(e)) => return Err(e.to_string()),
+                // It may have started one all the same: look again.
+                Err(e) => e.to_string(),
+            };
+            if stop.is_set() || from.elapsed() > GONE {
+                return Err(full);
+            }
+            // Agents kept in case their items come back take places too: one of them goes.
+            if !all.iter().any(|a| a.ending) {
+                let at_work = self.at_work().clone();
+                if let Some(a) = all.iter().find(|a| a.free && !at_work.contains(&a.seat)) {
+                    self.dismiss(a);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     /// Wait for a task to end. `None`: the stop was set.
@@ -127,6 +226,7 @@ impl Fleet {
             _ => match (limit(&text, OffsetDateTime::now_utc().to_offset(self.zone)), not_done(&text)) {
                 (Some(resets), _) => Outcome::Limit(resets),
                 (None, Some(why)) => Outcome::NotDone(why),
+                (None, None) if text.is_empty() => Outcome::Broken(format!("its turn was {}", task["state"].as_str().unwrap_or("lost"))),
                 (None, None) => Outcome::Broken(text.chars().take(500).collect()),
             },
         };
@@ -134,44 +234,55 @@ impl Fleet {
     }
 
     fn try_turn(&self, t: &Turn<'_>, stop: &Stop) -> Result<TurnEnd, String> {
-        let stopped = TurnEnd { outcome: Outcome::Stopped, text: String::new(), usage: Usage::default() };
-        if let Some((_, task)) = &t.resume {
-            match self.wait(task, stop) {
-                Ok(None) => return Ok(stopped),
-                // Ended by the restart itself: begun again below, over what it left.
-                Ok(Some(v)) if v["result"].as_str().is_some_and(|r| r.contains("restarted")) => {}
+        let mut under_way = t.resume.as_ref().map(|(_, task)| task.clone());
+        let mut lost = 0;
+        loop {
+            let ended = match under_way.take() {
+                // A task fleetosd no longer knows is begun again.
+                Some(task) => self.wait(&task, stop).or_else(|e| if stop.is_set() { Ok(None) } else { Err(e) }),
+                None => {
+                    let worker = self.worker(t, stop)?;
+                    let sent = self.once("dispatch", json!({ "as": "human", "worker": worker, "prompt": t.prompt, "wall_s": t.wall_s, "max_steps_without_change": 0 }));
+                    match sent {
+                        Ok(v) => {
+                            let task = v["task"].as_str().ok_or("dispatch gave no task")?.to_owned();
+                            (t.begun)(&worker, &task);
+                            self.wait(&task, stop)
+                        }
+                        // Gone since it was looked up, or fleetosd is: it may have the task or not.
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            };
+            match ended {
+                Ok(None) => return Ok(TurnEnd { outcome: Outcome::Stopped, text: String::new(), usage: Usage::default() }),
+                // Ended by the restart itself: begun again, over what it left.
+                Ok(Some(v)) if v["state"] == json!("failed") && v["result"] == json!("fleetosd restarted") => {}
                 Ok(Some(v)) => return Ok(self.end_of(&v)),
-                Err(_) => {}
+                Err(why) if stop.is_set() || lost >= LOST => return Err(why),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
             }
+            lost += 1;
         }
-        let worker = self.worker(t, stop)?;
-        let sent = self.call("dispatch", json!({ "as": "human", "worker": worker, "prompt": t.prompt, "wall_s": t.wall_s, "max_steps_without_change": 0 }), stop)?;
-        let task = sent["task"].as_str().or_else(|| sent["id"].as_str()).ok_or("dispatch gave no task")?.to_owned();
-        (t.begun)(&worker, &task);
-        Ok(match self.wait(&task, stop)? {
-            Some(v) => self.end_of(&v),
-            None => stopped,
-        })
     }
 }
 
 impl Crew for Fleet {
     fn turn(&self, t: &Turn<'_>, stop: &Stop) -> TurnEnd {
-        self.try_turn(t, stop).unwrap_or_else(|why| {
+        self.at_work().insert(t.seat.clone());
+        let end = self.try_turn(t, stop);
+        self.at_work().remove(&t.seat);
+        end.unwrap_or_else(|why| {
             let outcome = if stop.is_set() { Outcome::Stopped } else { Outcome::Broken(why) };
             TurnEnd { outcome, text: String::new(), usage: Usage::default() }
         })
     }
 
+    /// Asked for once: one that fleetosd could not be told of now makes room when it has to, and
+    /// goes with the night.
     fn release(&self, seat: &str) {
-        let had = self.seats.lock().unwrap_or_else(|p| p.into_inner()).remove(seat);
-        // After a restart the seat is known by its name only.
-        let set = &self.plan.settings;
-        let kind = if seat.starts_with('w') { &set.worker_kind } else { &set.checker_kind };
-        let names = had.map_or_else(|| vec![format!("{kind}.night-{}-{seat}", self.plan.id)], |n| vec![n]);
-        for worker in names {
-            let _ = self.rt.block_on(self.client.call("kill", json!({ "as": "human", "worker": worker })));
-        }
+        let Ok(status) = self.once("status", json!({})) else { return };
+        self.agents(&status).iter().filter(|a| a.seat == seat).for_each(|a| self.dismiss(a));
     }
 }
 
