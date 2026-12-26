@@ -313,6 +313,8 @@ impl Daemon {
                     effort: model.effort.clone(),
                     resume: job.resume.clone(),
                     bypass: false,
+                    env: Vec::new(),
+                    jail: None,
                     mcp: Some(fleetos_workers::Mcp {
                         exe: self.exe.clone(),
                         env: vec![

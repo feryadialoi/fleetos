@@ -689,6 +689,7 @@ version = "0.1.15"
 dependencies = [
  "fleetos-adapters",
  "fleetos-mesh",
+ "fleetos-night",
  "fleetos-proto",
  "fleetos-rex-api",
  "fleetos-store",

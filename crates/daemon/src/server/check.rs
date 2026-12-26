@@ -29,7 +29,8 @@ impl Drop for Group {
     }
 }
 
-/// Run `sh -c command` in `cwd` as the worker `worker`, whose code it may well run. Dropping the future stops the check. The output goes to the
+/// Run `sh -c command` in `cwd` as the worker `worker`, whose code it may well run, in that
+/// worker's `jail` if it has one. Dropping the future stops the check. The output goes to the
 /// scratch file `log` rather than a pipe, so a process left in the background cannot hold the
 /// check open.
 pub(super) async fn run(
@@ -38,9 +39,10 @@ pub(super) async fn run(
     cwd: &str,
     limit: Duration,
     log: &Path,
+    jail: Option<&fleetos_workers::Jailed>,
     delegated: &super::identity::Delegated,
 ) -> Report {
-    match start_and_wait(worker, command, cwd, limit, log, delegated).await {
+    match start_and_wait(worker, command, cwd, limit, log, jail, delegated).await {
         Ok(report) => report,
         Err(e) => Report {
             passed: false,
@@ -56,15 +58,17 @@ async fn start_and_wait(
     cwd: &str,
     limit: Duration,
     log: &Path,
+    jail: Option<&fleetos_workers::Jailed>,
     delegated: &super::identity::Delegated,
 ) -> std::io::Result<Report> {
     let write = File::options().create(true).append(true).open(log)?;
     let mut read = File::open(log)?;
     // Both handles stay usable, and nothing is left behind however the check ends.
     std::fs::remove_file(log)?;
-    let mut child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let argv = vec!["-c".to_owned(), command.to_owned()];
+    let (program, argv) = fleetos_workers::Jailed::command(jail, "sh", argv);
+    let mut child = tokio::process::Command::new(program)
+        .args(argv)
         .current_dir(cwd)
         .env("PWD", cwd)
         // As in the worker process: the `fleetos` CLI acts as the worker, and `fleetos hook`
@@ -124,7 +128,7 @@ mod tests {
         let cwd = dir.path().display().to_string();
         let log = dir.path().join("log");
         let limit = Duration::from_secs(limit_s);
-        let report = run("claude.p.w1", command, &cwd, limit, &log, &Default::default()).await;
+        let report = run("claude.p.w1", command, &cwd, limit, &log, None, &Default::default()).await;
         assert!(!log.exists(), "the scratch file is gone");
         (report, dir)
     }
@@ -190,6 +194,7 @@ mod tests {
             &cwd,
             Duration::from_secs(60),
             &log,
+            None,
             &delegated,
         );
         let _ = tokio::time::timeout(Duration::from_millis(500), running).await;

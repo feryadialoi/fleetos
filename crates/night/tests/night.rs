@@ -202,6 +202,26 @@ fn a_change_that_does_not_do_what_was_asked_goes_back_and_lands_once_it_does() {
     assert!(!back.contains("lib.sh") && !back.contains("probe_1"), "the probe leaked: {back}");
 }
 
+// spec: night-shift.AC-013
+#[test]
+fn a_raised_test_limit_goes_back_and_the_line_keeps_the_old_one() {
+    let set = repo();
+    let limit = "#[test]\nfn small() {\n    let size = size();\n    assert!(size <= NNNN);\n}\n";
+    std::fs::create_dir_all(set.repo.join("tests")).expect("mkdir");
+    std::fs::write(set.repo.join("tests/size.rs"), limit.replace("NNNN", "9800")).expect("write");
+    sh(&set.repo, "git add -A; git commit -qm limit");
+    begin(&set, items(1), settings());
+    let work: Box<Work> = Box::new(move |dir, nth, _| {
+        std::fs::write(dir.join("tests/size.rs"), limit.replace("NNNN", if nth == 1 { "9900" } else { "9800" })).expect("write");
+        adds(1)(dir, nth, "")
+    });
+    let crew = crew(vec![(1, work)], vec![]);
+    let s = go_on(&set, &crew, Arc::default());
+    assert_eq!(landed(&s), [1]);
+    assert!(s.items[&1].sent_back.iter().any(|(stage, why)| stage == "tests" && why.contains("9900")), "{:?}", s.items[&1].sent_back);
+    assert!(sh(&set.repo, "git show night/n1:tests/size.rs").contains("9800"));
+}
+
 // spec: night-shift.AC-011
 #[test]
 fn a_block_whose_probe_passes_blocks_nothing_and_is_reported() {

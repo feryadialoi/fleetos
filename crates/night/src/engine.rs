@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::{self, Bench, Question, Seen, Verdict};
 use crate::crew::{Crew, Outcome, Stop, Turn, TurnEnd};
-use crate::gates::{self, EditKind, Lost, LostKind};
+use crate::gates::{self, Lost, LostKind};
 use crate::git::{Merged, git, holds as git_holds, merge_base, take};
 use crate::jail::Jail;
 use crate::journal::{Journal, now_ms};
@@ -703,9 +703,12 @@ HOW
 
         // What needs no judgement first.
         let edits = gates::test_edits(&line, &tip, &candidate)?;
+        // A limit raised to get through is refused outright. An assertion that went may belong to a
+        // behaviour the item changes: that one is asked of the checker, with the other edits.
+        let text = &self.item(item).text;
         let loosened: Vec<String> = edits
             .iter()
-            .filter(|e| e.kind == EditKind::Loosened)
+            .filter(|e| check::raised_limit(e, text))
             .map(|e| format!("- {} in {}\n  was: {}\n  now: {}", e.test.as_deref().unwrap_or("a shared limit"), e.file, e.before.join(" / "), e.after.join(" / ")))
             .collect();
         if !loosened.is_empty() {
@@ -718,14 +721,17 @@ HOW
         }
         let mut kept = self.kept(item);
         let mut lost: Vec<Lost> = Vec::new();
-        for s in &kept.steps {
-            for l in gates::merge_loss(&line, &s.base, &s.ours, &s.theirs, &candidate)? {
+        // This merge too: one without a conflict loses features as well.
+        let here = (g::merge_base(&line, &tip, &commit)?, tip.clone(), commit.clone());
+        let steps = kept.steps.iter().map(|s| (s.base.clone(), s.ours.clone(), s.theirs.clone()));
+        for (base, ours, theirs) in steps.chain([here]) {
+            for l in gates::merge_loss(&line, &base, &ours, &theirs, &candidate)? {
                 if l.what != LostKind::Line && !lost.contains(&l) {
                     lost.push(l);
                 }
             }
         }
-        let protected = gates::protected(&line, &tip, &candidate, &self.item(item).text)?;
+        let protected = gates::protected(&line, &tip, &candidate, text)?;
         let mut asks = check::questions(&edits, &lost, &protected);
         asks.retain(|q| !kept.accepted.contains_key(&q.text));
 

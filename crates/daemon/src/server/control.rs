@@ -8,11 +8,12 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
 use fleetos_proto::{BudgetWindow, Limits, Permissions};
-use fleetos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
+use fleetos_workers::{Command, Event, Jailed, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
+use super::night::{Door, Night, Shift};
 use super::*;
 
 /// What a worker is told when it asks for approval and no turn of a task is running.
@@ -26,7 +27,7 @@ const UNATTENDED: &str = "Unattended scheduled run";
 const CHECK_TIMEOUT_S: u64 = 600;
 
 pub(super) struct WorkerSlot {
-    info: WorkerInfo,
+    pub(super) info: WorkerInfo,
     commands: mpsc::UnboundedSender<Command>,
     kill: Option<oneshot::Sender<()>>,
     ready: bool,
@@ -64,6 +65,12 @@ pub(super) struct WorkerSlot {
     pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
     /// Its process, which leads its own process group: what runs under it acts as it.
     pub(super) pid: Option<u32>,
+    /// Its night, jail and environment, when it was spawned with them.
+    pub(super) shift: Shift,
+    /// The jail as its process was started in it, for the done check of its tasks.
+    jailed: Option<Jailed>,
+    /// Its own socket, while its process is up.
+    door: Option<Door>,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -73,9 +80,16 @@ pub(super) struct Workers {
     slots: HashMap<String, WorkerSlot>,
     /// Names no new worker may have, whatever the slots say: a spawn's, from when it is chosen
     /// until its worker has a slot, and an exiting worker's, until its end is recorded (its
-    /// stored row and its supervisor are found by name). A spawn's holds the lineage of the
-    /// worker to come, which the limits count; an exiting worker's holds none.
-    reserved: HashMap<String, Option<Vec<String>>>,
+    /// stored row and its supervisor are found by name). A spawn's holds what the limits
+    /// must know of the worker to come; an exiting worker's holds none.
+    reserved: HashMap<String, Option<Coming>>,
+}
+
+/// A worker being spawned.
+struct Coming {
+    lineage: Vec<String>,
+    /// The night it is for.
+    night: Option<String>,
 }
 
 impl Workers {
@@ -87,6 +101,7 @@ impl Workers {
         name: &str,
         lineage: &[String],
         limits: &Limits,
+        night: Option<&Night>,
     ) -> Result<bool, RpcError> {
         if self.orphaned(lineage) {
             let supervisor = lineage.last().map_or("", String::as_str);
@@ -95,7 +110,10 @@ impl Workers {
                 format!("{supervisor} or a worker above it is stopping or has exited"),
             ));
         }
-        self.check_limits(lineage, limits)?;
+        match night {
+            Some(night) => self.check_night_limit(night)?,
+            None => self.check_limits(lineage, limits)?,
+        }
         let held = self
             .slots
             .get(name)
@@ -103,7 +121,11 @@ impl Workers {
         if held || self.reserved.contains_key(name) {
             return Ok(false);
         }
-        self.reserved.insert(name.to_owned(), Some(lineage.to_vec()));
+        let coming = Coming {
+            lineage: lineage.to_vec(),
+            night: night.map(|n| n.id.clone()),
+        };
+        self.reserved.insert(name.to_owned(), Some(coming));
         Ok(true)
     }
 
@@ -120,14 +142,15 @@ impl Workers {
     /// paired host is, is the root.
     fn lineage_under(&self, supervisor: &str) -> Vec<String> {
         let pending = self.reserved.get(supervisor).and_then(Option::as_ref);
-        let above = pending.or_else(|| self.slots.get(supervisor).map(|w| &w.lineage));
+        let above = pending.map(|c| &c.lineage).or_else(|| self.slots.get(supervisor).map(|w| &w.lineage));
         let mut lineage = above.cloned().unwrap_or_default();
         lineage.push(supervisor.to_owned());
         lineage
     }
 
     /// DESIGN.md section 10: depth, then the live workers of the supervisor, then of the
-    /// machine. A spawn under way counts as the worker it will be.
+    /// machine. A spawn under way counts as the worker it will be. A night's workers do not
+    /// count: how many those are was the owner's choice.
     fn check_limits(&self, lineage: &[String], limits: &Limits) -> Result<(), RpcError> {
         let supervisor = lineage.last().map_or("", String::as_str);
         let depth = lineage.len();
@@ -142,11 +165,14 @@ impl Workers {
                 ),
             ));
         }
-        let live = self.slots.values().filter(|w| w.info.state != "exited");
-        let pending = self.reserved.values().flatten();
+        let live = self
+            .slots
+            .values()
+            .filter(|w| w.info.state != "exited" && w.shift.night.is_none());
+        let pending = self.reserved.values().flatten().filter(|c| c.night.is_none());
         let supervisors: Vec<&str> = live
             .map(|w| w.info.supervisor.as_str())
-            .chain(pending.filter_map(|l| l.last().map(String::as_str)))
+            .chain(pending.filter_map(|c| c.lineage.last().map(String::as_str)))
             .collect();
         let own = supervisors.iter().filter(|s| **s == supervisor).count();
         if own >= usize::from(limits.max_workers_per_supervisor) {
@@ -170,6 +196,25 @@ impl Workers {
                     supervisors.len(),
                     limits.max_workers
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bound the night's own settings give it (specs/night-shift.md R-002).
+    fn check_night_limit(&self, night: &Night) -> Result<(), RpcError> {
+        let Some(limit) = night.limit else {
+            return Ok(());
+        };
+        let live = self.slots.values().filter(|w| w.info.state != "exited");
+        let live = live.filter_map(|w| w.shift.night.as_ref()).filter(|n| n.id == night.id);
+        let pending = self.reserved.values().flatten();
+        let pending = pending.filter(|c| c.night.as_ref() == Some(&night.id));
+        let count = live.count() + pending.count();
+        if count >= limit {
+            return Err(refused(
+                "night_limit",
+                format!("night {} has {count} live workers, and its limit is {limit}", night.id),
             ));
         }
         Ok(())
@@ -270,9 +315,27 @@ pub(super) struct WorkerInfo {
     /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     terminal: bool,
+    /// The night it works for (specs/night-shift.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    night: Option<Night>,
 }
 
 impl WorkerInfo {
+    /// The endpoint it would have, live for nobody.
+    pub(super) fn dormant_endpoint(&self, now: OffsetDateTime) -> fleetos_store::Endpoint {
+        fleetos_store::Endpoint {
+            name: self.name.clone(),
+            kind: self.kind,
+            project: self.project.clone(),
+            session: None,
+            cwd: Some(self.cwd.clone()),
+            model: self.model.clone(),
+            live: false,
+            registered_at: now,
+            last_seen: now,
+        }
+    }
+
     /// The model as an event keeps it, empty for none.
     fn stamp(&self) -> String {
         self.model.clone().unwrap_or_default()
@@ -463,6 +526,14 @@ pub(super) struct SpawnParams {
     /// included, instead of only `[workers] mcp` (DESIGN.md section 16.32).
     #[serde(default)]
     mcp: Option<String>,
+    /// It works for a night, in this jail and with this extra environment
+    /// (specs/night-shift.md). Only the human's own processes may give any of these.
+    #[serde(default)]
+    night: Option<Night>,
+    #[serde(default)]
+    jail: Option<fleetos_night::jail::Jail>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
 }
 
 /// The longest name a spawn may give, in words.
@@ -1262,6 +1333,10 @@ impl Daemon {
     /// `[notify]` command, for a task with `human` approvals or a human supervisor. The caller
     /// wakes the waiters.
     fn report(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: &Value) {
+        // A night tells its owner in the morning, not at every turn of a hundred workers.
+        if self.is_night(worker) {
+            return;
+        }
         let Some(text) = mail_text(task, worker, kind, data) else {
             return;
         };
@@ -1536,8 +1611,13 @@ impl Daemon {
                 p.kind
             )));
         }
-        // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md).
+        self.not_jailed(&supervisor, "supervise workers")?;
+        let shift = Shift { night: p.night, jail: p.jail, env: p.env };
+        shift.check(&p.caller, &supervisor, p.worktree)?;
+        // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md). A
+        // night's is lean: a hundred of each server, some of which reach other people.
         let mcp_all = match p.mcp.as_deref() {
+            None | Some("") if shift.night.is_some() => false,
             None | Some("") | Some("all") => true,
             Some("config") => false,
             Some(other) => {
@@ -1592,7 +1672,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all, shift)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
@@ -1658,11 +1738,22 @@ impl Daemon {
         named: Option<String>,
         terminal: Option<bool>,
         mcp_all: bool,
+        shift: Shift,
     ) -> Result<WorkerInfo, RpcError> {
+        let mut night = shift.night.clone();
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
-            Under::Lineage(lineage) => lineage,
+            Under::Lineage(lineage) => {
+                // The one it takes over from still counts, and is about to go.
+                if let Some(limit) = night.as_mut().and_then(|n| n.limit.as_mut()) {
+                    *limit += 1;
+                }
+                lineage
+            }
         };
+        // Nobody watches it, so nobody needs its terminal.
+        let terminal = terminal.or(night.as_ref().map(|_| false));
+        let (night_row, jail_row) = shift.stored()?;
         let supervisor = lineage.last().cloned().unwrap_or_default();
         // The store is not read under the workers lock. A spawn uses no tokens, so spawns
         // side by side cannot pass the budget between them.
@@ -1680,7 +1771,7 @@ impl Daemon {
                 (Some(part), n) => format!("{kind}.{part}-{n}"),
                 (None, n) => format!("{kind}.{project}.w{n}"),
             };
-            if self.reserve_name(&name, &lineage, root.as_deref())? {
+            if self.reserve_name(&name, &lineage, root.as_deref(), night.as_ref())? {
                 break name;
             }
         };
@@ -1695,6 +1786,9 @@ impl Daemon {
             hold: mode.hold,
             terminal,
             mcp_all,
+            night: night_row,
+            jail: jail_row,
+            env: shift.env,
             supervisor,
             lineage,
             session: None,
@@ -1715,9 +1809,10 @@ impl Daemon {
         name: &str,
         lineage: &[String],
         root: Option<&str>,
+        night: Option<&Night>,
     ) -> Result<bool, RpcError> {
         let limits = self.live.get().limits;
-        if !self.workers().reserve(name, lineage, &limits)? {
+        if !self.workers().reserve(name, lineage, &limits, night)? {
             return Ok(false);
         }
         // git runs outside the workers lock; the reservation keeps the name meanwhile.
@@ -1974,8 +2069,11 @@ impl Daemon {
         resume: Option<String>,
         choice: ModelChoice,
     ) -> Result<WorkerInfo, RpcError> {
+        let shift = Shift::of(row)?;
         // agy and opencode take MCP servers per ACP session; pi needs fleetos in its own config.
+        // A night's worker may call none of the tools.
         let attach = self.cfg.wake.attach_mcp
+            && shift.night.is_none()
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
         let var = |name: &str| std::env::var_os(name);
         let env = user_mcp::Env { var: &var };
@@ -1993,12 +2091,27 @@ impl Daemon {
             )
         }
         .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
+        let program = self.cfg.program(row.kind);
+        let mut env = shift.env.clone();
+        let (jailed, door) = match &shift.jail {
+            Some(jail) => {
+                let door = self
+                    .open_door(&row.name)
+                    .map_err(|e| RpcError::internal(format!("a socket for {}: {e}", row.name)))?;
+                let path = std::path::absolute(&door.path).unwrap_or(door.path.clone());
+                env.push(("FLEETOS_SOCKET".into(), path.display().to_string()));
+                (Some(self.jailed(jail, path, &program, &user_mcp)?), Some(door))
+            }
+            None => (None, None),
+        };
         let spec = Spec {
+            env,
+            jail: jailed.clone(),
             mcp_all: row.mcp_all,
             user_mcp,
             name: row.name.clone(),
             kind: row.kind,
-            program: self.cfg.program(row.kind),
+            program,
             cwd: row.cwd.clone().into(),
             model: row.model.clone(),
             effort: row.effort.clone(),
@@ -2053,6 +2166,7 @@ impl Daemon {
             started_at: row.started_at,
             killed: false,
             terminal: handle.terminal.is_some(),
+            night: shift.night.clone(),
         };
         let mut workers = self.workers();
         // From here the slot holds the name. Released in the same locked step, and before
@@ -2081,6 +2195,9 @@ impl Daemon {
                 background_waits: 0,
                 terminal: handle.terminal,
                 pid: handle.pgid,
+                shift,
+                jailed,
+                door,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -2107,6 +2224,43 @@ impl Daemon {
             d.activity_ended();
         });
         Ok(info)
+    }
+
+    /// `jail` with what fleetosd itself must show the worker: its program, its own socket `door`
+    /// and its MCP config, which `$FLEETOS_HOME` or `/tmp` being hidden would else take away.
+    fn jailed(
+        &self,
+        jail: &fleetos_night::jail::Jail,
+        door: PathBuf,
+        program: &str,
+        user_mcp: &fleetos_workers::UserMcp,
+    ) -> Result<Jailed, RpcError> {
+        let mut jail = jail.clone();
+        // Whatever the jail says, the daemon's own socket is not in it.
+        let home = std::path::absolute(&self.home).unwrap_or_else(|_| self.home.clone());
+        let socket = Paths::new(&home).socket();
+        if [&jail.write, &jail.keep].iter().any(|l| l.contains(&home) || l.contains(&socket)) {
+            return Err(RpcError::invalid_params(
+                "a jail may show neither $FLEETOS_HOME nor fleetosd's socket",
+            ));
+        }
+        if !jail.hide.contains(&home) {
+            jail.hide.push(home);
+        }
+        let own = [Some(self.exe.clone()), Some(door), user_mcp.config.clone()];
+        // A program without a path is found on PATH, and so in no hidden place.
+        let program = Some(PathBuf::from(program)).filter(|p| p.is_absolute());
+        for path in own.into_iter().chain([program]).flatten() {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if ![&jail.write, &jail.keep, &jail.hide].iter().any(|l| l.contains(&path)) {
+                jail.keep.push(path);
+            }
+        }
+        jail.write.extend(user_mcp.agent_dir.clone());
+        Ok(Jailed {
+            exe: self.exe.clone(),
+            spec: serde_json::to_string(&jail).map_err(|e| RpcError::internal(e.to_string()))?,
+        })
     }
 
     fn on_worker_event(self: Arc<Self>, name: &str, ev: Event) {
@@ -2250,6 +2404,26 @@ impl Daemon {
                         }
                         Verdict::Ask(why) => held = why,
                     }
+                }
+                // Nor has a night (specs/night-shift.md R-005).
+                if self.is_night(name) {
+                    if let Some(w) = self.workers().get(name) {
+                        let why = held.as_deref().map(|h| format!(" ({h})")).unwrap_or_default();
+                        let _ = w.commands.send(Command::Answer {
+                            request,
+                            allow: false,
+                            note: Some(format!(
+                                "Night shift: nobody can approve {tool} {detail}{why}. Do without it; if the item cannot be done without it, end your turn and say so."
+                            )),
+                        });
+                    }
+                    self.event(
+                        Some(task),
+                        name,
+                        "approval_blocked",
+                        json!({ "tool": tool, "detail": detail, "held_by_policy": held, "policy": policy_name.as_str() }),
+                    );
+                    return;
                 }
                 // A scheduled run has nobody to answer: deny now rather than wait, so the run
                 // ends and later due times are not skipped behind it (DESIGN.md section 16.30).
@@ -2425,6 +2599,7 @@ impl Daemon {
         };
         reserved.insert(name.to_owned(), None);
         w.info.state = "exited";
+        w.door = None;
         w.ready = false;
         w.approvals.clear();
         w.walls.clear();
@@ -2535,7 +2710,7 @@ impl Daemon {
         usage: Option<Usage>,
     ) {
         let (cancel, cancelled) = oneshot::channel();
-        let (cwd, limit) = {
+        let (cwd, limit, jail) = {
             let mut workers = self.workers();
             let Some(w) = workers.get_mut(name) else {
                 return;
@@ -2544,7 +2719,7 @@ impl Daemon {
             w.approvals.clear();
             w.check = Some(cancel);
             let limit = w.current_wall.unwrap_or(CHECK_TIMEOUT_S);
-            (w.info.cwd.clone(), Duration::from_secs(limit))
+            (w.info.cwd.clone(), Duration::from_secs(limit), w.jailed.clone())
         };
         let _ = self
             .store()
@@ -2555,7 +2730,7 @@ impl Daemon {
         let log = self.home.join(format!("check-{task}.log"));
         tokio::spawn(async move {
             let report = tokio::select! {
-                report = check::run(&worker, &command, &cwd, limit, &log, &d.delegated) => Some(report),
+                report = check::run(&worker, &command, &cwd, limit, &log, jail.as_ref(), &d.delegated) => Some(report),
                 signal = cancelled => match signal {
                     Ok(()) => None,
                     // The worker exited, which has already failed the task.
@@ -2636,7 +2811,7 @@ impl Daemon {
     /// under its supervisor, so the next task starts a new session there. Returns the new
     /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
     fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
-        let (kind, cwd, choice, lineage, mode, terminal, mcp_all) = {
+        let (kind, cwd, choice, lineage, mode, terminal, mcp_all, shift) = {
             let workers = self.workers();
             let w = workers
                 .get(old)
@@ -2662,6 +2837,7 @@ impl Daemon {
                 w.info.mode(),
                 w.info.terminal,
                 w.mcp_all,
+                w.shift.clone(),
             )
         };
         // A fresh session runs as the old one did: in a terminal or headless.
@@ -2676,6 +2852,7 @@ impl Daemon {
             None,
             Some(terminal),
             mcp_all,
+            shift,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -3097,9 +3274,11 @@ impl Daemon {
         };
         let (root, cwd, branch) = root;
         self.check_budget(&root)?;
+        // No git of fleetosd's runs in a night worker's clone, whose git config is the worker's.
+        let own_clone = self.is_night(&p.worker);
         let owner = fleetos_store::Owner {
-            repo: git_remote_url(&cwd),
-            branch: branch.or_else(|| git_branch(&cwd)),
+            repo: (!own_clone).then(|| git_remote_url(&cwd)).flatten(),
+            branch: branch.or_else(|| (!own_clone).then(|| git_branch(&cwd)).flatten()),
             pr: p
                 .pr
                 .as_deref()
@@ -3590,6 +3769,8 @@ impl Daemon {
         if p.to != HUMAN {
             self.check_local_caller(&p.to)?;
         }
+        self.not_jailed(&p.worker, "be moved")?;
+        self.not_jailed(&p.to, "supervise workers")?;
         let limits = self.live.get().limits;
         // Everything checked and changed in one step under the lock.
         let (old, moved, root, approvals) = {
@@ -3734,6 +3915,8 @@ impl Daemon {
                 ),
             ));
         }
+        self.not_jailed(&old.worker, "hand its task over")?;
+        self.not_jailed(&p.to, "take over a task")?;
         if self.store().has_successor(old.id).map_err(store_err)? {
             return Err(RpcError::app(
                 "handover_pending",
@@ -3765,7 +3948,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all, Shift::default())?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -4293,6 +4476,7 @@ pub(super) mod tests {
             None,
             None,
             false,
+            Shift::default(),
         )
             .map(|w| w.name)
     }
@@ -4331,6 +4515,7 @@ pub(super) mod tests {
                 started_at: OffsetDateTime::now_utc(),
                 killed: false,
                 terminal: false,
+                night: None,
             },
             commands: mpsc::unbounded_channel().0,
             kill: None,
@@ -4351,6 +4536,9 @@ pub(super) mod tests {
             background_waits: 0,
             terminal: None,
             pid: None,
+            shift: Shift::default(),
+            jailed: None,
+            door: None,
         }
     }
 
@@ -4783,6 +4971,9 @@ pub(super) mod tests {
             hold: true,
             terminal: None,
             mcp_all: false,
+            night: None,
+            jail: None,
+            env: Vec::new(),
             supervisor: supervisor.into(),
             lineage: lineage.iter().map(|s| s.to_string()).collect(),
             session: None,
