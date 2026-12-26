@@ -637,6 +637,7 @@ dependencies = [
  "fleetos-adapters",
  "fleetos-daemon",
  "fleetos-mcp",
+ "fleetos-night",
  "fleetos-proto",
  "fleetos-rex-api",
  "fleetos-store",

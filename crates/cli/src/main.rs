@@ -5,6 +5,7 @@ mod bench;
 mod events;
 mod hook;
 mod models;
+mod night;
 mod run;
 // Used by build.rs; here so its tests run.
 #[cfg(test)]
@@ -462,6 +463,12 @@ enum Cmd {
         /// The new supervisor.
         #[arg(long)]
         to: String,
+    },
+    /// Hand over a backlog in the evening; by morning it is merged, tested and proven.
+    #[command(display_order = 13)]
+    Night {
+        #[command(subcommand)]
+        cmd: night::NightCmd,
     },
     /// Work on a timetable: each schedule says what it runs, how, when and why, and keeps
     /// every run, missed ones too.
@@ -989,6 +996,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                 .call("kill", json!({ "as": caller(), "worker": worker }))
                 .await,
         ),
+        Cmd::Night { cmd } => night::run(paths, cmd, zone).await,
         Cmd::Schedule { cmd } => schedule::run(paths, caller(), cmd, zone).await,
         Cmd::Schedules { runs, json } => {
             let cmd = schedule::ScheduleCmd::List { runs, json };

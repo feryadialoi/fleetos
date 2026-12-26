@@ -850,10 +850,10 @@ HOW
                 continue;
             }
             for (_, claim, why) in &void {
-                notes.push(format!("The checker claimed this but its probe did not show it: {claim} ({})", short(why).lines().next().unwrap_or("")));
+                notes.push(format!("{}{claim} ({})", crate::report::DID_NOT_HOLD, short(why).lines().next().unwrap_or("")));
             }
             if v.verdict == "block" && against.is_empty() {
-                notes.push(format!("The checker would have blocked it, but nothing it tried failed when run: {}", v.summary));
+                notes.push(format!("{}the checker would have blocked it, but nothing it tried failed when run: {}", crate::report::DID_NOT_HOLD, v.summary));
             }
             break (v, runs, against, notes);
         };
