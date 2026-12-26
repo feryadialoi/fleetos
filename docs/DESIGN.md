@@ -2065,3 +2065,23 @@ substitution, `eval` or `sh -c`), program word exactly `gh`, literal `run view` 
 worker's directory, and not piped into a shell, `eval`, `xargs` or a bare interpreter. One other
 `gh` command in the line holds all of it. `policy::held_in` takes the worker's directory for the
 redirection check. Limit: a wrapper (`timeout 600 gh run watch`) still asks.
+
+### 16.40 A restart keeps PATH and TZ, and only it starts the new daemon (built 2026-12-27)
+
+On 2026-12-26, while v0.1.38 was installed, an attached Rex pane that was reconnecting started
+the new daemon before `fleetos update` could, with the pane's short `PATH`: the daemon and its 8
+resumed workers lost node, gh, memoryos and planos. The daemon also takes `TZ` from whoever
+starts it, so `TZ=UTC` moved every schedule. specs/restart-environment.md:
+
+- `restart.lock` (mode 0600) is held exclusively by `restart_manual` from before it stops the old
+  daemon until the new one answers. `ensure_running` (attach, MCP, hooks, consoles, spawn,
+  schedule) waits on a shared lock when it finds no daemon, a blocked `flock` woken by the
+  release, up to `[daemon] restart_wait_s` (60). A restarter that dies releases the lock at
+  once. A second restart fails with "another restart is running". `restart_systemd` is unchanged.
+- Each daemon writes `fleetosd.env` (mode 0600: `pid`, `path`, `tz`, nothing else) at start. A
+  restart reads it before stopping the daemon, only when its pid is the one it stops, and starts
+  the new daemon with that `PATH` and `TZ`, a `TZ` not set included. With no usable record (an
+  older daemon) it uses its own, as before.
+- An autostart (no previous daemon) keeps the starter's `TZ`, and its `PATH` gets the entries of
+  `$SHELL -l -c` it lacks appended (3 second bound, killed with its process group, the starter's
+  `PATH` as it is on any failure). Limit: a `PATH` set only in `.zshrc` is not found.
