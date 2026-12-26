@@ -101,18 +101,20 @@ fn claude_slug(dir: &Path) -> Result<String> {
     Ok(slug)
 }
 
-/// A directory of the user's, elsewhere when `var` says so.
-fn moved(var: &str, usual: PathBuf) -> PathBuf {
-    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(usual)
+/// A directory of `user`'s, elsewhere when `var` of this very user's environment says so.
+fn moved(var: &str, user: &Path, usual: &str) -> PathBuf {
+    let own = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == user);
+    let at = std::env::var_os(var).filter(|_| own).map(PathBuf::from);
+    at.filter(|p| p.is_absolute()).unwrap_or_else(|| user.join(usual))
 }
 
 /// Where `kind` keeps its state, and what in there it obeys or runs.
 fn state_of(kind: &str, user: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let below = |dir: &Path, names: &[&str]| names.iter().map(|n| dir.join(n)).collect();
     Ok(match kind {
-        "claude" => (vec![moved("CLAUDE_CONFIG_DIR", user.join(".claude"))], Vec::new()),
+        "claude" => (vec![moved("CLAUDE_CONFIG_DIR", user, ".claude")], Vec::new()),
         "codex" => {
-            let dir = moved("CODEX_HOME", user.join(".codex"));
+            let dir = moved("CODEX_HOME", user, ".codex");
             let kept = below(&dir, &[
                 "config.toml", "AGENTS.md", "AGENTS.override.md", "agents", "hooks", "hooks.json",
                 "plugins", "prompts", "rules", "skills",
@@ -120,7 +122,7 @@ fn state_of(kind: &str, user: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
             (vec![dir], kept)
         }
         "pi" => {
-            let dir = moved("PI_CODING_AGENT_DIR", user.join(".pi/agent"));
+            let dir = moved("PI_CODING_AGENT_DIR", user, ".pi/agent");
             let kept = below(&dir, &[
                 "settings.json", "mcp.json", "models.json", "AGENTS.md", "SYSTEM.md",
                 "APPEND_SYSTEM.md", "extensions", "git", "npm", "prompts", "skills", "themes",
@@ -142,7 +144,8 @@ fn state_of(kind: &str, user: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 
 impl Jail {
     /// The jail of a worker: it writes its clone, the build slots and its CLI's own state, and
-    /// sees nothing of `$FLEETOS_HOME` but these, the mirror and the socket. The checkers are
+    /// sees nothing of `$FLEETOS_HOME` but these, the mirror and the socket of its own that fleetosd
+    /// adds. The checkers are
     /// of `checker_kind`, `checkers` of them.
     ///
     /// An error is a pair of kinds whose transcripts cannot be told apart: only claude files
@@ -196,7 +199,6 @@ impl Jail {
         // The database, the journal, the config, the mesh key and every other night are in here.
         jail.hide.push(seat.home.to_owned());
         jail.keep.extend([
-            seat.home.join("fleetosd.sock"),
             seat.night.mirror(),
             seat.night.root.join("bin"),
         ]);
@@ -230,7 +232,7 @@ impl Jail {
 
     /// What builds share between them: downloaded packages, never build output.
     fn caches(&mut self, user: &Path) {
-        let cargo = moved("CARGO_HOME", user.join(".cargo"));
+        let cargo = moved("CARGO_HOME", user, ".cargo");
         if cargo.join("registry").is_dir() {
             // cargo's lock on them. Without it a hundred workers unpack the same crate at once.
             let _ = std::fs::File::options()
@@ -274,9 +276,10 @@ impl Jail {
         // Claude replaces this file by a rename in the home directory, which is read-only, and
         // then writes it in place. That goes to a copy of its own: a hundred sessions writing
         // the one real file without its lock would leave it torn.
-        let file = match std::env::var_os("CLAUDE_CONFIG_DIR") {
-            Some(_) => dir.join(".claude.json"),
-            None => seat.user.join(".claude.json"),
+        let file = if dir == seat.user.join(".claude") {
+            seat.user.join(".claude.json")
+        } else {
+            dir.join(".claude.json")
         };
         if file.is_file() {
             self.keep.push(file.clone());
@@ -520,14 +523,17 @@ fn profile(plan: &Plan) -> String {
         match place {
             // There is no mounting on a Mac: what would be its own is the real one.
             Place::Write | Place::Empty | Place::Copy => {
-                out += &format!("(allow file-read* file-write* (subpath {p}))\n");
+                out += &format!("(allow file-read* file-write* network-outbound (subpath {p}))\n");
                 out += &format!("(deny file-write-unlink (literal {p}))\n");
             }
             Place::Keep => {
-                out += &format!("(allow file-read* (subpath {p}))\n");
+                out += &format!("(allow file-read* network-outbound (subpath {p}))\n");
                 out += &format!("(deny file-write* (subpath {p}))\n");
             }
-            Place::Hide => out += &format!("(deny file-read* file-write* (subpath {p}))\n"),
+            // Connecting to a socket there is the network's to refuse, not the files'.
+            Place::Hide => {
+                out += &format!("(deny file-read* file-write* network-outbound (subpath {p}))\n");
+            }
         }
     }
     // The way down to what is shown inside a hidden directory: its directories' names only.
@@ -897,16 +903,16 @@ mod tests {
         let text = profile(&jail.plan().expect("plan"));
         let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("{line} is not in\n{text}"));
         let all = at("(deny file-write* (subpath \"/\"))");
-        let hidden = at("(deny file-read* file-write* (subpath \"/u/night\"))");
-        let clone = at("(allow file-read* file-write* (subpath \"/u/night/1/work/3\"))");
-        let state = at("(allow file-read* file-write* (subpath \"/u/.claude\"))");
+        let hidden = at("(deny file-read* file-write* network-outbound (subpath \"/u/night\"))");
+        let clone = at("(allow file-read* file-write* network-outbound (subpath \"/u/night/1/work/3\"))");
+        let state = at("(allow file-read* file-write* network-outbound (subpath \"/u/.claude\"))");
         let kept = at("(deny file-write* (subpath \"/u/.claude/a \\\"b\\\"/settings.json\"))");
         assert!(all < hidden && hidden < clone && all < state && state < kept, "{text}");
         // Neither a writable place nor a directory above a kept file can be moved away.
         at("(deny file-write-unlink (literal \"/u/.claude\"))");
         at("(deny file-write-unlink (literal \"/u/.claude/a \\\"b\\\"\"))");
         // The sandbox knows /tmp only by its real name.
-        at("(allow file-read* file-write* (subpath \"/private/tmp\"))");
+        at("(allow file-read* file-write* network-outbound (subpath \"/private/tmp\"))");
         assert!(!text.contains("\"/tmp"), "{text}");
         // The way down to the clone can be looked up, not listed.
         at("(allow file-read-metadata (literal \"/u/night/1/work\"))");

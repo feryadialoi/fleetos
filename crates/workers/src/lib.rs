@@ -75,6 +75,32 @@ pub struct Spec {
     /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
+    /// Extra environment of its process, which cannot replace what FleetOS sets itself.
+    pub env: Vec<(String, String)>,
+    /// It runs in this jail (specs/night-shift.md R-003).
+    pub jail: Option<Jailed>,
+}
+
+/// A jail, as `<exe> jail --spec <spec> --` applies it before it becomes the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jailed {
+    /// The fleetos binary.
+    pub exe: PathBuf,
+    /// The jail as JSON.
+    pub spec: String,
+}
+
+impl Jailed {
+    /// The command that runs `program` with `args` in `jail`, or as it is without one.
+    pub fn command(jail: Option<&Jailed>, program: &str, args: Vec<String>) -> (String, Vec<String>) {
+        let Some(jail) = jail else {
+            return (program.to_owned(), args);
+        };
+        let mut argv = vec!["jail".into(), "--spec".into(), jail.spec.clone(), "--".into()];
+        argv.push(program.to_owned());
+        argv.extend(args);
+        (jail.exe.display().to_string(), argv)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,8 +427,10 @@ pub fn provider(kind: AgentKind, model: Option<&str>) -> String {
 
 fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
-    let mut cmd = tokio::process::Command::new(&spec.program);
-    cmd.args(proto.args())
+    let (program, args) = Jailed::command(spec.jail.as_ref(), &spec.program, proto.args());
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
@@ -817,6 +845,8 @@ mod tests {
             mcp: None,
             user_mcp: UserMcp::default(),
             bypass: false,
+            env: Vec::new(),
+            jail: None,
         }
     }
 

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 fleetos-adapters.workspace = true
+fleetos-night.workspace = true
 fleetos-proto.workspace = true
 fleetos-store.workspace = true
 fleetos-workers.workspace = true

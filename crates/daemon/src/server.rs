@@ -25,6 +25,7 @@ mod human_ask;
 mod identity;
 mod live;
 mod mesh;
+mod night;
 mod nudge;
 mod policy;
 mod result;
@@ -269,6 +270,7 @@ pub async fn serve_in(
     daemon.restore_queued(queued_tasks);
     daemon.spawn_metrics_pruning();
     daemon.start_schedules();
+    daemon.start_nights();
     daemon.interrupt_scripts();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
@@ -318,7 +320,7 @@ pub async fn serve_in(
                 let guard = ConnectionGuard(d.clone());
                 tokio::spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = d.connection(stream).await {
+                    if let Err(e) = d.connection(stream, None).await {
                         eprintln!("fleetosd: connection error: {e}");
                     }
                 });
@@ -472,7 +474,7 @@ impl Daemon {
         if self.schedules.any_on() {
             return false;
         }
-        if self.scripts.any() {
+        if self.scripts.any() || self.has_running_night() {
             return false;
         }
         if !self
@@ -515,7 +517,12 @@ impl Daemon {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    async fn connection(self: Arc<Self>, stream: UnixStream) -> std::io::Result<()> {
+    /// Serve one connection. `door` is the night worker whose own socket it came in by.
+    async fn connection(
+        self: Arc<Self>,
+        stream: UnixStream,
+        door: Option<String>,
+    ) -> std::io::Result<()> {
         let peer = stream
             .peer_cred()
             .ok()
@@ -526,18 +533,28 @@ impl Daemon {
         let mut registered: Option<String> = None;
         // Who the peer process is, worked out on its first request that needs it.
         let mut caller: Option<identity::Caller> = None;
+        // With jailed processes about it is worked out at once: one that ends right after
+        // connecting, its socket left to a child, could else not be told from the person's.
+        if self.has_jails() {
+            caller = Some(self.caller_of(peer));
+        }
         while let Some(line) = lines.next_line().await? {
             if line.trim().is_empty() {
                 continue;
             }
             let parsed = serde_json::from_str::<Request>(&line).map(|mut req| {
+                if let Some(jailed) = self.jailed_caller(door.as_deref(), caller.as_ref()) {
+                    let answer = self.answer_night(jailed.as_deref(), &req);
+                    return (req, answer);
+                }
                 let checked = self.check_identity(&mut caller, peer, &mut req);
-                (req, checked)
+                (req, checked.map(|()| None))
             });
             let resp = match parsed {
                 Ok((req, Err(e))) => response(req.id, Err(e)),
+                Ok((req, Ok(Some(answer)))) => response(req.id, Ok(answer)),
                 // From a good answer on, the connection carries a terminal worker's PTY.
-                Ok((req, Ok(()))) if req.method == "attach" => {
+                Ok((req, Ok(None))) if req.method == "attach" => {
                     let id = req.id.clone();
                     match self.attach_target(req.params) {
                         Ok((term, p)) => {
@@ -550,7 +567,7 @@ impl Daemon {
                         Err(e) => response(id, Err(e)),
                     }
                 }
-                Ok((req, Ok(()))) => {
+                Ok((req, Ok(None))) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
                     if let Err(refusal) = &out {
@@ -854,6 +871,12 @@ impl Daemon {
             }
             _ => None,
         };
+        if let Some(name) = worker.as_deref().filter(|w| self.is_night(w)) {
+            return Err(RpcError::app(
+                "night_worker",
+                format!("night_worker: {name} works for a night and takes no messages"),
+            ));
+        }
         let (to_endpoint, wake) = {
             let mut store = self.store();
             let resolved = match (self.resolve(&store, &env.to, caller.unwrap_or("")), &worker) {

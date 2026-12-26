@@ -34,6 +34,19 @@ pub fn ancestry() -> Vec<u32> {
 /// `pid`'s chain (itself, then its ancestors nearest first, stopping before pid 1) and its
 /// process group, from the process table. `None` when the table cannot be read.
 pub fn chain_of(pid: u32) -> Option<(Vec<u32>, Option<u32>)> {
+    // Without a `ps` of the whole table where the kernel tells of one process: a night asks this
+    // for each connection.
+    if cfg!(target_os = "linux") && std::path::Path::new("/proc/self/stat").exists() {
+        let (ppid, pgid) = stat(pid)?;
+        let mut chain = vec![pid];
+        let mut above = ppid;
+        while above > 1 && !chain.contains(&above) {
+            chain.push(above);
+            let Some((next, _)) = stat(above) else { break };
+            above = next;
+        }
+        return Some((chain, Some(pgid)));
+    }
     let out = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,pgid="])
         .output()
@@ -47,6 +60,15 @@ pub fn chain_of(pid: u32) -> Option<(Vec<u32>, Option<u32>)> {
             .flatten()
     });
     Some((chain(pid, &parse(&text)), pgid))
+}
+
+/// The parent and process group of `pid`, from `/proc`.
+fn stat(pid: u32) -> Option<(u32, u32)> {
+    let text = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    // After the name, which may itself hold spaces and brackets, and the state.
+    let mut fields = text.rsplit_once(')')?.1.split_whitespace().skip(1);
+    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
 }
 
 fn parse(ps: &str) -> HashMap<u32, u32> {
