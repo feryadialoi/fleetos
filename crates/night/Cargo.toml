@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 regex = "1"
-rustix = { version = "1", features = ["fs", "process", "thread", "mount"] }
+rustix = { version = "1", features = ["event", "fs", "mount", "process", "stdio", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -17,9 +17,16 @@ thiserror.workspace = true
 # Keeps a jailed worker from signalling what is outside its jail: the kernel's own interface,
 # without unsafe code here.
 landlock = "0.4.8"
+# fork, and to wait for a signal: rustix has neither for programs that use libc.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Runs jails, which only a process of one thread can: it has its own `main`.
+[[test]]
+name = "jail"
+harness = false
 
 [lints]
 workspace = true

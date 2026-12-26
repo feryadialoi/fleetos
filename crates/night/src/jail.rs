@@ -2,17 +2,26 @@
 //!
 //! A [`Jail`] is three lists of paths, and the deepest listed path decides: a clone listed in
 //! `write` below a home listed in `hide` is there and may be written. [`run`] applies it and
-//! becomes the program, so its pid, stdio and process group are those of `fleetos jail`.
+//! runs the program with the stdio and in the process group of `fleetos jail`.
 //!
 //! - **Linux**: a mount namespace whose whole tree is read-only, with the listed paths mounted
 //!   over it, then a second user namespace inside: there the kernel holds every one of those
-//!   mounts locked, for this process and for any namespace it makes itself.
+//!   mounts locked, for this process and for any namespace it makes itself. A PID namespace with
+//!   its own `/proc` shows no process outside, nor its arguments. `fleetos jail` stays outside
+//!   it, passes signals in and ends as the program does; a first process inside reaps what the
+//!   program leaves. When either ends, however it does, the kernel kills all that is inside.
 //! - **macOS**: `sandbox-exec` with a generated profile. Written from its documentation and only
 //!   ever tested as text: it has not run on a Mac.
 //!
-//! What it does not do: it does not close the network, before Linux 6.12 and on a Mac it does not
-//! stop signals to the user's other processes, and it cannot tell a hard link that was in a `write` path before from
-//! any other file. A clone must so be made with `git clone --no-hardlinks`.
+//! Weaker on a Mac, which has neither kind of namespace: a jailed process sees the arguments of
+//! the user's other processes (a probe's command among them) and may signal them, what it starts
+//! can outlive it, `/tmp` is one for all, and nothing can be its own copy. So the caches of
+//! dependencies are only readable there: a build that needs a new one fails until it is
+//! downloaded outside.
+//!
+//! What it does not do: it does not close the network, and it cannot tell a hard link that was in
+//! a `write` path before from any other file. A clone must so be made with
+//! `git clone --no-hardlinks`. Pids inside mean nothing outside.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -20,14 +29,14 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{NightError, Places, Result, other};
+use crate::{NightError, Places, Result, git, other};
 
 /// What a jailed process may do with files. Reading is allowed everywhere but `hide`; writing
 /// nowhere but `write`. The deepest listed path decides.
 ///
 /// A path in two lists is the process's own: in `hide` and `write`, a directory that starts empty
-/// and ends with it (`/tmp`); in `keep` and `write`, a file it reads as it is and whose changes
-/// stay its own (`~/.claude.json`).
+/// and ends with it (`/tmp`); in `keep` and `write`, a file or directory it reads as it is and
+/// whose changes stay its own and end with it (`~/.claude.json`, `~/.cargo`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Jail {
     pub write: Vec<PathBuf>,
@@ -35,6 +44,10 @@ pub struct Jail {
     pub keep: Vec<PathBuf>,
     /// Not even readable.
     pub hide: Vec<PathBuf>,
+    /// Where, while it runs, the changes to directories in both `keep` and `write` are held. It
+    /// must be a place the jail hides. Without one those directories are only readable.
+    #[serde(default)]
+    pub scratch: Option<PathBuf>,
 }
 
 /// Where one agent of a night sits.
@@ -53,11 +66,14 @@ pub struct Seat<'a> {
 
 /// What of `~/.claude` a session writes for itself. All else there is kept as it is: a later
 /// session outside the jail obeys or runs it (settings, skills, the scripts of hooks).
-const CLAUDE_STATE: [&str; 12] = [
-    ".credentials.json", ".last-cleanup", ".update.lock", ".oauth_refresh.lock", "cache",
-    "ide", "mcp-needs-auth-cache.json", "projects", "state", "stats-cache.json", "statsig",
-    "telemetry",
+const CLAUDE_STATE: [&str; 7] = [
+    ".credentials.json", ".last-cleanup", ".update.lock", ".oauth_refresh.lock",
+    "mcp-needs-auth-cache.json", "projects", "stats-cache.json",
 ];
+
+/// What of `~/.claude` a session reads and adds to. Its changes are its own: a worker could else
+/// leave something there for a checker.
+const CLAUDE_COPIED: [&str; 5] = ["cache", "ide", "state", "statsig", "telemetry"];
 
 /// What of `~/.claude` holds one session's work beside its transcript. Each jailed session gets
 /// its own, so none reads another's, a checker's least of all.
@@ -84,6 +100,12 @@ const LOGINS: [&str; 6] = [
 const RUN_SHOWN: [&str; 7] = [
     "/run/systemd/resolve", "/run/resolvconf", "/run/NetworkManager/resolv.conf", "/run/nscd",
     "/run/current-system", "/run/wrappers", "/run/opengl-driver",
+];
+
+/// Where in the user's home programs that run commands for others have their sockets.
+const SOCKETS: [&str; 7] = [
+    ".docker/run", ".docker/desktop", ".colima", ".lima", ".orbstack/run", ".rd",
+    ".local/share/containers/podman/machine",
 ];
 
 /// The directory name claude keeps the transcripts of sessions in `dir` under.
@@ -178,16 +200,29 @@ impl Jail {
         let mut jail = Jail::common(seat)?;
         jail.write.push(build.to_owned());
         jail.keep.push(seat.night.line());
+        // Code under test runs in here too, and the next checker of this seat would read what it
+        // left as its own memory.
+        if let ("claude", Some(dir)) = (seat.kind, state_of(seat.kind, seat.user)?.0.first()) {
+            jail.keep.push(dir.join("projects").join(claude_slug(seat.dir)?).join("memory"));
+        }
         Ok(jail)
     }
 
     /// The jail of a command the engine runs over code that workers wrote: the suite, a probe.
-    /// It writes `tree` and `build`, sees nothing else of `home` (`$FLEETOS_HOME`), and has a
-    /// temp directory of its own.
+    /// It writes `tree` but its `.git`, which the engine's own git reads, and `build`. It sees
+    /// nothing else of `home` (`$FLEETOS_HOME`), nothing of any agent's state, where checkers'
+    /// transcripts are, and has a temp directory of its own.
     pub fn for_suite(tree: &Path, build: &Path, home: &Path, user: &Path) -> Jail {
         let mut jail = Jail { write: vec![tree.to_owned(), build.to_owned()], ..Jail::default() };
+        jail.scratch = build.parent().map(|p| p.join("own"));
+        jail.keep.push(tree.join(".git"));
         jail.hide.push(home.to_owned());
-        jail.hide.extend(LOGINS.iter().map(|n| user.join(n)).filter(|p| p.exists()));
+        for kind in ["claude", "codex", "pi", "agy", "opencode"] {
+            let state = state_of(kind, user).map(|(dirs, _)| dirs).unwrap_or_default();
+            jail.hide.extend(state.into_iter().filter(|p| p.exists()));
+        }
+        jail.hide.extend(Some(user.join(".claude.json")).filter(|p| p.exists()));
+        jail.outside(user);
         jail.temp();
         jail.caches(user);
         jail
@@ -202,12 +237,9 @@ impl Jail {
             seat.night.mirror(),
             seat.night.root.join("bin"),
         ]);
+        jail.scratch = Some(seat.night.runs().join("own"));
         jail.temp();
-        if Path::new("/run").is_dir() {
-            jail.hide.push("/run".into());
-            jail.keep.extend(RUN_SHOWN.iter().map(PathBuf::from));
-        }
-        jail.hide.extend(LOGINS.iter().map(|n| user.join(n)).filter(|p| p.exists()));
+        jail.outside(user);
 
         let (state, kept) = state_of(seat.kind, user)?;
         jail.write.extend(state.iter().cloned());
@@ -220,6 +252,15 @@ impl Jail {
         Ok(jail)
     }
 
+    /// Hide the ways to have something done outside: logins, and sockets of what runs commands.
+    fn outside(&mut self, user: &Path) {
+        if Path::new("/run").is_dir() {
+            self.hide.push("/run".into());
+            self.keep.extend(RUN_SHOWN.iter().map(PathBuf::from));
+        }
+        self.hide.extend(LOGINS.iter().chain(&SOCKETS).map(|n| user.join(n)).filter(|p| p.exists()));
+    }
+
     fn temp(&mut self) {
         // Its own: another program's sockets and leavings (tmux, a checker's output) are not.
         for dir in [std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev/shm".into()] {
@@ -230,23 +271,21 @@ impl Jail {
         }
     }
 
-    /// What builds share between them: downloaded packages, never build output.
+    /// What builds read of what was downloaded before. Cargo and others never look at an unpacked
+    /// package again, so one that a worker changed would be in every later build, the owner's too:
+    /// what is added or changed in here is the jail's own.
     fn caches(&mut self, user: &Path) {
-        let cargo = moved("CARGO_HOME", user, ".cargo");
-        if cargo.join("registry").is_dir() {
-            // cargo's lock on them. Without it a hundred workers unpack the same crate at once.
-            let _ = std::fs::File::options()
-                .append(true)
-                .create(true)
-                .open(cargo.join(".package-cache"));
-        }
         let caches = [
-            cargo.join("registry"), cargo.join("git"), cargo.join(".package-cache"),
-            cargo.join(".package-cache-mutate"), cargo.join(".global-cache"),
-            user.join(".cache"), user.join(".npm"), user.join(".bun/install/cache"),
-            user.join("go/pkg"), user.join("Library/Caches"),
+            moved("CARGO_HOME", user, ".cargo"), user.join(".cache"), user.join(".npm"),
+            user.join(".bun/install/cache"), user.join("go/pkg"), user.join("Library/Caches"),
         ];
-        self.write.extend(caches.into_iter().filter(|p| p.exists()));
+        for dir in caches.into_iter().filter(|p| p.is_dir()) {
+            self.keep.push(dir.clone());
+            // On a Mac it would be the real one.
+            if !cfg!(target_os = "macos") {
+                self.write.push(dir);
+            }
+        }
     }
 
     fn claude(&mut self, seat: &Seat<'_>, dir: &Path) -> Result<()> {
@@ -261,6 +300,13 @@ impl Jail {
                 self.write.push(dir.join(name));
             }
         }
+        for path in CLAUDE_COPIED.iter().map(|n| dir.join(n)) {
+            if !mac {
+                // One that is not there yet starts empty.
+                if path.is_dir() { self.keep.push(path.clone()) } else { self.hide.push(path.clone()) }
+            }
+            self.write.push(path);
+        }
         self.keep.extend(CLAUDE_KEPT.iter().map(|n| dir.join(n)));
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -269,7 +315,7 @@ impl Jail {
             if name == "history.jsonl" {
                 self.hide.push(entry.path());
                 self.write.push(entry.path());
-            } else if !own(&CLAUDE_STATE) && !own(&CLAUDE_OWN) && !lock && name != ".claude.json" {
+            } else if !own(&CLAUDE_STATE) && !own(&CLAUDE_COPIED) && !own(&CLAUDE_OWN) && !lock && name != ".claude.json" {
                 self.keep.push(entry.path());
             }
         }
@@ -304,8 +350,8 @@ enum Place {
 /// The listed paths, resolved, outermost first.
 type Plan = Vec<(PathBuf, Place)>;
 
-/// Apply `jail` to this process and become `program`. Returns only when that failed: nothing
-/// ever runs without its jail. The process must still have one thread.
+/// Run `program` in `jail` and end as it does. Returns only when that failed: nothing ever runs
+/// without its jail. The process must still have one thread.
 pub fn run(jail: &Jail, program: &OsStr, args: &[OsString]) -> NightError {
     match enter(jail, program, args) {
         Ok(never) => match never {},
@@ -318,8 +364,31 @@ fn enter(jail: &Jail, program: &OsStr, args: &[OsString]) -> Result<std::convert
     let cwd = std::env::current_dir()?;
     let plan = jail.plan()?;
     prepare(&plan)?;
-    linux::apply(&plan, &cwd)?;
-    Err(become_program(std::process::Command::new(program).args(args), program))
+    let own = match &jail.scratch {
+        Some(dir) => Some(own_place(dir)?),
+        None => None,
+    };
+    let ran = linux::start(&plan, &cwd, own.as_deref(), program, args);
+    if let Some(own) = &own {
+        let _ = git::wipe(own);
+    }
+    match ran? {}
+}
+
+/// A new directory for this process in `scratch`. What those that were killed left there goes.
+#[cfg(target_os = "linux")]
+fn own_place(scratch: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(scratch)?;
+    let me = std::process::id();
+    for entry in std::fs::read_dir(scratch)?.flatten() {
+        let pid = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
+        if pid.is_some_and(|p| p == me || !Path::new(&format!("/proc/{p}")).exists()) {
+            let _ = git::wipe(&entry.path());
+        }
+    }
+    let own = scratch.join(me.to_string());
+    std::fs::create_dir(&own)?;
+    Ok(own)
 }
 
 #[cfg(target_os = "macos")]
@@ -336,7 +405,7 @@ fn enter(_: &Jail, _: &OsStr, _: &[OsString]) -> Result<std::convert::Infallible
     Err(other("no jail on this system, so nothing is started"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn become_program(cmd: &mut std::process::Command, program: &OsStr) -> NightError {
     use std::os::unix::process::CommandExt;
     let e = cmd.exec();
@@ -564,7 +633,8 @@ fn private(path: &Path) -> PathBuf {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
-    use std::os::fd::OwnedFd;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStringExt;
 
     use rustix::fs::CWD;
@@ -572,6 +642,7 @@ mod linux {
         MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags, mount,
         mount_change, mount_remount, move_mount, open_tree, unmount,
     };
+    use rustix::process::{Pid, Signal, WaitOptions};
     use rustix::thread::{CapabilitySet, CapabilitySets, UnshareFlags};
 
     use super::*;
@@ -583,28 +654,222 @@ mod linux {
         other(format!("jail: cannot {what} {}: {e}", path.display()))
     }
 
-    pub(super) fn apply(plan: &Plan, cwd: &Path) -> Result<()> {
+    /// What is passed on to the program. A terminal's own signals reach it without that.
+    const PASSED: [Signal; 7] = [
+        Signal::HUP, Signal::INT, Signal::QUIT, Signal::TERM, Signal::USR1, Signal::USR2,
+        Signal::WINCH,
+    ];
+
+    /// Hold back [`PASSED`] and SIGCHLD, here and in what is forked, for [`next_signal`].
+    #[allow(unsafe_code)]
+    fn hold_signals() -> libc::sigset_t {
+        // SAFETY: `set` is filled in by sigemptyset before any use; the signals are valid.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            for s in PASSED {
+                libc::sigaddset(&raw mut set, s.as_raw());
+            }
+            libc::sigaddset(&raw mut set, libc::SIGCHLD);
+            // Inherited as ignored, no child could be waited for.
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+            set
+        }
+    }
+
+    /// Wait for one of the held signals: its number, and how it was sent.
+    #[allow(unsafe_code)]
+    fn next_signal(set: &libc::sigset_t) -> (i32, i32) {
+        // SAFETY: both point to values that live through the call.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let n = libc::sigwaitinfo(set, &raw mut info);
+            (n, info.si_code)
+        }
+    }
+
+    /// End as a program that ended with `status` did.
+    fn end_as(status: i32) -> ! {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(status);
+        if let Some(n) = status.signal() {
+            let none = rustix::process::Rlimit { current: Some(0), maximum: Some(0) };
+            let _ = rustix::process::setrlimit(rustix::process::Resource::Core, none);
+            #[allow(unsafe_code)]
+            // SAFETY: plain values, and a set filled in before its use.
+            unsafe {
+                let mut all = std::mem::zeroed();
+                libc::sigfillset(&raw mut all);
+                libc::signal(n, libc::SIG_DFL);
+                libc::sigprocmask(libc::SIG_UNBLOCK, &raw const all, std::ptr::null_mut());
+                libc::raise(n);
+            }
+            std::process::exit(128 + n);
+        }
+        std::process::exit(status.code().unwrap_or(1))
+    }
+
+    fn quiet(what: &[fn(&OwnedFd) -> rustix::io::Result<()>]) {
+        if let Ok(null) = std::fs::File::options().read(true).write(true).open("/dev/null") {
+            let null = OwnedFd::from(null);
+            for put in what {
+                let _ = put(&null);
+            }
+        }
+    }
+
+    /// Run `program` in the jail and end as it ends. This process stays outside; the one it forks
+    /// is the first of the PID namespace, makes the jail and starts the program there.
+    pub(super) fn start(
+        plan: &Plan, cwd: &Path, own: Option<&Path>, program: &OsStr, args: &[OsString],
+    ) -> Result<std::convert::Infallible> {
         let ids = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
         // As root there, which mounting a devpts needs.
-        new_namespaces((0, 0), ids).map_err(|e| {
+        new_namespaces(UnshareFlags::NEWUSER | UnshareFlags::NEWPID, (0, 0), ids).map_err(|e| {
             other(format!(
                 "this machine gives no user namespaces ({e}), so there is no jail and nothing is \
                  started; see sysctl kernel.unprivileged_userns_clone, user.max_user_namespaces \
                  and kernel.apparmor_restrict_unprivileged_userns"
             ))
         })?;
+        let held = hold_signals();
+        let (mut said, mut say) = std::io::pipe()?;
+        let (alive, life) = std::io::pipe()?;
+        // SAFETY: the process has one thread, so the copy may do all that this one may.
+        #[allow(unsafe_code)]
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let Some(first) = Pid::from_raw(pid) else {
+            drop((said, life));
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first_inside(plan, cwd, own, ids, program, args, &alive, &mut say, &held)
+            }));
+            let _ = match ran {
+                Ok(Ok(status)) => say.write_all(&status.to_ne_bytes()),
+                Ok(Err(e)) => write!(say, "e{e}"),
+                Err(_) => write!(say, "ejail: it panicked"),
+            };
+            // SAFETY: ends this copy, and runs nothing the other one is to run at its end.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::_exit(0)
+            }
+        };
+        drop((say, alive));
+        // Its ends of the program's pipes would keep those open.
+        quiet(&[|n| rustix::stdio::dup2_stdin(n), |n| rustix::stdio::dup2_stdout(n)]);
+        let mut tag = [0];
+        if said.read(&mut tag)? == 0 || tag != *b"s" {
+            let mut why = String::new();
+            said.read_to_string(&mut why)?;
+            let _ = rustix::process::waitpid(Some(first), WaitOptions::empty());
+            return Err(other(if why.is_empty() { "jail: its first process was killed".into() } else { why }));
+        }
+        quiet(&[|n| rustix::stdio::dup2_stderr(n)]);
+        while let Ok(None) = rustix::process::waitpid(Some(first), WaitOptions::NOHANG) {
+            let (signal, code) = next_signal(&held);
+            // Sent by a process, not by the terminal, which sends to the whole group.
+            if signal > 0 && signal != libc::SIGCHLD && code <= 0 {
+                // SAFETY: a plain value goes with it, no pointer.
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::sigqueue(pid, signal, libc::sigval { sival_ptr: std::ptr::null_mut() });
+                }
+            }
+        }
+        // All that was inside is gone now, so nothing uses this any more.
+        if let Some(own) = own {
+            let _ = git::wipe(own);
+        }
+        let mut status = [0; 4];
+        match said.read_exact(&mut status) {
+            Ok(()) => end_as(i32::from_ne_bytes(status)),
+            Err(_) => end_as(libc::SIGKILL),
+        }
+    }
+
+    /// The first process inside: makes the jail, starts the program, and reaps every process
+    /// left to it until the program ends. How it ended.
+    #[allow(clippy::too_many_arguments)]
+    fn first_inside(
+        plan: &Plan, cwd: &Path, own: Option<&Path>, ids: (u32, u32), program: &OsStr, args: &[OsString],
+        alive: &std::io::PipeReader, say: &mut std::io::PipeWriter, held: &libc::sigset_t,
+    ) -> Result<i32> {
+        apply(plan, cwd, own, ids)?;
+        // Last, as a change of credentials forgets it. The pipe tells of an end before that.
+        rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
+            .map_err(|e| failed("watch over", cwd, e))?;
+        let mut look = [rustix::event::PollFd::new(alive, rustix::event::PollFlags::IN)];
+        let now = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
+        if rustix::event::poll(&mut look, Some(&now)).is_ok_and(|n| n > 0) {
+            return Err(other("jail: ended while it was made"));
+        }
+        let mut c = std::process::Command::new(program);
+        c.args(args);
+        let mask = *held;
+        // SAFETY: only makes a system call, on a copy of its own.
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(move || {
+                libc::sigprocmask(libc::SIG_UNBLOCK, &raw const mask, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let child = c
+            .spawn()
+            .map_err(|e| other(format!("cannot start {}: {e}", program.display())))?;
+        let child = Pid::from_child(&child);
+        say.write_all(b"s")?;
+        quiet(&[|n| rustix::stdio::dup2_stdin(n), |n| rustix::stdio::dup2_stdout(n), |n| rustix::stdio::dup2_stderr(n)]);
+        loop {
+            while let Ok(Some((pid, status))) = rustix::process::wait(WaitOptions::NOHANG) {
+                if pid == child {
+                    return Ok(status.as_raw());
+                }
+            }
+            let (signal, code) = next_signal(held);
+            // Only what the process outside passes on: one sent to the group came here too.
+            if code == libc::SI_QUEUE
+                && let Some(signal) = PASSED.iter().find(|s| s.as_raw() == signal)
+            {
+                let _ = rustix::process::kill_process(child, *signal);
+            }
+        }
+    }
+
+    fn apply(plan: &Plan, cwd: &Path, own: Option<&Path>, ids: (u32, u32)) -> Result<()> {
+        // SAFETY: as in `new_namespaces`.
+        #[allow(unsafe_code)]
+        unsafe {
+            rustix::thread::unshare_unsafe(UnshareFlags::NEWNS)
+                .map_err(|e| failed("set apart the mounts of", cwd, e))?;
+        }
         let root = Path::new("/");
         mount_change(root, MountPropagationFlags::PRIVATE | MountPropagationFlags::REC)
             .map_err(|e| failed("set apart the mounts of", root, e))?;
+        // One that shows only what runs in here.
+        let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        mount("proc", "/proc", "proc", flags, None)
+            .map_err(|e| failed("mount its own", Path::new("/proc"), e))?;
 
         // Taken before all else turns read-only, so these stay as they are.
         let mut trees = HashMap::new();
         for (path, _) in plan.iter().filter(|(_, k)| *k == Place::Write) {
             trees.insert(path, tree(path)?);
         }
-        let own = own_files(plan)?;
+        let mut own_copies = own_files(plan)?;
+        if let Some(own) = own {
+            own_copies.extend(own_dirs(plan, own)?);
+        }
+        let own = own_copies;
         read_only_everywhere()?;
-        for (path, _) in plan.iter().filter(|(_, k)| *k == Place::Keep) {
+        // A directory whose copy could not be made is only readable.
+        let kept = |p: &PathBuf, k: Place| k == Place::Keep || k == Place::Copy && !own.contains_key(p);
+        for (path, _) in plan.iter().filter(|(p, k)| kept(p, *k)) {
             if std::fs::symlink_metadata(path).is_ok() {
                 trees.insert(path, tree(path)?);
             }
@@ -668,21 +933,19 @@ mod linux {
 
         // Inside a second pair of namespaces the kernel holds every mount above locked. The user
         // is itself again there.
-        new_namespaces(ids, (0, 0)).map_err(|e| failed("lock the mounts of", root, e))?;
+        new_namespaces(UnshareFlags::NEWUSER | UnshareFlags::NEWNS, ids, (0, 0)).map_err(|e| failed("lock the mounts of", root, e))?;
         std::env::set_current_dir(cwd).map_err(|e| failed("work in", cwd, e))?;
         drop_privileges().map_err(|e| failed("drop the privileges in", cwd, e))?;
         stay_inside()
     }
 
     fn raw(fd: &OwnedFd) -> i32 {
-        use std::os::fd::AsRawFd;
         fd.as_raw_fd()
     }
 
     /// A user namespace that knows only this user, whose uid and gid `now` are called `named`
-    /// in it, and a mount namespace of its own.
-    fn new_namespaces(named: (u32, u32), now: (u32, u32)) -> std::io::Result<()> {
-        let flags = UnshareFlags::NEWUSER | UnshareFlags::NEWNS;
+    /// in it, and the other namespaces of `flags`.
+    fn new_namespaces(flags: UnshareFlags, named: (u32, u32), now: (u32, u32)) -> std::io::Result<()> {
         // SAFETY: only FILES can pull a descriptor from under another thread, and it is not
         // asked for. There is no other thread either: the kernel refuses NEWUSER then.
         #[allow(unsafe_code)]
@@ -754,9 +1017,6 @@ mod linux {
                     let text = std::fs::read(path).map_err(|e| failed("read", path, e))?;
                     files.push((path, text, 0o600));
                 }
-                Place::Copy if path.is_dir() => {
-                    return Err(failed("copy", path, "it is a directory"));
-                }
                 Place::Hide if is_file => files.push((path, Vec::new(), 0)),
                 Place::Empty if is_file => files.push((path, Vec::new(), 0o600)),
                 _ => {}
@@ -778,6 +1038,33 @@ mod linux {
         }
         unmount(desk, UnmountFlags::DETACH).map_err(|e| failed("unmount", desk, e))?;
         Ok(own)
+    }
+
+    /// The directories that are its own: each `Copy` under a layer in `own` that takes the
+    /// changes. One is left out where the system cannot do that (before Linux 5.11, or `own` on
+    /// a file system that cannot hold such a layer).
+    fn own_dirs(plan: &Plan, own: &Path) -> Result<HashMap<PathBuf, OwnedFd>> {
+        let mut made = HashMap::new();
+        let dirs = plan.iter().filter(|(p, k)| *k == Place::Copy && p.is_dir());
+        for (n, (path, _)) in dirs.enumerate() {
+            let (upper, work) = (own.join(format!("{n}/upper")), own.join(format!("{n}/work")));
+            std::fs::create_dir_all(&upper)?;
+            std::fs::create_dir_all(&work)?;
+            // By descriptor: a `:` or `,` in a path would mean something else here.
+            let open = |p: &Path| std::fs::File::open(p).map_err(|e| failed("open", p, e));
+            let (below, above, at_work) = (open(path)?, open(&upper)?, open(&work)?);
+            let fd = |f: &std::fs::File| f.as_raw_fd();
+            let data = std::ffi::CString::new(format!(
+                "userxattr,lowerdir=/proc/self/fd/{},upperdir=/proc/self/fd/{},workdir=/proc/self/fd/{}",
+                fd(&below), fd(&above), fd(&at_work)
+            ))
+            .map_err(|e| failed("copy", path, e))?;
+            let flags = MountFlags::NOSUID | MountFlags::NODEV;
+            if mount("fleetos-jail", path, "overlay", flags, data.as_c_str()).is_ok() {
+                made.insert(path.clone(), tree(path)?);
+            }
+        }
+        Ok(made)
     }
 
     /// Turn every mount read-only but `/proc`, which a process needs to write about itself, and
@@ -890,7 +1177,7 @@ mod tests {
 
     fn jail(write: &[&Path], keep: &[&Path], hide: &[&Path]) -> Jail {
         let own = |l: &[&Path]| l.iter().map(|p| p.to_path_buf()).collect();
-        Jail { write: own(write), keep: own(keep), hide: own(hide) }
+        Jail { write: own(write), keep: own(keep), hide: own(hide), scratch: None }
     }
 
     #[test]

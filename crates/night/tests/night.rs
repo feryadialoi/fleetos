@@ -591,19 +591,19 @@ fn a_test_that_a_landing_repaired_may_not_break_again() {
     });
     let s = go_on(&set, &crew(vec![(1, one), (2, two)], vec![]), Arc::default());
     assert_eq!(landed(&s), [1, 2], "{:?}", s.items);
-    assert_eq!(s.items[&1].repaired, ["t t9"]);
+    assert_eq!(s.items[&1].repaired, ["t:tests/t.rs t9"]);
     assert!(s.items[&2].sent_back.iter().any(|(at, why)| at == "suite" && why.contains("t9")), "{:?}", s.items[&2]);
 }
 
 #[test]
 fn a_stop_while_the_first_suite_runs_records_nothing_of_it() {
     let set = repo();
-    let suite = "sh suite.sh; sleep 30";
+    let suite = "sh suite.sh; : > ../begun; sleep 30";
     begin(&set, items(1), Settings { suite: suite.into(), ..settings() });
     let stop: Arc<Stop> = Arc::default();
-    let (log, s2) = (set.places.runs().join("lb/run.log"), stop.clone());
+    let (begun, s2) = (set.places.runs().join("begun"), stop.clone());
     let t = std::thread::spawn(move || {
-        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("... ok")) {
+        while !begun.exists() {
             std::thread::sleep(Duration::from_millis(20));
         }
         s2.set();

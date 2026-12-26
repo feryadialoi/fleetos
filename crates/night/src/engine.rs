@@ -602,9 +602,9 @@ HOW
         self.crew.release(&format!("w{item}"));
         // Its work is kept where the owner can find it.
         let dir = self.places.work(item);
-        if let Ok(head) = g::commit_of(&dir, "HEAD")
+        if let Ok(head) = g::head_of(&dir)
             && head != self.plan.base
-            && take(&self.places.line(), &dir, &head, &format!("refs/night/left/{item}")).is_ok()
+            && g::take_work(&self.places.line(), &dir, &head, &format!("refs/night/left/{item}")).is_ok()
         {
             let _ = take(&self.plan.repo, &self.places.line(), &head, &format!("refs/heads/night/{}-item-{item}", self.plan.id));
         }
@@ -640,11 +640,14 @@ HOW
     fn hand_in(&self, item: u32, dir: &Path) -> Result<()> {
         let state = self.state();
         let i = &state.items[&item];
-        let head = match g::commit_of(dir, "HEAD") {
+        let head = match g::head_of(dir) {
             Ok(h) => h,
             Err(e) => return self.send_back(item, "hand-in", &format!("Your clone has no commit to take: {e}"), true),
         };
-        let dirty = git(dir, &["status", "--porcelain", "--untracked-files=normal"]).unwrap_or_default();
+        let dirty = match g::uncommitted(dir, &head) {
+            Ok(d) => d,
+            Err(e) => return self.send_back(item, "hand-in", &format!("Your clone has no commit to take: {e}"), true),
+        };
         if git_holds(&self.places.line(), &["merge-base", "--is-ancestor", &head, &state.tip]) {
             return self.send_back(item, "hand-in", "There is no commit of yours on the branch. Only what is committed counts: finish the item and commit it.", true);
         }
@@ -658,7 +661,7 @@ HOW
             );
         }
         let n = i.sent_back.len() + 1;
-        take(&self.places.line(), dir, &head, &format!("refs/night/items/{item}/{n}"))?;
+        g::take_work(&self.places.line(), dir, &head, &format!("refs/night/items/{item}/{n}"))?;
         // It merged the line into its work: remember what each side had.
         if let Some(old) = i.commit.as_deref().filter(|c| **c != head) {
             let line = self.places.line();
@@ -932,7 +935,7 @@ HOW
             }
             if extra.is_empty() {
                 // Nothing of the last check's: neither files nor git configuration.
-                let _ = std::fs::remove_dir_all(&dir);
+                g::wipe(&dir)?;
                 std::fs::create_dir_all(&dir)?;
                 g::stand_at(&dir.join("tree"), &self.places.line(), &candidate)?;
             }

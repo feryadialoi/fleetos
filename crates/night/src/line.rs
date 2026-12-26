@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::check::{Bench, Seen};
 use crate::engine::Night;
 use crate::git::Merged;
-use crate::suite::{Expect, Tests, bare, judge, parse};
+use crate::suite::{Expect, Tests, bare, complete, judge, parse};
 use crate::{Aside, Change, Event, Probe, ProbeRun, Result, Stage, SuiteFormat, SuiteRun, git, other};
 
 /// Reds in a row, each of another change, after which the line asks whether the tip itself
@@ -184,7 +184,7 @@ impl Line {
         (runs.join("line"), runs.join("lb"))
     }
 
-    /// The suite on `commit`, and whether it ran to its end.
+    /// The suite on `commit`, and whether it ran to its end and named all that failed.
     fn suite(&self, n: &Night, commit: &str, expect: &Expect) -> Result<(SuiteRun, Tests, bool)> {
         let (tree, build) = Self::tree(n);
         git::stand_at(&tree, &n.places.line(), commit)?;
@@ -192,7 +192,11 @@ impl Line {
         let ran = n.runner.run(&set.suite, &tree, &build, set, Duration::from_secs(set.suite_wall_s), &n.stop)?;
         let (mut run, tests) = judge(set.format, commit, &ran, &moved(expect, &parse(set.format, &ran.output)));
         run.passed = tests.passed.len();
-        Ok((run, tests, ran.code.is_some()))
+        let ended = match set.format {
+            SuiteFormat::Exit => ran.code.is_some(),
+            SuiteFormat::Cargo => complete(&ran.output, ran.code, &tests.failed),
+        };
+        Ok((run, tests, ended))
     }
 
     /// The suite on `commit`, what failed asked once more if it is `most` tests or fewer. `None`:
@@ -257,6 +261,11 @@ impl Line {
             set.rerun.replace("{tests}", &names.join(" "))
         };
         let ran = n.runner.run(&command, &tree, &build, set, Duration::from_secs(set.suite_wall_s), &n.stop)?;
+        // One that leaves early may have said anything before. How the run ended is no matter:
+        // not every test binary takes the names.
+        if set.format == SuiteFormat::Cargo && !complete(&ran.output, Some(0), &BTreeSet::new()) {
+            return Ok(Tests::default());
+        }
         Ok(parse(set.format, &ran.output))
     }
 
@@ -356,6 +365,9 @@ impl Line {
 
     /// The last look: the probes, then the suite, on the final tip.
     pub fn close(&mut self, n: &Night) -> Result<()> {
+        // From nothing but the commits: no file or build that code of the night left behind.
+        git::wipe(&n.places.runs())?;
+        self.verified = None;
         while self.verify(n, false)? {
             if n.stop.is_set() {
                 return Ok(());
@@ -373,9 +385,6 @@ impl Line {
                 probes.extend(i.probes.iter().filter(ran).map(|p| (*item, p.clone())));
             }
         }
-        // From nothing but the commit: no file or build left from the night.
-        let (tree, _) = Self::tree(n);
-        let _ = std::fs::remove_dir_all(&tree);
         let expect = self.expect(n, &state.tip);
         let Some((run, ..)) = self.tested(n, &state.tip, &expect, AGAIN)? else { return Ok(()) };
         for (item, name, why) in &self.void {
