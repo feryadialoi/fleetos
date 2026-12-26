@@ -196,6 +196,13 @@ fn binary_of(rest: &str) -> String {
     format!("{krate}{name}:{source}").replace(' ', "_")
 }
 
+/// A key as it was before it said the crate and the source file: `t one`.
+fn short(key: &str) -> String {
+    let (binary, test) = key.split_once(' ').unwrap_or(("", key));
+    let name = if binary.starts_with("doc:") { binary } else { binary.split(':').next().unwrap_or(binary) };
+    format!("{} {test}", name.rsplit('/').next().unwrap_or(name))
+}
+
 /// Whether a cargo run told all that happened in it. Each binary that began must have said how
 /// its tests ended, in numbers that fit the lines above; one that crashed, or left before its
 /// end, has not. And a run that did not exit well must have failed because of tests in `known`
@@ -254,7 +261,9 @@ pub struct Expect {
 /// Judge a run of the suite on `commit`.
 pub fn judge(format: SuiteFormat, commit: &str, ran: &Ran, expect: &Expect) -> (SuiteRun, Tests) {
     let tests = parse(format, &ran.output);
-    let new: Vec<String> = tests.failed.difference(&expect.known).cloned().collect();
+    // A night begun by an earlier version knows its tests by their shorter names.
+    let known: BTreeSet<String> = tests.failed.iter().filter(|t| expect.known.contains(*t) || expect.known.contains(&short(t))).cloned().collect();
+    let new: Vec<String> = tests.failed.difference(&known).cloned().collect();
     let gone: Vec<&String> = expect
         .present
         .iter()
@@ -262,7 +271,7 @@ pub fn judge(format: SuiteFormat, commit: &str, ran: &Ran, expect: &Expect) -> (
         .collect();
     let whole = match format {
         SuiteFormat::Exit => ran.code == Some(0),
-        SuiteFormat::Cargo => complete(&ran.output, ran.code, &expect.known),
+        SuiteFormat::Cargo => complete(&ran.output, ran.code, &known),
     };
     let green = whole && new.is_empty() && gone.is_empty();
     let mut tail = String::new();
@@ -271,7 +280,7 @@ pub fn judge(format: SuiteFormat, commit: &str, ran: &Ran, expect: &Expect) -> (
             let names: Vec<&str> = gone.iter().take(20).map(|s| s.as_str()).collect();
             tail = format!("{} tests that ran before did not run: {}\n", gone.len(), names.join(", "));
         }
-        if format == SuiteFormat::Cargo && !whole && new.is_empty() && gone.is_empty() {
+        if format == SuiteFormat::Cargo && !complete(&ran.output, ran.code, &tests.failed) {
             tail.push_str("the run does not account for all of its tests: a test binary crashed or left before its end, or something other than a named test failed\n");
         }
         if ran.timed_out {
@@ -284,7 +293,7 @@ pub fn judge(format: SuiteFormat, commit: &str, ran: &Ran, expect: &Expect) -> (
         green,
         passed: tests.passed.len(),
         failed: new,
-        known: tests.failed.intersection(&expect.known).cloned().collect(),
+        known: known.into_iter().collect(),
         flaky: Vec::new(),
         seconds: ran.seconds,
         tail,
@@ -344,6 +353,10 @@ test three - should panic ... ok
     fn a_failure_known_from_the_start_does_not_block_and_a_new_one_does() {
         let known = Expect { known: ["a_lib:src/lib.rs x::two".to_owned()].into(), ..Expect::default() };
         assert!(judge(SuiteFormat::Cargo, "c", &ran(101, OUT), &known).0.green);
+        // As a journal of before has it.
+        let old = Expect { known: ["a_lib x::two".to_owned()].into(), ..Expect::default() };
+        assert!(judge(SuiteFormat::Cargo, "c", &ran(101, OUT), &old).0.green);
+        assert_eq!(short("a-crate/t:tests/t.rs#2 one"), "t one");
         assert!(!judge(SuiteFormat::Cargo, "c", &ran(101, OUT), &Expect::default()).0.green);
         // A build that breaks names no failing test: still not green.
         assert!(!judge(SuiteFormat::Cargo, "c", &ran(101, "error: could not compile"), &known).0.green);

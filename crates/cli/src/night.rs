@@ -375,7 +375,17 @@ async fn serve(paths: Paths, id: String, zone: time::UtcOffset) -> ExitCode {
         Ok(f) => f,
         Err(e) => return crate::fail(e),
     };
-    if lock.try_lock().is_err() {
+    // fleetosd takes it for a moment every few seconds to see whether an engine is there: held
+    // for longer than that, another engine has it.
+    let mut held = lock.try_lock().is_ok();
+    for _ in 0..10 {
+        if held {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        held = lock.try_lock().is_ok();
+    }
+    if !held {
         eprintln!("fleetos night: {id} is being run already");
         return ExitCode::SUCCESS;
     }

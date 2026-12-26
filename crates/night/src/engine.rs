@@ -46,6 +46,8 @@ pub struct Night {
     /// Something was recorded.
     news: Condvar,
     benches: Mutex<Vec<bool>>,
+    /// Why the owner's repository could not be given the tip, as last noted.
+    unshown: Mutex<Option<String>>,
 }
 
 struct Inner {
@@ -74,8 +76,43 @@ struct Kept {
     /// Probes that failed on it, run first the next time.
     failing: Vec<Probe>,
     steps: Vec<Step>,
-    /// Labels' texts the checker accepted, with why.
-    accepted: BTreeMap<String, String>,
+    /// What the checker accepted, by [`Question::key`].
+    accepts: BTreeMap<String, Accepted>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Accepted {
+    text: String,
+    why: String,
+}
+
+impl Kept {
+    /// Those of `questions` that were accepted, for the owner.
+    fn accepted(&self, questions: &[Question]) -> Vec<String> {
+        let one = |q: &Question| self.accepts.get(&q.key).map(|a| format!("{} Accepted because: {}", a.text, a.why));
+        questions.iter().filter_map(one).collect()
+    }
+}
+
+/// A change before its checker.
+struct Checking {
+    item: u32,
+    commit: String,
+    tip: String,
+    candidate: String,
+    /// All there is to accept by name, and what of it is still open.
+    questions: Vec<Question>,
+    asks: Vec<Question>,
+    kept: Kept,
+    /// Earlier probes that hold.
+    runs: Vec<ProbeRun>,
+    /// Claims of earlier probes that say nothing any more.
+    stale: Vec<String>,
+}
+
+/// Whether a probe was seen to fail without the change and to hold with it.
+fn shown(runs: &[ProbeRun]) -> bool {
+    runs.iter().any(|r| r.before == Some(false) && r.after)
 }
 
 /// Claims `n` build trees out of the night's few, and gives it back.
@@ -122,7 +159,7 @@ impl Night {
         let plan = state.plan.clone().ok_or_else(|| other("no such night"))?;
         let benches = Mutex::new(vec![false; plan.settings.slots.max(1)]);
         let inner = Mutex::new(Inner { journal, state, held: BTreeSet::new(), failed: None });
-        Ok(Night { places, plan, crew, runner, stop, jails, inner, news: Condvar::new(), benches })
+        Ok(Night { places, plan, crew, runner, stop, jails, inner, news: Condvar::new(), benches, unshown: Mutex::default() })
     }
 
     /// Run to the end. Returns early, with nothing lost, when the stop is set.
@@ -134,6 +171,14 @@ impl Night {
             self.record(Event::Restarted)?;
         }
         self.prepare()?;
+        // A check is begun anew, in a directory that another item's may get: no checker from
+        // before may still write there.
+        for (item, i) in &self.state().items {
+            if matches!(i.turn, Some((Role::Checker, ..))) {
+                self.crew.release(&format!("c{item}"));
+                self.crew.release(&format!("r{item}"));
+            }
+        }
         std::thread::scope(|scope| {
             let set = &self.plan.settings;
             scope.spawn(|| {
@@ -263,7 +308,33 @@ impl Night {
         let tip = self.state().tip;
         git(&self.places.line(), &["update-ref", "refs/heads/line", &tip])?;
         take(&self.places.mirror(), &self.places.line(), &tip, "refs/heads/line")?;
-        take(&self.plan.repo, &self.places.line(), &tip, &format!("refs/heads/night/{}", self.plan.id))
+        self.show(&tip)
+    }
+
+    /// Move the owner's branch `night/<id>`. Git refuses while it is checked out somewhere, and
+    /// the repository may be away: neither is a reason to stop, so it is noted and tried again
+    /// at the next landing and at the end.
+    fn show(&self, tip: &str) -> Result<()> {
+        let (repo, line, id) = (&self.plan.repo, self.places.line(), &self.plan.id);
+        let Err(e) = take(repo, &line, tip, &format!("refs/heads/night/{id}")) else {
+            if self.unshown.lock().unwrap_or_else(|p| p.into_inner()).take().is_some() {
+                self.record(Event::Note { text: format!("The branch night/{id} is at the line's tip again.") })?;
+            }
+            return Ok(());
+        };
+        // `accept` needs the commits, whatever the branch says.
+        let there = take(repo, &line, tip, &format!("refs/night/{id}")).is_ok();
+        // Without the command, which names another commit each time.
+        let why = match e {
+            NightError::Git { stderr, .. } => stderr,
+            e => e.to_string(),
+        };
+        let noted = self.unshown.lock().unwrap_or_else(|p| p.into_inner()).replace(why.clone());
+        if noted.as_ref() != Some(&why) {
+            let at = if there { format!("its commits are at refs/night/{id}") } else { "its commits are only in the night's own repository".into() };
+            self.record(Event::Note { text: format!("The branch night/{id} could not be moved to the line's tip and is behind it; {at}: {why}") })?;
+        }
+        Ok(())
     }
 
     // ---- workers ----
@@ -348,13 +419,15 @@ impl Night {
             if !matches!(i.stage, Stage::Waiting | Stage::Working) {
                 return Ok(());
             }
-            if i.turn.is_none()
+            // A turn under way is waited for, whatever was reached since it began.
+            let resume = i.turn.filter(|(r, ..)| *r == Role::Worker).map(|(_, a, t)| (a, t));
+            if resume.is_none()
                 && let Some(why) = self.bounds()
             {
                 let why = if i.stage == Stage::Waiting { format!("not started: {why}") } else { format!("unfinished: {why}") };
                 return self.set_aside(item, Aside::Bounds(why));
             }
-            if self.paused() {
+            if resume.is_none() && self.paused()? {
                 self.wait(Duration::from_secs(5));
                 continue;
             }
@@ -366,7 +439,6 @@ impl Night {
                 continue;
             }
             let prompt = self.worker_prompt(item, i.feedback.as_deref());
-            let resume = i.turn.filter(|(r, ..)| *r == Role::Worker).map(|(_, a, t)| (a, t));
             let end = self.turn(item, Role::Worker, format!("w{item}"), dir.clone(), prompt, self.jails.worker(&dir)?, resume)?;
             match end.outcome {
                 Outcome::Stopped => return Ok(()),
@@ -380,7 +452,9 @@ impl Night {
                 }
                 Outcome::NotDone(why) => return self.set_aside(item, Aside::Refused(why)),
                 Outcome::Done => {
-                    self.dispute(item, &end.text)?;
+                    if !self.dispute(item, &end.text)? {
+                        return Ok(());
+                    }
                     self.hand_in(item, &dir)?;
                 }
             }
@@ -496,22 +570,23 @@ HOW
         }
     }
 
-    fn paused(&self) -> bool {
-        let until = self.lock().state.paused_until;
-        match until {
-            Some(u) if now_ms() / 1000 < u => true,
+    fn paused(&self) -> Result<bool> {
+        let mut inner = self.lock();
+        match inner.state.paused_until {
+            Some(u) if now_ms() / 1000 < u => Ok(true),
             Some(_) => {
-                let mut inner = self.lock();
                 // One of the threads says it.
-                if inner.state.paused_until.is_some()
-                    && let Ok(entry) = inner.journal.append(Event::Resumed)
-                {
-                    inner.state.apply(&entry);
-                }
-                false
+                let entry = inner.journal.append(Event::Resumed)?;
+                inner.state.apply(&entry);
+                Ok(false)
             }
-            None => false,
+            None => Ok(false),
         }
+    }
+
+    /// Whether the hour the night ends has come.
+    fn late(&self) -> bool {
+        self.plan.settings.until.is_some_and(|u| now_ms() / 1000 >= u)
     }
 
     fn pause(&self, until: Option<i64>, why: &str) -> Result<()> {
@@ -556,7 +631,7 @@ HOW
             "conflict",
             &format!(
                 "Other work has landed since you began, and yours now conflicts with it in: {}.\nRun `git pull --no-rebase origin line` and settle each conflict so that the result does all that both sides do: every field, state, case and test that either side added must still be there and still work, also where git joined the two without a word. Then run the tests of both sides and commit the merge.",
-                files.join(", ")
+                files.iter().map(|f| check::quoted(f)).collect::<Vec<_>>().join(", ")
             ),
             false,
         )
@@ -592,7 +667,7 @@ HOW
             let line = self.places.line();
             let met = merge_base(&line, &head, &state.tip)?;
             if !git_holds(&line, &["merge-base", "--is-ancestor", &met, old]) {
-                let mut kept = self.kept(item);
+                let mut kept = self.kept(item)?;
                 kept.steps.push(Step { base: merge_base(&line, old, &met)?, ours: met, theirs: old.to_owned() });
                 self.keep(item, &kept)?;
             }
@@ -609,8 +684,19 @@ HOW
         self.places.probes(item).join("kept.json")
     }
 
-    fn kept(&self, item: u32) -> Kept {
-        std::fs::read(self.kept_at(item)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn kept(&self, item: u32) -> Result<Kept> {
+        let at = self.kept_at(item);
+        let bytes = match std::fs::read(&at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Kept::default()),
+            read => read?,
+        };
+        if let Ok(kept) = serde_json::from_slice(&bytes) {
+            return Ok(kept);
+        }
+        // Without it the item is checked from the start, and a landed one is not called proven.
+        std::fs::rename(&at, at.with_extension("bad"))?;
+        self.record(Event::Note { text: format!("Item {item}: what was kept of its checks could not be read, so its earlier probes are lost.") })?;
+        Ok(Kept::default())
     }
 
     fn keep(&self, item: u32, kept: &Kept) -> Result<()> {
@@ -618,32 +704,54 @@ HOW
     }
 
     /// The probes that hold on a landed item's change.
-    pub fn probes_of(&self, item: u32) -> Vec<Probe> {
-        self.kept(item).holding
+    pub fn probes_of(&self, item: u32) -> Result<Vec<Probe>> {
+        Ok(self.kept(item)?.holding)
     }
 
     /// The worker says a claim against its work is not what the item asks: a second checker
-    /// decides, from the item alone.
-    fn dispute(&self, item: u32, said: &str) -> Result<()> {
+    /// decides, from the item alone. `false`: the stop was set before it had.
+    fn dispute(&self, item: u32, said: &str) -> Result<bool> {
         let Some(objection) = said.lines().find_map(|l| l.trim().trim_matches(['*', '`']).strip_prefix("DISPUTED:")) else {
-            return Ok(());
+            return Ok(true);
         };
-        let mut kept = self.kept(item);
+        let mut kept = self.kept(item)?;
         let mut standing = Vec::new();
         for probe in std::mem::take(&mut kept.failing) {
-            let dir = self.places.vault().join("referee").join(item.to_string());
-            std::fs::create_dir_all(&dir)?;
-            let prompt = check::referee(self.item(item), &probe.claim, objection.trim());
-            let end = self.turn(item, Role::Checker, format!("r{item}"), dir.clone(), prompt, self.jails.checker(&dir)?, None)?;
-            self.crew.release(&format!("r{item}"));
-            if end.outcome == Outcome::Done && check::falls(&end.text) {
+            let Some(falls) = self.referee(item, &probe.claim, objection.trim())? else { return Ok(false) };
+            if falls {
                 self.record(Event::Note { text: format!("Item {item}: a second checker dropped the claim \"{}\". The worker had said: {}", probe.claim, objection.trim()) })?;
             } else {
                 standing.push(probe);
             }
         }
         kept.failing = standing;
-        self.keep(item, &kept)
+        self.keep(item, &kept)?;
+        Ok(true)
+    }
+
+    /// Whether a second checker says that `claim` falls. `None`: the stop was set.
+    fn referee(&self, item: u32, claim: &str, objection: &str) -> Result<Option<bool>> {
+        let dir = self.places.vault().join("referee").join(item.to_string());
+        std::fs::create_dir_all(&dir)?;
+        while !self.stop.is_set() {
+            if self.paused()? {
+                if self.late() {
+                    return Ok(Some(false));
+                }
+                self.wait(Duration::from_secs(5));
+                continue;
+            }
+            let prompt = check::referee(self.item(item), claim, objection);
+            let end = self.turn(item, Role::Checker, format!("r{item}"), dir.clone(), prompt, self.jails.checker(&dir)?, None)?;
+            self.crew.release(&format!("r{item}"));
+            match end.outcome {
+                Outcome::Stopped => return Ok(None),
+                Outcome::Limit(until) => self.pause(until, &end.text)?,
+                Outcome::Done => return Ok(Some(check::falls(&end.text))),
+                Outcome::Broken(_) | Outcome::NotDone(_) => return Ok(Some(false)),
+            }
+        }
+        Ok(None)
     }
 
     // ---- checkers ----
@@ -709,7 +817,7 @@ HOW
         let loosened: Vec<String> = edits
             .iter()
             .filter(|e| check::raised_limit(e, text))
-            .map(|e| format!("- {} in {}\n  was: {}\n  now: {}", e.test.as_deref().unwrap_or("a shared limit"), e.file, e.before.join(" / "), e.after.join(" / ")))
+            .map(|e| format!("- {} in {}\n  was: {}\n  now: {}", check::quoted(e.test.as_deref().unwrap_or("a shared limit")), check::quoted(&e.file), check::quoted(&e.before.join(" / ")), check::quoted(&e.after.join(" / "))))
             .collect();
         if !loosened.is_empty() {
             return self.send_back(
@@ -719,7 +827,7 @@ HOW
                 true,
             );
         }
-        let mut kept = self.kept(item);
+        let mut kept = self.kept(item)?;
         let mut lost: Vec<Lost> = Vec::new();
         // This merge too: one without a conflict loses features as well.
         let here = (g::merge_base(&line, &tip, &commit)?, tip.clone(), commit.clone());
@@ -732,42 +840,65 @@ HOW
             }
         }
         let protected = gates::protected(&line, &tip, &candidate, text)?;
-        let mut asks = check::questions(&edits, &lost, &protected);
-        asks.retain(|q| !kept.accepted.contains_key(&q.text));
+        let questions = check::questions(&edits, &lost, &protected);
+        let asks: Vec<Question> = questions.iter().filter(|q| !kept.accepts.contains_key(&q.key)).cloned().collect();
 
         // Then what failed the last time, and what held.
         let mut runs: Vec<ProbeRun> = Vec::new();
+        let mut holding: Vec<Probe> = Vec::new();
+        let mut stale = Vec::new();
         {
             let Some(held) = self.bench_now(false) else { return Ok(()) };
             let bench = held.bench(self);
             let mut against = Vec::new();
             for probe in kept.failing.iter().chain(&kept.holding) {
+                if holding.iter().any(|h| h.name == probe.name) {
+                    continue;
+                }
                 let (seen, run) = bench.both(probe, &tip, &candidate)?;
                 if self.stop.is_set() {
                     return Ok(());
                 }
                 match seen {
                     Seen::Fails(said) => against.push(check::told(probe, &said)),
-                    Seen::Holds | Seen::Void(_) => runs.push(run),
+                    Seen::Holds => {
+                        runs.push(run);
+                        holding.push(probe.clone());
+                    }
+                    // It says nothing of the change as it is now, so it is kept no longer: once
+                    // landed, it would speak against the item.
+                    Seen::Void(_) => stale.push(probe.claim.clone()),
                 }
             }
             if !against.is_empty() {
                 return self.blocked(item, &against);
             }
         }
-        let healed = std::mem::take(&mut kept.failing);
-        for p in healed {
-            if !kept.holding.iter().any(|h| h.name == p.name) {
-                kept.holding.push(p);
-            }
-        }
+        kept.failing.clear();
+        kept.holding = holding;
         // Only the line had moved, it lost nothing on the way, and all that was tried still holds.
-        let moved_only = i.sent_back.last().is_some_and(|(s, _)| s == "conflict") && i.probes.iter().any(|p| p.after);
-        if moved_only && asks.is_empty() && runs.iter().all(|r| r.after) {
+        if i.only_conflicts
+            && asks.is_empty()
+            && stale.is_empty()
+            && (shown(&runs) || i.unprobed.is_some())
+            && let Some(checked) = &i.checked
+            && self.only_merged(checked, &commit, &tip)?
+        {
             self.keep(item, &kept)?;
-            return self.record(Event::Checked { item, commit, probes: runs, notes: i.notes.clone(), accepted: i.accepted.clone() });
+            let accepted = kept.accepted(&questions);
+            return self.record(Event::Checked { item, commit, probes: runs, notes: i.notes.clone(), accepted, unprobed: i.unprobed.clone() });
         }
-        self.ask_checker(item, lane, &tip, &candidate, &asks, kept)
+        self.ask_checker(lane, Checking { item, commit, tip, candidate, questions, asks, kept, runs, stale })
+    }
+
+    /// Whether `commit` is `checked` with the line merged in and nothing else: it differs from
+    /// what git makes of the two only in files that git could not merge.
+    fn only_merged(&self, checked: &str, commit: &str, tip: &str) -> Result<bool> {
+        let line = self.places.line();
+        let met = merge_base(&line, commit, tip)?;
+        let (tree, by_hand) = g::merged_tree(&line, checked, &met)?;
+        let changed = git(&line, &["diff", "--name-only", "--no-renames", "-z", &tree, commit])?;
+        Ok(changed.split('\0').filter(|f| !f.is_empty()).all(|f| by_hand.iter().any(|b| b == f)))
     }
 
     fn blocked(&self, item: u32, against: &[String]) -> Result<()> {
@@ -779,19 +910,26 @@ HOW
         )
     }
 
-    fn ask_checker(&self, item: u32, lane: usize, tip: &str, candidate: &str, asks: &[Question], mut kept: Kept) -> Result<()> {
-        let commit = self.state().items[&item].commit.clone().unwrap_or_default();
+    fn ask_checker(&self, lane: usize, case: Checking) -> Result<()> {
+        let Checking { item, commit, tip, candidate, questions, asks, mut kept, mut runs, stale } = case;
         let dir = self.places.check(lane);
         let seat = format!("c{item}");
+        let changed = git(&self.places.line(), &["diff", "--name-only", "--no-renames", "-z", &tip, &candidate])?;
+        let instructions: Vec<String> = changed.split('\0').filter(|f| check::instructs(f)).map(str::to_owned).collect();
         let mut extra = String::new();
         let mut broken = 0;
-        let mut again = false;
-        let (verdict, runs, against, notes) = loop {
+        // Verdicts that showed nothing: after two of one checker another is asked, twice too.
+        let mut empty = 0;
+        let (verdict, against, notes) = loop {
             if self.stop.is_set() {
                 self.crew.release(&seat);
                 return Ok(());
             }
-            if self.paused() {
+            if self.paused()? {
+                if self.late() {
+                    self.crew.release(&seat);
+                    return self.set_aside(item, Aside::Bounds("not checked: the hour the night ends was reached, and the account was out of usage until after it".into()));
+                }
                 self.wait(Duration::from_secs(5));
                 continue;
             }
@@ -799,10 +937,11 @@ HOW
                 // Nothing of the last check's: neither files nor git configuration.
                 g::wipe(&dir)?;
                 std::fs::create_dir_all(&dir)?;
-                g::stand_at(&dir.join("tree"), &self.places.line(), candidate)?;
+                g::stand_at(&dir.join("tree"), &self.places.line(), &candidate)?;
             }
             let _ = std::fs::remove_file(dir.join(check::VERDICT));
-            let mut prompt = check::brief(self.item(item), &dir, tip, candidate, asks, &self.plan.settings);
+            let asked = check::Case { base: &tip, candidate: &candidate, asks: &asks, instructions: &instructions, stale: &stale };
+            let mut prompt = check::brief(self.item(item), &dir, &asked, &self.plan.settings);
             if !extra.is_empty() {
                 prompt = format!("{extra}\n\nWhat you were asked, once more:\n\n{prompt}");
             }
@@ -822,19 +961,19 @@ HOW
                     broken += 1;
                     if broken >= BROKEN {
                         self.crew.release(&seat);
-                        return self.set_aside(item, Aside::Attempts(format!("it could not be checked: {why}")));
+                        return self.set_aside(item, Aside::Unchecked(format!("no verdict of its checker could be used: {why}")));
                     }
                     extra = format!("Your verdict could not be used: {why}. Give it again as asked.");
                     continue;
                 }
             };
-            let (mut runs, mut against, mut notes, mut void) = (Vec::new(), Vec::new(), v.notes.clone(), Vec::new());
+            let (mut against, mut notes, mut void) = (Vec::new(), v.notes.clone(), Vec::new());
             {
                 let Some(held) = self.bench_now(false) else { return Ok(()) };
                 let bench = held.bench(self);
                 kept.failing.clear();
                 for probe in &v.probes {
-                    let (seen, run) = bench.both(probe, tip, candidate)?;
+                    let (seen, run) = bench.both(probe, &tip, &candidate)?;
                     if self.stop.is_set() {
                         return Ok(());
                     }
@@ -842,6 +981,7 @@ HOW
                         Seen::Holds => {
                             kept.holding.retain(|p| p.name != probe.name);
                             kept.holding.push(probe.clone());
+                            runs.retain(|r| r.name != run.name);
                             runs.push(run);
                         }
                         Seen::Fails(said) => {
@@ -853,10 +993,27 @@ HOW
                 }
             }
             let short = |s: &str| s.chars().take(600).collect::<String>();
-            if runs.is_empty() && against.is_empty() && !again {
-                again = true;
-                let why: Vec<String> = void.iter().map(|(n, _, w)| format!("- {n}: {}", short(w))).collect();
-                extra = format!("None of your probes could be used: each must build and run from the root of the repository, add only new files, and when it fails print its `fails_with`.\n{}", why.join("\n"));
+            let open = |q: &&Question| !v.accept.iter().any(|a| a.label == q.label && !a.why.trim().is_empty());
+            for q in asks.iter().filter(open) {
+                against.push(format!("- The item does not call for this, and it may not land with it: your change {}", check::quoted(&q.text)));
+            }
+            // A block of which nothing could be run is neither proven nor refuted.
+            let unsaid = v.verdict == "block" && !void.is_empty() && void.len() == v.probes.len();
+            let excused = v.verdict == "pass" && v.probes.is_empty() && !v.unprobed.trim().is_empty();
+            if against.is_empty() && (unsaid || !(shown(&runs) || excused)) {
+                empty += 1;
+                let mut why: Vec<String> = void.iter().map(|(n, _, w)| format!("- {n} says nothing: {}", short(w))).collect();
+                why.extend(runs.iter().filter(|r| r.before == Some(true)).map(|r| format!("- {} holds without the change as well", r.name)));
+                if empty >= 4 {
+                    self.crew.release(&seat);
+                    return self.set_aside(item, Aside::Unchecked(format!("two checkers, asked twice each, gave no probe that shows whether it works.\n{}", why.join("\n"))));
+                }
+                if empty == 2 {
+                    self.crew.release(&seat);
+                    extra.clear();
+                } else {
+                    extra = format!("Your probes do not show whether the change works. Each must build and run from the root of the repository, add only new files, and print its `fails_with` when it fails; and at least one must fail without the change and hold with it.\n{}", why.join("\n"));
+                }
                 continue;
             }
             for (_, claim, why) in &void {
@@ -865,25 +1022,21 @@ HOW
             if v.verdict == "block" && against.is_empty() {
                 notes.push(format!("{}the checker would have blocked it, but nothing it tried failed when run: {}", crate::report::DID_NOT_HOLD, v.summary));
             }
-            break (v, runs, against, notes);
+            break (v, against, notes);
         };
         self.crew.release(&seat);
-        let mut against = against;
-        let mut accepted = self.state().items[&item].accepted.clone();
-        for q in asks {
-            match verdict.accept.iter().find(|a| a.label == q.label && !a.why.trim().is_empty()) {
-                Some(a) => {
-                    kept.accepted.insert(q.text.clone(), a.why.clone());
-                    accepted.push(format!("{} Accepted because: {}", q.text, a.why));
-                }
-                None => against.push(format!("- The item does not call for this, and it may not land with it: your change {}", q.text)),
+        for q in &asks {
+            if let Some(a) = verdict.accept.iter().find(|a| a.label == q.label && !a.why.trim().is_empty()) {
+                kept.accepts.insert(q.key.clone(), Accepted { text: q.text.clone(), why: a.why.clone() });
             }
         }
         self.keep(item, &kept)?;
         if !against.is_empty() {
             return self.blocked(item, &against);
         }
-        self.record(Event::Checked { item, commit, probes: runs, notes, accepted })
+        let accepted = kept.accepted(&questions);
+        let unprobed = (!shown(&runs)).then(|| verdict.unprobed.trim().to_owned());
+        self.record(Event::Checked { item, commit, probes: runs, notes, accepted, unprobed })
     }
 }
 

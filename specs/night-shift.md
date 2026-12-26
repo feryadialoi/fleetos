@@ -62,6 +62,18 @@ is doing is a fold of that journal, so a stop at any moment loses at most the tu
   Why: a checker that is wrong must not throw away good work.
   - AC-011: Given a verdict that blocks with a probe that passes when the engine runs it, then the
     change is not blocked by it, and the report says so.
+- R-020: A change lands only with a probe that fails without it and holds with it. A checker whose
+  probes show nothing is asked once more, then another checker is, and then the item is set aside.
+  A block of which no probe could be run is asked again the same way: it is no pass. Where no
+  command could show an item is done (words in a document, a workflow that runs elsewhere), the
+  verdict says why, and the report shows it as "no hidden probe".
+  - AC-026: Given verdicts whose probes never run, or hold without the change as well, when the
+    second checker gives no better, then the item is set aside; and given a verdict that says why
+    no probe can exist, then the change lands and the report gives that reason.
+- R-021: A change that only merged the line into work already checked needs no new checker. It is
+  that only if it differs from git's own merge of the two in no file but those git could not
+  merge, it came back for nothing but conflicts since its check, and every earlier probe still
+  runs and holds. A probe that no longer runs is dropped, and the checker is told what it claimed.
 - R-009: What blocked a change goes back to its worker as behaviour (what was tried, what was
   expected, what happened), never as the probe itself. After `attempts` tries (3) the item is set
   aside.
@@ -73,11 +85,16 @@ is doing is a fold of that journal, so a stop at any moment loses at most the tu
     it is refused and the worker is told to meet the limit.
   - AC-014: Given a change that deletes an existing test, and a verdict that does not name it,
     then it does not land.
+  What the checker accepts is that one edit, by its whole text before and after: another edit is
+  asked about again. Text shortened for a prompt says that it is. Text and file names out of a
+  change go into prompts as JSON strings, and the checker is told which files of the change
+  agents read as instructions.
 
 ### Landing
 
 - R-011: One merge line lands changes one after another, in the list's order among those ready.
-  The full suite runs on exactly the tree that becomes the new tip.
+  The full suite runs on exactly the tree that becomes the new tip: changes tested together land
+  in one journal entry.
   - AC-015: Given two changes that merge without a git conflict but break the build together, when
     both are ready, then only the first lands and the second goes back to its worker.
   - AC-016: Given several changes ready, when they are tested together and fail, then the line
@@ -89,11 +106,17 @@ is doing is a fold of that journal, so a stop at any moment loses at most the tu
     then it does not land and the worker is told which name was lost.
 - R-013: Failures the starting commit already had do not block; new ones do. A test that fails and
   then passes unchanged is recorded as flaky, by name, in the report.
+  A test that failed before and passes, twice, on a landed tree is no longer known to fail: it may
+  not break again. Flaky means that it passed when asked again and failed nowhere then. A suite
+  that names no tests is run once more as a whole. A run cut short is never taken for a result.
   - AC-018: Given a suite with one test failing before the night, when a good change is tested,
     then it lands.
 - R-014: At the end the suite and every landed item's probes run once more on the final tip. A
   landed item whose probe fails there is traced to the change that broke it, and that change is
-  taken out.
+  taken out. When it cannot be, the item is set aside as broken, still on the line, and the report
+  offers nothing to accept. A probe that can no longer run takes nothing out: the report says that
+  it shows nothing on the final commit. When the suite no longer runs on a tip that passed, the
+  machine is at fault and the engine stops with that error, blaming no item.
   - AC-019: Given a later change that breaks an earlier one's probe but no suite test, when the
     night closes, then the report does not list a feature that is no longer there as shipped.
 
@@ -107,6 +130,8 @@ is doing is a fold of that journal, so a stop at any moment loses at most the tu
 - R-016: Nothing reaches the owner's `main`, or any remote, without the owner's yes. The night
   lands on `night/<id>`; `fleetos night accept <id>` moves main there.
   - AC-021: Given a finished night, when it is not accepted, then main is where it was.
+  - AC-025: Given the owner has `night/<id>` checked out, so that git will not move it, when
+    changes land, then the night goes on, notes it, and keeps the commits at `refs/night/<id>`.
 
 ### Going on alone
 
@@ -119,6 +144,8 @@ is doing is a fold of that journal, so a stop at any moment loses at most the tu
     on and its attempt count is unchanged.
 - R-019: `max_cost_usd` and `until` bound a night. Once either is reached no new work starts, what
   is ready still lands, and the rest is set aside as not started or unfinished, its branch kept.
+  - AC-027: Given a checker out of usage until after `until`, when that hour comes, then its item
+    is set aside as not checked and the night closes.
   - AC-024: Given a cap that two items use up, when a third would start, then it is set aside with
     the cap as the reason.
 

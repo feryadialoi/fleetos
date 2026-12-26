@@ -123,7 +123,7 @@ pub struct Proof {
 pub struct SetAside {
     #[serde(flatten)]
     pub work: Work,
-    /// `attempts`, `refused`, `blocked`, `bounds`, `taken_out`, or `broken`: it is on the line, but
+    /// `attempts`, `refused`, `blocked`, `bounds`, `unchecked`, `taken_out`, or `broken`: it is on the line, but
     /// its probe fails at the end.
     pub kind: &'static str,
     pub why: String,
@@ -272,7 +272,9 @@ fn work(item: &Item, at: &ItemState) -> Work {
 fn shipped(work: Work, at: &ItemState, probes: Vec<Proof>, closed: bool, counts: bool) -> Shipped {
     let mut gaps = Vec::new();
     let shown = probes.iter().any(|p| p.before == Some(false) && p.after);
-    if probes.is_empty() {
+    if let Some(why) = at.unprobed.as_deref().filter(|_| !shown) {
+        gaps.push(format!("No hidden probe: {}", if why.is_empty() { "its checker gave no reason" } else { why }));
+    } else if probes.is_empty() {
         gaps.push("No probe was kept for it: nothing but the suite shows that it does what was asked.".into());
     } else if !shown && probes.iter().any(|p| p.before == Some(true) && p.after) {
         gaps.push(
@@ -367,6 +369,8 @@ fn aside(why: &Aside, items: &[Item], attempts: u32) -> (&'static str, String) {
             ("blocked", format!("It comes after item {on}{name}, which did not land."))
         }
         Aside::Bounds(what) => ("bounds", format!("The night reached its limit: {what}")),
+        Aside::Unchecked(what) => ("unchecked", format!("It could not be checked, so it did not land: {what}")),
+        Aside::Broken(what) => ("broken", format!("It landed and no longer works. Its change is still on the line. {what}")),
         Aside::TakenOut(what) => ("taken_out", format!("It had landed and was taken out again: {what}")),
     }
 }
@@ -458,6 +462,11 @@ fn needs_owner(m: &Morning) -> Vec<String> {
         "used up their tries. Read what stopped them; they may need a decision from you.",
     );
     say(
+        of("unchecked"),
+        "no check could show whether it works. Its branch is kept: look at it yourself.",
+        "no check could show whether they work. Their branches are kept: look at them yourself.",
+    );
+    say(
         of("taken_out"),
         "was taken out again after it landed. Hand it in again if you still want it.",
         "were taken out again after they landed. Hand them in again if you still want them.",
@@ -473,6 +482,13 @@ fn needs_owner(m: &Morning) -> Vec<String> {
         "shipped without a probe that shows the change works. Look at it yourself.",
         "shipped without a probe that shows the change works. Look at them yourself.",
     );
+    if m.finished {
+        say(
+            m.shipped.iter().filter(|s| s.shown && s.probes.iter().any(|p| p.at_end.is_none())).map(|s| s.work.id).collect(),
+            "a probe of it could not be used on the final commit. Look at it yourself.",
+            "probes of them could not be used on the final commit. Look at them yourself.",
+        );
+    }
     if m.finished && m.green != Some(true) {
         out.insert(0, "The final commit is not confirmed green. Do not accept it as it is.".into());
     }
