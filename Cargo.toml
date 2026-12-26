@@ -17,6 +17,7 @@ fleetos-adapters = { path = "crates/adapters" }
 fleetos-workers = { path = "crates/workers" }
 fleetos-rex-api = { path = "crates/rex" }
 fleetos-mesh = { path = "crates/mesh" }
+fleetos-night = { path = "crates/night" }
 
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
