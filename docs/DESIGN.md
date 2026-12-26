@@ -2038,3 +2038,16 @@ an effort, and choosing either in the consoles. (16.36 is the desktop app, on it
   waits on a CLI.
 
 Asks, wakes and schedules still choose by tier or model only.
+
+### 16.38 A typed order is never refused for lack of a task (built 2026-12-26)
+
+With no task running, a request that needed approval was refused at once, also when a person
+had typed the prompt in the pane (ten refusals of "push" and "release it" on 2026-12-26).
+specs/typed-prompt.md: a turn is typed when an Enter came through a viewer attached by the
+person's own terminal (`Caller::Free`, 16.24) in the 5 seconds before it began; fleetosd's own
+writes and a worker's or agent session's viewer never count. A typed turn's request goes to the
+policy: allowed is allowed, held is left to the CLI's own dialog in the pane (`Event::TypedApproval`,
+`Command::Defer`). A task dispatched meanwhile is held and typed when the turn ends and the
+prompt reports idle. The refusal for a turn the worker started itself stays, and says what to
+do next. agy follows the same rule. Limit: the one of 16.24, and an automatic turn that begins
+within 5 seconds of an unrelated Enter of the person's is taken for typed.

@@ -158,10 +158,11 @@ impl Daemon {
         self: &Arc<Self>,
         term: Arc<Terminal>,
         p: AttachParams,
+        person: bool,
         mut read: BufReader<OwnedReadHalf>,
         mut write: OwnedWriteHalf,
     ) -> std::io::Result<()> {
-        let (id, mut screen) = term.attach(p.rows, p.cols);
+        let (id, mut screen) = term.attach(p.rows, p.cols, person);
         // A viewer in a Rex pane: its label follows the worker while it is attached.
         let rex_block = p.rex_block.clone();
         if let Some(block) = &rex_block {

@@ -479,7 +479,7 @@ impl Protocol for Claude {
         }
         match cmd {
             Command::Prompt(t) => self.user(t, out),
-            Command::StopBackground => {}
+            Command::StopBackground | Command::Defer { .. } => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.interrupt(out);

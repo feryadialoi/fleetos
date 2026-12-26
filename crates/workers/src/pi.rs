@@ -193,7 +193,7 @@ impl Protocol for Pi {
     fn on_command(&mut self, cmd: Command, out: &mut Out) {
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
-            Command::StopBackground => {}
+            Command::StopBackground | Command::Defer { .. } => {}
             Command::Cancel if self.turn.busy => {
                 self.turn.after = None;
                 self.turn.cancelling = true;

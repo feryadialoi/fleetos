@@ -95,6 +95,9 @@ pub enum Command {
         allow: bool,
         note: Option<String>,
     },
+    /// Leave a request from [`Event::TypedApproval`] to the person at the worker's own
+    /// permission dialog (specs/typed-prompt.md). Only a terminal worker sends it.
+    Defer { request: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,6 +166,15 @@ pub enum Event {
         /// Shortened for display.
         detail: String,
         /// The whole request, for a decision that must see all of it (the approval policy).
+        full: String,
+    },
+    /// As [`Event::ApprovalNeeded`], but in a turn a person typed in the worker's own terminal
+    /// (specs/typed-prompt.md): a person is at the pane, so what the policy holds is left to
+    /// them with [`Command::Defer`], and what it allows is answered with [`Command::Answer`].
+    TypedApproval {
+        request: String,
+        tool: String,
+        detail: String,
         full: String,
     },
     /// A turn ended. `text` is the agent's final message of the turn.

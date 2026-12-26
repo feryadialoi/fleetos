@@ -16,8 +16,10 @@ use tokio::sync::{mpsc, oneshot};
 use super::*;
 
 /// What a worker is told when it asks for approval and no turn of a task is running.
-const NO_TASK_TO_ASK_FOR: &str = "No task is running, so nobody can approve this. End your \
-    turn now; do it in your next task if that one still needs it.";
+const NO_TASK_TO_ASK_FOR: &str = "No task is running and no person typed this turn, so nobody \
+    is asked. End your turn now. If this action is still needed, it goes in a task from your \
+    supervisor (fleetos dispatch), or the person types the order in this pane and answers the \
+    permission dialog there.";
 
 /// How a scheduled run's denied request starts: nobody watches a run on a timetable.
 const UNATTENDED: &str = "Unattended scheduled run";
@@ -2372,6 +2374,55 @@ impl Daemon {
                 }
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
+            Event::TypedApproval {
+                request,
+                tool,
+                detail,
+                full,
+            } => {
+                // A person typed this turn and is at the pane (specs/typed-prompt.md): what the
+                // policy allows runs, and what it holds is left to them at the CLI's own
+                // dialog. No supervisor is asked, and no task is involved.
+                let ctx = self
+                    .workers()
+                    .get(name)
+                    .map(|w| (w.info.cwd.clone(), w.commands.clone(), w.info.mode()));
+                let Some((cwd, commands, worker_mode)) = ctx else {
+                    return;
+                };
+                let live = self.live.get();
+                let verdict = approval_verdict(
+                    effective_mode(worker_mode, None),
+                    std::path::Path::new(&cwd),
+                    &tool,
+                    &full,
+                    &live.hold,
+                    &live.allow_tools,
+                    policy::Extra {
+                        read: &[],
+                        write: &[],
+                    },
+                );
+                match verdict {
+                    Verdict::Allow(rule) => {
+                        let _ = commands.send(Command::Answer { request, allow: true, note: None });
+                        self.event(
+                            None,
+                            name,
+                            "approval_auto",
+                            json!({ "tool": tool, "detail": detail, "rule": rule, "cwd": cwd }),
+                        );
+                    }
+                    Verdict::Ask(why) => {
+                        let _ = commands.send(Command::Defer { request });
+                        let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+                        let text = format!(
+                            "{tool} left to the person at the pane, who typed this turn{why}: {detail}"
+                        );
+                        self.event(None, name, "note", json!({ "text": text }));
+                    }
+                }
+            }
             Event::ApprovalSettled { request } => {
                 // Answered by a person in the worker's own terminal.
                 let mut settled = None;

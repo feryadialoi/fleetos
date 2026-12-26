@@ -545,7 +545,13 @@ impl Daemon {
                                 .map_err(std::io::Error::other)?;
                             buf.push(b'\n');
                             write.write_all(&buf).await?;
-                            return self.attached(term, p, lines.into_inner(), write).await;
+                            // Only the person's own terminal makes keys a person's: a worker
+                            // or an agent session above this worker may join, but is no one
+                            // who types a prompt (specs/typed-prompt.md R-001).
+                            let person = caller.as_ref().is_some_and(identity::Caller::is_person);
+                            return self
+                                .attached(term, p, person, lines.into_inner(), write)
+                                .await;
                         }
                         Err(e) => response(id, Err(e)),
                     }

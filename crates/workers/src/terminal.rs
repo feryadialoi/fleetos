@@ -61,6 +61,30 @@ const PASTE_GAP: Duration = Duration::from_millis(300);
 const READY_FALLBACK: Duration = Duration::from_secs(10);
 /// How long the hook of a held approval may wait for its answer.
 const APPROVAL_HOOK_TIMEOUT_S: u64 = 86_400;
+/// How long after a person's Enter in an attached viewer a turn that begins counts as the one
+/// they typed (specs/typed-prompt.md).
+const TYPED_WINDOW: Duration = Duration::from_secs(5);
+/// How long a held task's prompt waits for the prompt to report `idle` after a typed turn ended.
+const HELD_IDLE_WAIT: Duration = Duration::from_secs(2);
+
+/// The last Enter a person typed through a viewer they attached. Only `Terminal::typed` from a
+/// person's viewer sets it: what fleetosd writes itself never does.
+#[derive(Default)]
+struct PersonEnter(Option<std::time::Instant>);
+
+impl PersonEnter {
+    /// Keys from a person's viewer: an Enter among them is noted.
+    fn keys(&mut self, bytes: &[u8]) {
+        if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Use up the Enter: whether one came in the last `within`.
+    fn take(&mut self, within: Duration) -> bool {
+        self.0.take().is_some_and(|at| at.elapsed() <= within)
+    }
+}
 
 /// The hook events a terminal worker is started with.
 pub const HOOK_EVENTS: [&str; 7] = [
@@ -99,6 +123,8 @@ struct Inner {
     /// The dialog's chosen line when the last key went: no new key until the dialog has
     /// redrawn in answer to it.
     trust_seen: String,
+    /// The last Enter a person typed in a viewer they attached.
+    person_enter: PersonEnter,
 }
 
 /// What a viewer is sent: what the agent wrote, or the size its screen now has (which is the
@@ -113,6 +139,8 @@ struct Viewer {
     id: u64,
     tx: mpsc::UnboundedSender<Out>,
     size: (u16, u16),
+    /// Attached by the person, not by a worker or an agent session above this worker.
+    person: bool,
 }
 
 struct HookCall {
@@ -127,8 +155,14 @@ impl Terminal {
     }
 
     /// A new viewer of `rows` x `cols`: it gets the screen as it is now, then everything the
-    /// agent writes. The screen takes its size until another viewer is used.
-    pub fn attach(&self, rows: u16, cols: u16) -> (u64, mpsc::UnboundedReceiver<Out>) {
+    /// agent writes. The screen takes its size until another viewer is used. `person` is
+    /// whether the person attached it: only their Enter can start a typed turn.
+    pub fn attach(
+        &self,
+        rows: u16,
+        cols: u16,
+        person: bool,
+    ) -> (u64, mpsc::UnboundedReceiver<Out>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.lock();
         let id = inner.next_id;
@@ -137,6 +171,7 @@ impl Terminal {
             id,
             tx,
             size: (rows.max(1), cols.max(1)),
+            person,
         });
         if self.closed.load(Ordering::Relaxed) {
             // The screen as it was left, then the end.
@@ -159,8 +194,17 @@ impl Terminal {
             inner.active = Some(id);
             inner.fit();
         }
+        if inner.viewers.iter().any(|v| v.id == id && v.person) {
+            inner.person_enter.keys(bytes);
+        }
         let _ = inner.writer.write_all(bytes);
         let _ = inner.writer.flush();
+    }
+
+    /// Whether a person pressed Enter in a viewer they attached within `within`; the Enter is
+    /// used up by asking (specs/typed-prompt.md).
+    fn person_typed(&self, within: Duration) -> bool {
+        self.lock().person_enter.take(within)
     }
 
     /// Keys for the agent, as if typed in its own terminal.
@@ -469,6 +513,7 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
             size: (ROWS, COLS),
             trust_keys: 0,
             trust_seen: String::new(),
+            person_enter: PersonEnter::default(),
         }),
         hooks: hook_tx,
         // agy's trust dialog is answered from its OSC 7501 report, not the screen.
@@ -501,6 +546,9 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         transcript: None,
         offset: 0,
         turn: None,
+        held: None,
+        idle_seen: true,
+        held_at: None,
         perms: HashMap::new(),
         perm_calls: HashMap::new(),
         next: 0,
@@ -626,6 +674,9 @@ fn hook_settings(exe: &Path) -> Value {
 struct Turn {
     /// Started by fleetosd's prompt, not typed by a person in the terminal.
     ours: bool,
+    /// A person typed the prompt: an Enter from their own attached viewer came just before the
+    /// turn began (specs/typed-prompt.md). Never true with `ours`.
+    typed: bool,
     cancelling: bool,
     /// A steer: the prompt to type once the interrupted turn has stopped, as the same task.
     after: Option<String>,
@@ -642,6 +693,7 @@ impl Turn {
     fn new(ours: bool) -> Turn {
         Turn {
             ours,
+            typed: false,
             cancelling: false,
             waiting: None,
             after: None,
@@ -665,6 +717,15 @@ struct Driver {
     /// How far the transcript has been read.
     offset: u64,
     turn: Option<Turn>,
+    /// A task's prompt held while a turn a person typed is open: typed once it has ended
+    /// (specs/typed-prompt.md R-007).
+    held: Option<String>,
+    /// The prompt reported `idle` since the last turn ended, so the next prompt is not typed
+    /// into the end of that one.
+    idle_seen: bool,
+    /// When the turn ended that a prompt was held behind: it is typed without waiting for
+    /// `idle` once `HELD_IDLE_WAIT` has passed.
+    held_at: Option<tokio::time::Instant>,
     /// Approvals waiting on fleetosd: request id -> the hook's reply.
     perms: HashMap<String, oneshot::Sender<String>>,
     /// Each open approval's call, as `call_of` gives it, so a parallel call's end does not
@@ -688,6 +749,10 @@ impl Driver {
         let mut commands_open = true;
         let code = loop {
             let fallback = self.ready_by;
+            let held_wake = self
+                .held_at
+                .filter(|_| self.held.is_some() && self.turn.is_none())
+                .map(|at| at + HELD_IDLE_WAIT);
             tokio::select! {
                 code = &mut exit => break code.ok().flatten(),
                 _ = &mut kill => {
@@ -702,7 +767,10 @@ impl Driver {
                 Some(s) = status.recv() => self.on_status(s).await,
                 _ = async { tokio::time::sleep_until(fallback.unwrap_or_else(tokio::time::Instant::now)).await },
                     if fallback.is_some() && !self.ready => self.become_ready().await,
+                _ = async { tokio::time::sleep_until(held_wake.unwrap_or_else(tokio::time::Instant::now)).await },
+                    if held_wake.is_some() => {}
             }
+            self.type_held().await;
         };
         for (_, reply) in self.perms.drain() {
             let _ = reply.send(String::new());
@@ -735,10 +803,36 @@ impl Driver {
     }
 
     async fn on_command(&mut self, cmd: Command) {
-        if !self.ready && !matches!(cmd, Command::Answer { .. }) {
+        if !self.ready && !matches!(cmd, Command::Answer { .. } | Command::Defer { .. }) {
             self.backlog.push(cmd);
             return;
         }
+        // A turn a person typed is open: a task's prompt waits for it, and a cancel of that
+        // task never interrupts the person's turn (specs/typed-prompt.md R-007).
+        if self.turn.as_ref().is_some_and(|t| t.typed) {
+            match cmd {
+                Command::Prompt(text) | Command::Steer(text) => {
+                    self.hold(text);
+                    return;
+                }
+                Command::Cancel => {
+                    if self.held.take().is_some() {
+                        self.emit(Event::TurnEnded {
+                            outcome: Outcome::Cancelled,
+                            text: String::new(),
+                            usage: None,
+                        });
+                    }
+                    return;
+                }
+                other => return self.on_command_turn(other).await,
+            }
+        }
+        self.on_command_turn(cmd).await
+    }
+
+    /// A command that is no task prompt held behind a typed turn.
+    async fn on_command_turn(&mut self, cmd: Command) {
         // Waiting on background commands, no turn runs: a steer is typed at once, a cancel or
         // the end of the wait ends the task now.
         if let Some(waited) = self.turn.as_ref().and_then(|t| t.waiting.clone()) {
@@ -763,7 +857,7 @@ impl Driver {
                     self.end_turn(Outcome::Done, Some(waited));
                     return;
                 }
-                Command::Answer { .. } => {}
+                Command::Answer { .. } | Command::Defer { .. } => {}
             }
         }
         match cmd {
@@ -784,6 +878,14 @@ impl Driver {
                 }
             }
             Command::StopBackground => {}
+            Command::Defer { request } => {
+                // agy's own dialog is up in the pane already. Claude's dialog is waiting on
+                // this hook, which prints nothing so that the dialog stays for the person.
+                self.perm_calls.remove(&request);
+                if let Some(reply) = self.perms.remove(&request) {
+                    let _ = reply.send(String::new());
+                }
+            }
             Command::Answer {
                 request,
                 allow,
@@ -816,7 +918,59 @@ impl Driver {
         // What the transcript gained since the last turn belongs to that turn.
         self.read_transcript(false);
         self.turn = Some(Turn::new(true));
+        // An Enter of the person's from before is not this turn's.
+        self.term.person_typed(Duration::ZERO);
         self.type_text(text).await;
+    }
+
+    /// A task's prompt while a turn a person typed is open: kept for when it ends, a second
+    /// one (a steer) joining the first (specs/typed-prompt.md R-007).
+    fn hold(&mut self, text: String) {
+        match self.held.as_mut() {
+            Some(held) => {
+                held.push_str("\n\n");
+                held.push_str(&text);
+            }
+            None => {
+                self.held = Some(text);
+                self.emit(Event::Note {
+                    text: "a turn typed in the terminal is open: the task waits for it to end".into(),
+                });
+            }
+        }
+    }
+
+    /// Type the prompt held behind a typed turn once no turn is open.
+    async fn type_held(&mut self) {
+        let waited = self.held_at.is_some_and(|at| at.elapsed() >= HELD_IDLE_WAIT);
+        if self.turn.is_some() || !self.ready || !(self.idle_seen || waited) {
+            return;
+        }
+        let Some(text) = self.held.take() else { return };
+        self.emit(Event::Note {
+            text: "the turn typed in the terminal ended: starting the task".into(),
+        });
+        self.start_turn(&text).await;
+    }
+
+    /// A turn began that fleetosd did not start: it is a person's when their Enter, typed in
+    /// a viewer they attached, came just before (specs/typed-prompt.md R-001).
+    fn adopt_typed(&mut self) {
+        let typed = self.turn.as_ref().is_some_and(|t| !t.ours && !t.typed)
+            && self.term.person_typed(TYPED_WINDOW);
+        if typed && let Some(t) = self.turn.as_mut() {
+            t.typed = true;
+        }
+    }
+
+    /// Ask for approval of a request: as a task's, or as a person's when they typed the turn.
+    fn ask(&self, request: String, tool: String, detail: String, full: String) {
+        let typed = self.turn.as_ref().is_some_and(|t| t.typed);
+        self.emit(if typed {
+            Event::TypedApproval { request, tool, detail, full }
+        } else {
+            Event::ApprovalNeeded { request, tool, detail, full }
+        });
     }
 
     /// Paste `text` into the prompt and press Enter.
@@ -845,6 +999,9 @@ impl Driver {
     }
 
     async fn on_status(&mut self, s: Status) {
+        if s.state == "idle" {
+            self.idle_seen = true;
+        }
         if self.kind == AgentKind::Agy {
             self.on_agy_status(&s).await;
         }
@@ -861,8 +1018,10 @@ impl Driver {
                 }
             }
             "working" if self.turn.is_none() && self.ready => {
-                // A person typed a prompt in the terminal.
+                // A turn fleetosd did not start: a person typed a prompt in the terminal, or
+                // the CLI began one of its own.
                 self.turn = Some(Turn::new(false));
+                self.adopt_typed();
             }
             _ => {}
         }
@@ -880,12 +1039,7 @@ impl Driver {
                 self.next += 1;
                 let request = format!("terminal-{}", self.next);
                 let (tool, detail) = dialog_request(&msg);
-                self.emit(Event::ApprovalNeeded {
-                    request: request.clone(),
-                    tool,
-                    detail,
-                    full: msg,
-                });
+                self.ask(request.clone(), tool, detail, msg);
                 self.dialog = Some(request);
             }
             // Its dialog went away: answered in the terminal, or by fleetosd.
@@ -987,6 +1141,8 @@ impl Driver {
                 if self.turn.is_none() {
                     self.turn = Some(Turn::new(false));
                 }
+                // Claude reports `working` as well, but it may come after this hook.
+                self.adopt_typed();
                 let _ = reply.send(String::new());
             }
             "PreToolUse" => {
@@ -1001,12 +1157,12 @@ impl Driver {
                 self.next += 1;
                 let request = format!("terminal-{}", self.next);
                 let tool_input = input.get("tool_input").cloned().unwrap_or(json!({}));
-                self.emit(Event::ApprovalNeeded {
-                    request: request.clone(),
-                    tool: str_at(&input, "/tool_name").unwrap_or("tool").to_owned(),
-                    detail: crate::claude::approval_detail(&tool_input),
-                    full: text_of(&tool_input),
-                });
+                self.ask(
+                    request.clone(),
+                    str_at(&input, "/tool_name").unwrap_or("tool").to_owned(),
+                    crate::claude::approval_detail(&tool_input),
+                    text_of(&tool_input),
+                );
                 // Answered by Command::Answer, or released once answered in the terminal.
                 self.perm_calls.insert(request.clone(), call_of(&input));
                 self.perms.insert(request, reply);
@@ -1039,9 +1195,12 @@ impl Driver {
                 // Background commands still running: Claude wakes the session when they end,
                 // and the task goes on until then (specs/background-turn.md).
                 let jobs = running_jobs(&input);
+                // A turn a person typed is no task: it ends here, and what Claude starts when the
+                // command ends is a turn of its own.
                 if let Some(t) = self.turn.as_mut()
                     && !jobs.is_empty()
                     && !t.cancelling
+                    && !t.typed
                 {
                     if t.waiting.replace(last.unwrap_or_default()).is_none() {
                         self.emit(Event::Note {
@@ -1115,6 +1274,8 @@ impl Driver {
 
     fn end_turn(&mut self, outcome: Outcome, last: Option<String>) {
         let Some(turn) = self.turn.take() else { return };
+        self.idle_seen = false;
+        self.held_at = self.held.is_some().then(tokio::time::Instant::now);
         let outcome = if turn.cancelling && outcome == Outcome::Done {
             Outcome::Cancelled
         } else {
@@ -1280,5 +1441,78 @@ mod tests {
         let a = args(&spec, Path::new("/bin/fleetos"));
         assert!(a.iter().any(|x| x == "--dangerously-skip-permissions"));
         assert!(!a.iter().any(|x| x == "--permission-mode"));
+    }
+
+    /// A terminal around a real PTY running `cat`, with nothing driving it.
+    fn cat_terminal() -> (Arc<Terminal>, Box<dyn portable_pty::Child + Send + Sync>) {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("pty");
+        let child = pair
+            .slave
+            .spawn_command(CommandBuilder::new("cat"))
+            .expect("cat");
+        drop(pair.slave);
+        let writer = pair.master.take_writer().expect("writer");
+        let (hooks, _) = mpsc::unbounded_channel();
+        let term = Arc::new(Terminal {
+            inner: Mutex::new(Inner {
+                writer,
+                master: pair.master,
+                screen: vt100::Parser::new(ROWS, COLS, SCROLLBACK),
+                viewers: Vec::new(),
+                next_id: 0,
+                active: None,
+                size: (ROWS, COLS),
+                trust_keys: 0,
+                trust_seen: String::new(),
+                person_enter: PersonEnter::default(),
+            }),
+            hooks,
+            trusted: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+        });
+        (term, child)
+    }
+
+    // spec: typed-prompt.AC-001
+    #[test]
+    fn a_persons_enter_is_noted_once_and_for_a_while() {
+        let mut e = PersonEnter::default();
+        e.keys(b"push");
+        assert!(!e.take(TYPED_WINDOW), "no Enter yet");
+        e.keys(b"push\r");
+        assert!(e.take(TYPED_WINDOW));
+        assert!(!e.take(TYPED_WINDOW), "used up by the turn it started");
+        e.keys(b"\n");
+        e.0 = std::time::Instant::now().checked_sub(TYPED_WINDOW * 2);
+        assert!(!e.take(TYPED_WINDOW), "too long ago");
+
+        let (term, mut child) = cat_terminal();
+        let (id, _rx) = term.attach(24, 80, true);
+        term.typed(id, b"push\r");
+        assert!(term.person_typed(TYPED_WINDOW), "from the person's own viewer");
+        let _ = child.kill();
+    }
+
+    // spec: typed-prompt.AC-002
+    #[test]
+    fn only_the_persons_viewer_makes_a_typed_turn() {
+        let (term, mut child) = cat_terminal();
+        // A worker or an agent session above this worker joined, and pressed Enter.
+        let (agent, _rx) = term.attach(24, 80, false);
+        term.typed(agent, b"push\r");
+        assert!(!term.person_typed(TYPED_WINDOW));
+        // What fleetosd writes itself: a task's prompt, a steer, mail, a dialog answer.
+        term.input(b"\x1b[200~push\x1b[201~");
+        term.input(b"\r");
+        term.write(b"\r");
+        assert!(!term.person_typed(TYPED_WINDOW));
+        let _ = child.kill();
     }
 }

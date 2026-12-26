@@ -75,6 +75,40 @@ for raw in sys.stdin:
         asking.join()
         hook("Stop", {"last_assistant_message": "hook let go: " + repr(answer.get("out")), "background_tasks": []})
         report("idle")
+    elif "PERM-TYPED" in line or "PERM-ALLOWED" in line or "PERM-FETCH" in line or "PERM-WEB" in line:
+        # A request in a turn a person typed. What the hook printed is kept in `perm-out`. When
+        # it printed nothing, Claude's own dialog is up and the person answers on the next line;
+        # a `y` runs the command (the file `ran`).
+        shell = {"PERM-TYPED": "git push origin main", "PERM-FETCH": "git fetch"}.get(line.split()[0], "ls")
+        call = {"tool_name": "Bash", "tool_input": {"command": shell}}
+        if "PERM-WEB" in line:
+            shell = "https://example.com"
+            call = {"tool_name": "WebFetch", "tool_input": {"url": shell}}
+        out = hook("PermissionRequest", call)
+        open("perm-out", "a").write(repr(out) + "\n")
+        if not out:
+            open("dialog-open", "w").write("")
+            answer = sys.stdin.readline()
+            open("dialog-answer", "w").write(repr(answer))
+            if answer.strip() == "y":
+                open("ran", "w").write(shell)
+        elif '"allow"' in out:
+            open("ran", "w").write(shell)
+        hook("PostToolUse", call)
+        hook("Stop", {"last_assistant_message": "typed turn done", "background_tasks": []})
+        report("idle")
+    elif "AUTO-PERM" in line:
+        # The task ends at once; a second later Claude starts a turn of its own that asks.
+        def auto():
+            hook("UserPromptSubmit", {"prompt": "<task-notification>b1 completed</task-notification>"})
+            report("working")
+            out = hook("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "git push origin main"}})
+            open("auto-out", "w").write(out)
+            hook("Stop", {"last_assistant_message": "auto turn done", "background_tasks": []})
+            report("idle")
+        threading.Timer(1.0, auto).start()
+        hook("Stop", {"last_assistant_message": "did: " + line[:40], "background_tasks": []})
+        report("idle")
     elif "BG-JOB" in line or "BG-LONG" in line:
         job = {"id": "b1", "type": "shell", "status": "running", "description": "e2e suite"}
         running.append(job)
@@ -93,6 +127,31 @@ for raw in sys.stdin:
     else:
         hook("Stop", {"last_assistant_message": "did: " + line[:40], "background_tasks": list(running)})
         report("idle")
+"#;
+
+/// A stand-in agy: OSC 7501 only. A prompt with `PERM` in it ends in agy's own permission dialog
+/// (`blocked`, `kind=permission`), whose answer is the next line read: a key from fleetosd would
+/// arrive there too. The answer is kept in `dialog-answer`; every prompt in `prompts`.
+const AGY: &str = r#"#!/usr/bin/env python3
+import base64, sys
+def report(state, more=""):
+    sys.stdout.write("\x1b]7501;state=" + state + more + "\x07"); sys.stdout.flush()
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+report("idle", ":app=antigravity")
+for raw in sys.stdin:
+    line = raw.replace("\x1b[200~", "").replace("\x1b[201~", "").replace("\x1b", "").strip()
+    if not line:
+        continue
+    open("prompts", "a").write(line + "\n")
+    report("working", ":app=antigravity")
+    if "PERM" in line:
+        report("blocked", ":kind=permission:app=antigravity:msg=" + b64("Approve Bash: git push origin main"))
+        open("dialog-open", "w").write("")
+        open("dialog-answer", "w").write(repr(sys.stdin.readline()))
+        report("working", ":app=antigravity")
+    report("done", ":app=antigravity:msg=" + b64("did: " + line[:40]))
+    report("idle", ":app=antigravity")
 "#;
 
 /// A stand-in `rex` for `rex api call -s <block> <method> -`: it keeps one session view in
@@ -165,11 +224,14 @@ impl Daemon {
         std::fs::create_dir_all(&cwd).expect("cwd");
         let tui = dir.path().join("claude");
         common::write_script(&tui, TUI);
+        let agy = dir.path().join("agy");
+        common::write_script(&agy, AGY);
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n[workers]\nterminal = [\"claude\"]\n{workers}",
-                tui.display()
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\nagy = \"{}\"\n[workers]\nterminal = [\"claude\", \"agy\"]\n{workers}",
+                tui.display(),
+                agy.display()
             ),
         )
         .expect("config");
@@ -379,6 +441,7 @@ impl Daemon {
 }
 
 // spec: parallel-approval.AC-001
+// spec: typed-prompt.AC-006
 #[test]
 fn an_approval_stays_open_while_a_parallel_call_ends() {
     let d = Daemon::start();
@@ -557,4 +620,190 @@ fn a_failing_rex_never_fails_a_spawn() {
     let pane = spawned["pane"].as_str().unwrap_or_default();
     assert!(pane.starts_with("none: rex session.view"), "{spawned}");
     wait_for("the worker ready", || d.state(name) == "idle");
+}
+
+impl Daemon {
+    /// A worker of `kind` under `worktree` permissions, ready.
+    fn worker_of(&self, kind: &str) -> String {
+        let v = self.call(
+            "spawn",
+            json!({ "as": "human", "kind": kind, "cwd": self.cwd, "pane": false,
+                    "permissions": "worktree" }),
+        );
+        let name = v["name"].as_str().expect("name").to_owned();
+        wait_for("the worker ready", || self.state(&name) == "idle");
+        name
+    }
+
+    /// Join the worker's terminal as the person's own `fleetos attach` does.
+    fn attach(&self, worker: &str) -> std::os::unix::net::UnixStream {
+        use std::io::{Read, Write};
+        let mut viewer = std::os::unix::net::UnixStream::connect(Paths::new(&self.home).socket())
+            .expect("connect");
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach", "params": {
+            "worker": worker, "rows": 24, "cols": 80 } });
+        writeln!(viewer, "{req}").expect("attach");
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+        while viewer.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
+            answer.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&answer).contains("\"ok\":true"), "{answer:?}");
+        viewer
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.cwd.join(name)).unwrap_or_default()
+    }
+}
+
+/// Keys typed in an attached viewer, then Enter.
+fn type_line(viewer: &mut std::os::unix::net::UnixStream, text: &str) {
+    use std::io::Write;
+    let data = format!("{text}\r");
+    let mut frame = vec![0u8];
+    frame.extend((data.len() as u16).to_be_bytes());
+    frame.extend(data.as_bytes());
+    viewer.write_all(&frame).expect("keys");
+}
+
+// spec: typed-prompt.AC-003
+// spec: typed-prompt.AC-007
+#[test]
+fn an_order_typed_after_the_task_ended_reaches_the_dialog_and_runs_when_answered() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    assert_eq!(d.ended(&d.dispatch(&w, "first task"))["state"], "done");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-TYPED push it");
+    wait_for("the dialog", || d.cwd.join("dialog-open").exists());
+    // Nobody refused it, and no supervisor is asked: the hook printed nothing.
+    assert_eq!(d.file("perm-out"), "''\n");
+    assert!(d.open_requests().is_empty());
+    assert!(d.file("ran").is_empty());
+    // The person answers yes in the pane, and the command runs.
+    type_line(&mut viewer, "y");
+    wait_for("the command running", || d.file("ran") == "git push origin main");
+    assert_eq!(d.file("dialog-answer"), "'y\\n'");
+    // The worker takes its next task as before.
+    wait_for("the worker idle", || d.state(&w) == "idle");
+    let next = d.ended(&d.dispatch(&w, "next task"));
+    assert_eq!(next["state"], "done", "{next}");
+    assert!(next.to_string().contains("did: next task"), "{next}");
+}
+
+// spec: typed-prompt.AC-011
+#[test]
+fn a_typed_git_fetch_the_policy_does_not_cover_is_left_to_the_dialog() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-FETCH please");
+    // The worktree policy may allow it or hold it: either way it is not refused.
+    wait_for("the dialog or the command", || {
+        d.cwd.join("dialog-open").exists() || d.file("ran") == "git fetch"
+    });
+    if d.cwd.join("dialog-open").exists() {
+        type_line(&mut viewer, "y");
+    }
+    wait_for("git fetch running", || d.file("ran") == "git fetch");
+    assert!(d.open_requests().is_empty());
+}
+
+// spec: typed-prompt.AC-011
+#[test]
+fn a_typed_order_for_a_tool_the_policy_does_not_cover_is_left_to_the_dialog() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-WEB please");
+    wait_for("the dialog", || d.cwd.join("dialog-open").exists());
+    assert_eq!(d.file("perm-out"), "''\n");
+    assert!(d.open_requests().is_empty());
+    type_line(&mut viewer, "y");
+    wait_for("the tool running", || d.file("ran") == "https://example.com");
+}
+
+// spec: typed-prompt.AC-004
+#[test]
+fn a_typed_request_the_policy_allows_is_allowed_without_a_dialog() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-ALLOWED please");
+    wait_for("the command running", || d.file("ran") == "ls");
+    assert!(d.file("perm-out").contains("allow"), "{}", d.file("perm-out"));
+    assert!(!d.cwd.join("dialog-open").exists());
+}
+
+// spec: typed-prompt.AC-005
+#[test]
+fn a_turn_the_worker_started_itself_is_still_refused_at_once() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    // A person is attached, but typed nothing: the turn begins on its own.
+    let _viewer = d.attach(&w);
+    assert_eq!(d.ended(&d.dispatch(&w, "AUTO-PERM please"))["state"], "done");
+    wait_for("the refusal", || !d.file("auto-out").is_empty());
+    let out = d.file("auto-out");
+    assert!(out.contains("deny") && out.contains("No task is running"), "{out}");
+    assert!(out.contains("fleetos dispatch"), "it says what to do next: {out}");
+    assert!(d.open_requests().is_empty());
+}
+
+// spec: typed-prompt.AC-008
+#[test]
+fn a_task_dispatched_behind_a_typed_turn_waits_for_it_and_then_runs() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-TYPED push it");
+    wait_for("the dialog", || d.cwd.join("dialog-open").exists());
+    let task = d.dispatch(&w, "held task");
+    std::thread::sleep(Duration::from_millis(1500));
+    // Not typed into the open dialog, not lost.
+    assert!(!d.prompts().contains("held task"), "{}", d.prompts());
+    assert!(d.file("dialog-answer").is_empty());
+    let now = d.call("result", json!({ "as": "human", "task": task }));
+    assert_eq!(now["state"], "running", "{now}");
+    type_line(&mut viewer, "y");
+    let ended = d.ended(&task);
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert!(ended.to_string().contains("did: held task"), "{ended}");
+    assert_eq!(d.file("dialog-answer"), "'y\\n'");
+}
+
+// spec: typed-prompt.AC-009
+#[test]
+fn cancelling_a_task_held_behind_a_typed_turn_leaves_the_typed_turn_alone() {
+    let d = Daemon::start();
+    let w = d.worker_of("claude");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM-TYPED push it");
+    wait_for("the dialog", || d.cwd.join("dialog-open").exists());
+    let task = d.dispatch(&w, "held task");
+    std::thread::sleep(Duration::from_millis(500));
+    d.call("cancel", json!({ "as": "human", "task": task }));
+    assert_eq!(d.ended(&task)["state"], "cancelled");
+    type_line(&mut viewer, "y");
+    wait_for("the command running", || d.file("ran") == "git push origin main");
+    // No Escape reached the typed turn, and the held prompt was never typed.
+    assert_eq!(d.file("dialog-answer"), "'y\\n'");
+    assert!(!d.prompts().contains("held task"), "{}", d.prompts());
+}
+
+// spec: typed-prompt.AC-010
+#[test]
+fn agy_leaves_its_own_dialog_to_the_person_who_typed_the_turn() {
+    let d = Daemon::start();
+    let w = d.worker_of("agy");
+    let mut viewer = d.attach(&w);
+    type_line(&mut viewer, "PERM push it");
+    wait_for("agy's dialog", || d.cwd.join("dialog-open").exists());
+    std::thread::sleep(Duration::from_millis(1200));
+    // FleetOS pressed no key and listed no approval.
+    assert!(d.file("dialog-answer").is_empty(), "{}", d.file("dialog-answer"));
+    assert!(d.open_requests().is_empty());
+    type_line(&mut viewer, "y");
+    wait_for("the answer", || d.file("dialog-answer") == "'y\\n'");
 }

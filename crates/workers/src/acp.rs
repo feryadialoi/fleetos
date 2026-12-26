@@ -547,7 +547,7 @@ impl Protocol for Acp {
                 self.followed_up = false;
                 self.prompt(t, out)
             }
-            Command::StopBackground => {}
+            Command::StopBackground | Command::Defer { .. } => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.cancel(out);
