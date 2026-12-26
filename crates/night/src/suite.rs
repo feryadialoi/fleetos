@@ -31,6 +31,18 @@ pub struct Ran {
     pub timed_out: bool,
 }
 
+/// Git settings, by environment, under which a commit never asks for a key: at night nobody can
+/// type a passphrase, and the jail may hide the signing program. Added to those already there.
+pub fn unsigned() -> Vec<(String, String)> {
+    let n: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), (n + 2).to_string())];
+    for (i, key) in ["commit.gpgsign", "tag.gpgsign"].iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{}", n + i), (*key).to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{}", n + i), "false".to_string()));
+    }
+    env
+}
+
 impl Runner {
     /// Run `sh -c command` in `dir`, its builds in `build`, for at most `wall`.
     pub fn run(&self, command: &str, dir: &Path, build: &Path, set: &Settings, wall: Duration, stop: &Stop) -> Result<Ran> {
@@ -50,6 +62,7 @@ impl Runner {
         for var in &set.slot_env {
             c.env(var, build.join("target"));
         }
+        c.envs(unsigned());
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("FLEETOS_") {
                 c.env_remove(k);

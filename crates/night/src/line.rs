@@ -191,7 +191,7 @@ impl Line {
 
     fn tree(n: &Night) -> (PathBuf, PathBuf) {
         let runs = n.places.runs();
-        (runs.join("line"), runs.join("line-build"))
+        (runs.join("line"), runs.join("lb"))
     }
 
     fn suite(&self, n: &Night, commit: &str, expect: &Expect) -> Result<(SuiteRun, Tests)> {

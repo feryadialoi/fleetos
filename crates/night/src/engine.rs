@@ -92,7 +92,7 @@ impl BenchHeld<'_> {
             set: &night.plan.settings,
             line: night.places.line(),
             tree: dir.join(format!("bench-{}", self.n)),
-            build: dir.join(format!("bench-{}-build", self.n)),
+            build: dir.join(format!("b{}", self.n)),
             stop: &night.stop,
         }
     }
@@ -480,11 +480,12 @@ HOW
     /// An agent's builds go through the shims in `bin`, which wait for a build directory.
     fn build_env(&self, role: Role) -> Vec<(String, String)> {
         let bin = self.shims(role);
-        if !bin.is_dir() {
-            return Vec::new();
+        let mut env = crate::suite::unsigned();
+        if bin.is_dir() {
+            let path = std::env::var("PATH").unwrap_or_default();
+            env.push(("PATH".into(), format!("{}:{path}", bin.display())));
         }
-        let path = std::env::var("PATH").unwrap_or_default();
-        vec![("PATH".into(), format!("{}:{path}", bin.display()))]
+        env
     }
 
     /// Where the build shims of `role` are: `fleetos night` writes them (R-006).
