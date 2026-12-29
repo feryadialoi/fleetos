@@ -141,6 +141,20 @@ pub fn parse(kind: AgentKind, out: &str) -> Result<Vec<Model>, String> {
     }
 }
 
+/// Whether Claude Code itself says nobody is signed in. Any other answer, or none, counts as signed
+/// in: an older version has no such command.
+async fn signed_out(program: &str) -> bool {
+    let run = tokio::process::Command::new(program)
+        .args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), run).await else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|v| v["loggedIn"] == Value::Bool(false))
+}
+
 /// The lists the daemon has read, each kept for `KEEP`.
 #[derive(Default)]
 pub struct Lists {
@@ -151,7 +165,11 @@ impl Lists {
     /// `kind`'s models, from `program`'s list command unless one read lately is kept.
     pub async fn get(&self, kind: AgentKind, program: &str) -> Result<Vec<Model>, String> {
         let Some(args) = list_args(kind) else {
-            return Ok(claude());
+            return if signed_out(program).await {
+                Err("Claude Code is not logged in".into())
+            } else {
+                Ok(claude())
+            };
         };
         if let Some((at, models)) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&kind)
             && at.elapsed() < KEEP

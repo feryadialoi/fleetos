@@ -63,6 +63,7 @@ const DOOR_JS: &str = include_str!("../web/door.js");
 const VIEWS_JS: &str = include_str!("../web/views.js");
 const LISTS_JS: &str = include_str!("../web/lists.js");
 const PICKER_JS: &str = include_str!("../web/picker.js");
+const PLACE_JS: &str = include_str!("../web/place.js");
 /// The marks of Claude (Simple Icons, CC0) and Antigravity.
 const CLAUDE_LOGO: &str = include_str!("../web/logo/claude.svg");
 const AGY_LOGO: &[u8] = include_bytes!("../web/logo/agy.png");
@@ -455,6 +456,7 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "views.js" => asset("text/javascript; charset=utf-8", VIEWS_JS),
         "lists.js" => asset("text/javascript; charset=utf-8", LISTS_JS),
         "picker.js" => asset("text/javascript; charset=utf-8", PICKER_JS),
+        "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "claude.svg" => asset("image/svg+xml", CLAUDE_LOGO),
         "agy.png" => asset("image/png", AGY_LOGO),
         "opencode.svg" => asset("image/svg+xml", OPENCODE_LOGO),
@@ -470,8 +472,11 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
     }
 }
 
+/// Why it did not work, for the page to show. Never a 502: Cloudflare puts its own page in place
+/// of one, and the reason is lost on the way.
 fn error(code: StatusCode, message: impl Into<String>) -> Response {
-    (code, Json(json!({ "error": message.into() }))).into_response()
+    let code = if code == StatusCode::BAD_GATEWAY { StatusCode::FAILED_DEPENDENCY } else { code };
+    (code,Json(json!({ "error": message.into() }))).into_response()
 }
 
 /// The board: everything the page's main views show (specs/web-console.md).
@@ -1303,6 +1308,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/views.js", get(|s, h| static_file(s, h, "views.js")))
         .route("/lists.js", get(|s, h| static_file(s, h, "lists.js")))
         .route("/picker.js", get(|s, h| static_file(s, h, "picker.js")))
+        .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/logo/claude.svg", get(|s, h| static_file(s, h, "claude.svg")))
         .route("/logo/agy.png", get(|s, h| static_file(s, h, "agy.png")))
         .route("/logo/opencode.svg", get(|s, h| static_file(s, h, "opencode.svg")))

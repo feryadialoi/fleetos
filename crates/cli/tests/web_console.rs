@@ -222,6 +222,29 @@ fn the_box_chooses_the_agent_and_its_model() {
     assert_eq!(status, 200, "no model for a tier is no reason to refuse agentos: {got}");
 }
 
+// spec: web-console.AC-021
+#[test]
+fn an_agent_that_is_signed_out_says_so() {
+    let fleet = Fleet::new();
+    let claude = fleet.cwd().join("claude.sh");
+    write_script(&claude, "#!/bin/sh\n[ \"$1\" = auth ] && echo '{\"loggedIn\": false}' && exit 1\ncat >/dev/null\n");
+    let agentos = fleet.cwd().join("agentos.sh");
+    write_script(&agentos, "#!/bin/sh\necho 'default model: (unset)'\n");
+    let config = fleet.home.join("config.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    std::fs::write(&config, format!("{text}agentos = \"{}\"\n", agentos.display())).expect("config");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    // Not a 502: a proxy in front, such as Cloudflare, replaces that with a page of its own.
+    let (status, got) = page.ask("/api/models?kind=claude&host=", None);
+    assert_eq!(status, 424, "{got}");
+    assert!(got["error"].as_str().is_some_and(|e| e.contains("not logged in")), "{got}");
+    let (status, got) = page.ask("/api/models?kind=agentos&host=", None);
+    assert_eq!(status, 424, "{got}");
+    assert!(got["error"].as_str().is_some_and(|e| e.contains("listed no models")), "{got}");
+}
+
 // spec: web-console.AC-008
 #[test]
 fn moving_a_run_changes_only_the_time() {
