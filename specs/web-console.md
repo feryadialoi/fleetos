@@ -75,6 +75,13 @@ stateDiagram-v2
   signed out for example, the page says so and what to do.
   - AC-018: Given a model and an effort chosen in the box, when the work starts, then the agent runs
     with them.
+  - AC-021: Given Claude signed out or AgentOS without a model, when the page asks for its models, then
+    it gets the reason, with a status no proxy replaces by a page of its own.
+- R-021: With several computers the box names the one the work goes to. On a server's page that is a
+  joined laptop until the person chooses. One picks the computer first and then sees only its folders
+  and agents, a few folders at a time, can search them, and can type the path of any other. Start on an agent that cannot work there shows why instead.
+  Why: the box aimed at the server, where no agent was signed in, and only said "502"; and one list of
+  every folder on every computer was a long scroll.
 - R-020: Everywhere the page names an agent, its mark stands before the name. A kind without a mark of
   its own shows its first letter.
 - R-019: Every list the page opens has the same look and keys; none is the browser's own.

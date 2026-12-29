@@ -48,7 +48,7 @@ function agentPicker({ computer, changed }) {
     h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, h('img', { src, alt: '', width: 20, height: 20 }), label)));
   const search = h('input', { class: 'ds-input', type: 'search', placeholder: 'Search models', 'aria-label': 'Search models', autocomplete: 'off', spellcheck: 'false', oninput: () => draw() });
   const list = h('div', { class: 'models', role: 'listbox', 'aria-label': 'Model' }), effort = h('div', { class: 'efforts', role: 'group', 'aria-label': 'Effort' });
-  const panel = h('div', { id: 'agents', class: 'pop', popover: 'auto', role: 'dialog', 'aria-label': 'Which agent and model' }, kinds, h('div', { class: 'offer' }, search, list, effort));
+  const panel = h('div', { id: 'agents', class: 'pop split', popover: 'auto', role: 'dialog', 'aria-label': 'Which agent and model' }, kinds, h('div', { class: 'offer' }, search, list, effort));
   document.body.append(panel);
 
   const listOf = (kind) => lists.get(`${computer()}|${kind}`);
@@ -112,7 +112,7 @@ function agentPicker({ computer, changed }) {
     const [, label, src] = KINDS.find(([k]) => k === c.kind);
     if (logo.getAttribute('src') !== src) logo.src = src;
     const model = c.model || its?.tiers?.[c.tier]?.model;
-    const text = (model ? nameOf(its, model) : its ? label : `${label}, ${c.tier}`) + (c.effort ? `, ${(EFFORTS[c.effort] || c.effort).toLowerCase()}` : '');
+    const text = listOf(c.kind)?.error ? `${label} is not ready` : (model ? nameOf(its, model) : its ? label : `${label}, ${c.tier}`) + (c.effort ? `, ${(EFFORTS[c.effort] || c.effort).toLowerCase()}` : '');
     set(name, text);
     button.setAttribute('aria-label', `Agent: ${label}, ${text}`);
     button.title = text;
@@ -124,7 +124,7 @@ function agentPicker({ computer, changed }) {
     const focus = list.contains(document.activeElement) ? [...list.querySelectorAll('button')].indexOf(document.activeElement) : -1;
     const kindName = KINDS.find(([k]) => k === shown)[1];
     if (at.error) {
-      list.replaceChildren(h('p', { class: 'said' }, h('b', {}, `${kindName} is not ready on ${computer() || board?.host || 'this computer'}`), plain(at.error, kindName)), btn('Try again', () => load(shown)));
+      list.replaceChildren(h('p', { class: 'said' }, h('b', {}, `${kindName} is not ready on ${computer() || board?.host || 'this computer'}`), plain(at.error, kindName), board?.computers.some((x) => x.joined) ? ' Or choose a folder on another computer, in the list before this one.' : null), btn('Try again', () => load(shown)));
     } else if (!got) {
       list.replaceChildren(h('p', { class: 'said' }, 'Reading its models.'));
     } else {
@@ -151,10 +151,12 @@ function agentPicker({ computer, changed }) {
         e ? EFFORTS[e] || e : usual ? `Usual, ${(EFFORTS[usual] || usual).toLowerCase()}` : 'Usual')));
   }
 
+  const SIGNED_OUT = /sign in|log ?in|not logged in|auth/i, NO_MODELS = /listed no models/;
   // What its CLI said, without the command and the exit status.
   function plain(why, kindName) {
-    if (/sign in|log ?in|not logged in|auth/i.test(why)) return `Sign in to ${kindName} in a terminal on that computer first.`;
-    return cap(why.replace(/^.*? failed \(exit status: \d+\):\s*/s, '').replace(/^Error:\s*/, ''));
+    if (SIGNED_OUT.test(why)) return `Sign in to ${kindName} in a terminal on that computer first.`;
+    if (NO_MODELS.test(why)) return `It has no model to run there. Give it one in ${kindName}'s own settings on that computer.`;
+    return cap(why.replace(/^.*? failed \(exit status: \d+\):\s*/s, '').replace(/^Error:\s*/, '')).replace(/([^.!?])$/, '$1.');
   }
 
   function open() {
@@ -191,6 +193,13 @@ function agentPicker({ computer, changed }) {
       if (key === at) return;
       at = key;
       if (!lists.has(key)) load(chosen.kind); else draw();
+    },
+    /** True, and the reason shown, when the chosen agent surely cannot work there. */
+    refuses() {
+      const { kind } = current(), why = listOf(kind)?.error;
+      if (!why || !(SIGNED_OUT.test(why) || NO_MODELS.test(why))) return false;
+      open();
+      return true;
     },
     /** What to start: its kind, and a tier or a model, and an effort. */
     value: () => { const { kind, tier, model, effort: e } = current(); return { kind, tier, model, effort: e }; },

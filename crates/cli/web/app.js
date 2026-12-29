@@ -445,24 +445,18 @@ addEventListener('resize', () => { layout(); aim(); });
 
 const WHEN = ['Now', 'Weekdays at 09:00', 'Every day at 09:00', 'Mondays at 09:00', 'Every hour'];
 const said = h('input', { 'aria-label': 'What to do', autocomplete: 'off' });
-const target = dropdown({ 'aria-label': 'Who gets it' });
-const folder = h('input', { class: 'pick folder', 'aria-label': 'Folder', placeholder: '/path/to/project', spellcheck: 'false', autocomplete: 'off' });
-const picker = agentPicker({ computer: () => onHost(), changed: () => {} });
+const where = placePicker({ changed: (chosen) => { aim(); if (chosen) said.focus(); } });
+const picker = agentPicker({ computer: () => where.host(), changed: () => {} });
 const agent = picker.button;
 const when = dropdown({ 'aria-label': 'When' }, WHEN.map((w) => ({ value: w, text: w })));
 const more = btn('More choices', () => {
   const { kind, ...picked } = picker.value();
   // "Mondays at 09:00" fills the form's Repeat and At.
   const [repeat, at] = when.value.toLowerCase().replace(/^(?!week)(\w+day)s/, '$1').split(' at ');
-  showForm(when.value === 'Now' ? 'spawn' : 'schedule', cwd(), onHost(), null, kind, { ...picked, repeat, at });
+  showForm(when.value === 'Now' ? 'spawn' : 'schedule', where.cwd(), where.host(), null, kind, { ...picked, repeat, at });
 }, 'ds-btn-ghost');
 const send = h('button', { class: 'ds-btn ds-btn-primary', type: 'submit' }, 'Start');
-$('dock').append(h('div', { class: 'say' }, said, send), h('div', { class: 'opts' }, target, folder, agent, when, more));
-// New work is 'new:<computer>|<folder>', with no computer for this one and no folder for another.
-const fresh = () => target.value.startsWith('new:');
-const onHost = () => (fresh() ? target.value.slice(4).split('|')[0] : '');
-const elsewhere = () => fresh() && target.value.endsWith('|');
-const cwd = () => (elsewhere() ? folder.value.trim() : target.value.slice(target.value.indexOf('|') + 1));
+$('dock').append(h('div', { class: 'say' }, said, send), h('div', { class: 'opts' }, where.button, agent, when, more));
 // "every weekday at 8 ..." as the schedule it names, and the goal without those words.
 const TIMED = /\b(?:on )?(every ?day|daily|every weekday|weekdays|every morning|every hour|hourly|(?:every )?(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b(?:\s+at\s+(\d{1,2})(?::(\d\d))?\s*(am|pm)?)?[,:]?\s*/i;
 function heardWhen(text) {
@@ -481,7 +475,7 @@ function heardWhen(text) {
 }
 let picked = false;
 said.addEventListener('input', () => {
-  if (!fresh() || picked) return;
+  if (!where.fresh() || picked) return;
   const w = heardWhen(said.value)?.when;
   const was = when.classList.contains('heard');
   if (!w && !was) return;
@@ -494,54 +488,25 @@ function setWhen(w) {
   when.value = w;
 }
 when.addEventListener('change', () => { picked = true; when.classList.remove('heard'); aim(); });
-// What the person chose. It stays theirs while its computer is away, asleep for example.
-let wanted = localStorage.getItem('fleetos-target');
-target.addEventListener('change', () => { wanted = target.value; localStorage.setItem('fleetos-target', wanted); aim(); (elsewhere() ? folder : said).focus(); });
-function drawTargets() {
-  if (!board) return;
-  const key = JSON.stringify([board.projects, board.agents.map((a) => a.id), board.computers.map((c) => [c.id, c.joined])]);
-  if (drawTargets.key === key) return;
-  drawTargets.key = key;
-  // Two folders of one name are told apart by the folder above.
-  const twice = (p) => board.projects.filter((q) => q.name === p.name && q.host === p.host).length > 1;
-  const name = (p) => (twice(p) ? p.cwd.split('/').slice(-2).join('/') : p.name);
-  const places = [null, ...board.computers.filter((c) => c.joined).map((c) => c.id)];
-  // An empty "another folder" that nobody chose gives way to a project.
-  const now = elsewhere() && !folder.value ? '' : target.value;
-  target.choices = [
-    ...places.flatMap((host) => [
-      { group: places.length > 1 ? `New work on ${host || board.host}` : 'New work' },
-      ...board.projects.filter((p) => p.host === host).map((p) => ({ value: `new:${host || ''}|${p.cwd}`, label: name(p), text: `New work in ${name(p)}${on(host)}` })),
-      { value: `new:${host || ''}|`, label: 'Another folder', text: `New work in another folder${on(host)}` },
-    ]),
-    ...(board.agents.length ? [{ group: 'Tell an agent' }] : []),
-    ...board.agents.map((a) => ({ value: `to:${a.id}`, label: full(a.id), kind: kindOf(a.id), text: `Tell ${full(a.id)}` })),
-  ];
-  const first = board.projects[0];
-  const there = [wanted, now].find((v) => target.choices.some((c) => c.value === v));
-  if (there) target.value = there;
-  else if (first) target.value = `new:${first.host || ''}|${first.cwd}`;
-  aim();
-}
 function aim() {
-  const isNew = fresh();
+  const isNew = !board || where.fresh();
   said.placeholder = !isNew ? 'Tell it something' : phone() ? 'Say what you want done' : 'Say what you want done, such as: fix the login test that fails sometimes';
   set(send, isNew ? (when.value === 'Now' ? 'Start' : 'Turn on') : 'Send');
   for (const el of [agent, when, more]) el.hidden = !isNew;
-  folder.hidden = !elsewhere();
   if (isNew && board) picker.follow();
 }
 $('dock').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = said.value.trim();
   if (!text) { said.focus(); return; }
-  if (!fresh()) {
-    if (await act(send, () => post('/api/tell', { agent: target.value.slice(3), text }))) said.value = '';
+  if (!where.fresh()) {
+    if (await act(send, () => post('/api/tell', { agent: where.agent(), text }))) said.value = '';
     return;
   }
-  if (!cwd()) { toast('Say which folder first', true); folder.focus(); return; }
+  if (!where.cwd()) { where.open(); return; }
+  if (picker.refuses()) return;
   const timed = when.classList.contains('heard') && heardWhen(text);
-  const got = await act(send, () => post('/api/start', { goal: (timed && timed.rest) || text, cwd: cwd(), host: onHost() || null, ...picker.value(), when: when.value === 'Now' ? null : when.value }));
+  const got = await act(send, () => post('/api/start', { goal: (timed && timed.rest) || text, cwd: where.cwd(), host: where.host() || null, ...picker.value(), when: when.value === 'Now' ? null : when.value }));
   if (!got) return;
   said.value = '';
   picked = false;
@@ -558,7 +523,7 @@ function draw() {
   drawTop();
   drawHub();
   if (!moving) layout();
-  drawTargets();
+  if (board) where.follow(Boolean(said.value));
   for (const w of windows.values()) w.draw?.();
 }
 function show(view) {
