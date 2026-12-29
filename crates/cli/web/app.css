@@ -18,8 +18,9 @@ body{overflow:hidden}
 #top{position:fixed;inset:0 0 auto;z-index:5;display:flex;align-items:center;gap:14px;padding:18px 24px;pointer-events:none}
 #top>*{pointer-events:auto}
 #top>div:first-child{width:382px;flex:none}
-#top h1{font-size:20px;font-weight:600;letter-spacing:-.03em;line-height:1.2}
-#top p{font-size:13px;color:var(--ds-subtle)}
+#top h1{display:flex;align-items:center;gap:9px;font-size:20px;font-weight:600;letter-spacing:-.03em;line-height:1.2}
+#top h1 img{width:24px;height:24px}
+#top p{margin-top:4px;font-size:13px;color:var(--ds-subtle)}
 #top nav{display:flex;gap:8px;margin-left:auto}
 
 #stage{position:fixed;inset:0;overflow:hidden}
