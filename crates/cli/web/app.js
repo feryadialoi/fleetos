@@ -192,7 +192,7 @@ dress(localStorage.getItem('fleetos-theme') || (matchMedia('(prefers-color-schem
 // Only on a page with a sign-in.
 const account = btn('Account', () => openAccount());
 account.hidden = true;
-$('top').append(h('div', {}, h('h1', {}, 'FleetOS'), h('p', {}, counts, nextUp)), forms,
+$('top').append(h('div', {}, h('h1', {}, h('img', { src: '/logo/fleetos.svg', alt: '' }), 'FleetOS'), h('p', {}, counts, nextUp)), forms,
   h('nav', { 'aria-label': 'More' }, btn('History', () => openHistory()), btn('Usage', () => openUsage()), theme, account));
 
 function drawTop() {

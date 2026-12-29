@@ -4,28 +4,84 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232152ff'/%3E%3Cpath d='M7 21h18l-2.5 4h-13z' fill='white'/%3E%3Cpath d='M10 19V9l6 10z' fill='white'/%3E%3Cpath d='M17.5 19V6l7 13z' fill='white' opacity='.8'/%3E%3C/svg%3E">
+<link rel="icon" href="/logo/fleetos.svg">
 <script src="/door.js"></script>
 <style>@layer reset, ds;</style>
 <link rel="stylesheet" href="/ds.css">
 <style>
-body{min-height:100dvh;margin:0;display:grid;place-items:center;padding:24px}
-main{width:min(400px,100%);display:grid;gap:14px;justify-items:start}
-svg{width:44px;height:44px;margin-bottom:6px}
+/* The console in small: the panel that waits for you, and the agents it is connected to. */
+:root{--ds-bg:light-dark(#f8f9fc,#05060a);--edge:color-mix(in srgb,var(--ds-accent-text) 45%,transparent)}
+*{box-sizing:border-box}
+body{min-height:100dvh;margin:0;display:grid;place-items:center;padding:32px 20px;overflow-x:hidden;
+  background:radial-gradient(640px 440px at 50% 50%,light-dark(rgb(33 82 255/.09),rgb(60 105 255/.17)),transparent) var(--ds-bg)}
 h1,p{margin:0}
-h1{font-size:26px;font-weight:600;letter-spacing:-.03em;line-height:1.2;overflow-wrap:anywhere}
-p{font-size:15px;line-height:1.55;color:var(--ds-muted);overflow-wrap:anywhere}
-.code{font:600 28px/1.3 var(--ds-mono);letter-spacing:.04em;color:var(--ds-text,inherit);margin:8px 0}
-form{display:flex;gap:8px}
-main>a,form{margin-top:8px}
+.scene{position:relative;display:grid;place-items:center;width:100%;max-width:1080px;min-height:540px}
+main{position:relative;width:min(408px,100%);padding:36px 32px 30px;display:grid;justify-items:center;text-align:center;
+  border:1px solid var(--edge);border-radius:24px;background:linear-gradient(light-dark(#eef2ff,#10183a),var(--ds-panel) 190px);
+  box-shadow:0 0 110px light-dark(rgb(33 82 255/.14),rgb(60 105 255/.26)),var(--ds-shadow)}
+.logo{width:60px;height:60px;margin-bottom:20px;border-radius:17px;box-shadow:0 10px 30px rgb(33 82 255/.42)}
+h1{font-size:28px;font-weight:600;letter-spacing:-.035em;line-height:1.2;overflow-wrap:anywhere;text-wrap:balance}
+p{margin-top:10px;font-size:15px;line-height:1.55;color:var(--ds-muted);overflow-wrap:anywhere;text-wrap:balance}
+main .note{margin-top:16px;font-size:13px;color:var(--ds-subtle)}
+main .ds-btn{width:100%;height:48px;justify-content:center;font-size:15px}
+main>.ds-btn,form{margin-top:26px}
+form{display:grid;grid-template-columns:1fr 1fr;gap:10px;width:100%}
+.google{gap:11px;border-color:light-dark(#c9cede,transparent);background:#fff;color:#1f2330;font-weight:600}
+.google:hover{background:light-dark(#f1f4ff,#dfe6ff)}
+.google svg{width:19px;height:19px}
+.ds-btn:focus-visible{outline:2px solid var(--ds-accent-text);outline-offset:3px}
+.code{width:100%;margin-top:20px;padding:14px;border-radius:14px;background:var(--ds-bg);border:1px solid var(--ds-line);
+  font:600 26px/1.3 var(--ds-mono);letter-spacing:.06em;color:var(--ds-fg)}
+
+.agent{position:absolute;display:flex;align-items:center;gap:11px;width:156px;height:54px;padding:0 20px 0 15px;border:1px solid var(--ds-line-strong);
+  border-radius:15px;background:var(--ds-panel);font-size:14.5px;font-weight:600}
+.agent img,.agent i{width:22px;height:22px;object-fit:contain}
+.agent i{border-radius:6px;background:var(--ds-raised);color:var(--ds-muted);font:600 13px/22px var(--ds-font);text-align:center}
+.a1{left:64px;top:52px}.a2{left:0;top:243px}.a3{left:64px;bottom:52px}
+.a4{right:64px;top:52px}.a5{right:0;top:243px}.a6{right:64px;bottom:52px}
+.lines{position:absolute;pointer-events:none;fill:none;stroke-width:1.5}
+.lines .rail{stroke:color-mix(in srgb,var(--ds-accent-text) 32%,transparent)}
+.lines .flow{stroke:var(--ds-accent-text);stroke-width:2.4;stroke-linecap:round;stroke-dasharray:3 65;animation:flow 2.6s linear infinite}
+.lines .flow:nth-of-type(4n){animation-duration:3.4s}
+@keyframes flow{to{stroke-dashoffset:-68}}
+.wide{width:1080px;height:540px;left:0;top:0}.small{display:none}
+@media (max-width:1119px){
+  .scene{min-height:0;justify-items:center;align-content:center}
+  .agents{display:flex;gap:10px}
+  .agent{position:static;width:42px;height:42px;padding:0;justify-content:center;border-radius:12px}
+  .agent span,.wide{display:none}
+  .small{display:block;position:static;width:302px;height:58px}
+  main{padding:30px 24px 26px}
+}
+@media (prefers-reduced-motion:reduce){.lines .flow{display:none}}
 </style>
 </head>
 <body class="ds-body">
+<div class="scene">
+<svg class="lines wide" viewBox="0 0 1080 540" aria-hidden="true"><defs>
+<path id="l1" d="M220 79C290 79 270 215 350 215"/><path id="l2" d="M156 270H350"/><path id="l3" d="M220 461C290 461 270 325 350 325"/>
+<path id="r1" d="M860 79C790 79 810 215 730 215"/><path id="r2" d="M924 270H730"/><path id="r3" d="M860 461C790 461 810 325 730 325"/></defs>
+<g class="rail"><use href="#l1"/><use href="#l2"/><use href="#l3"/><use href="#r1"/><use href="#r2"/><use href="#r3"/></g>
+<use class="flow" href="#l1"/><use class="flow" href="#l2"/><use class="flow" href="#l3"/><use class="flow" href="#r1"/><use class="flow" href="#r2"/><use class="flow" href="#r3"/></svg>
+<div class="agents" aria-hidden="true">
+<div class="agent a1"><img src="/logo/claude.svg" alt=""><span>Claude</span></div>
+<div class="agent a2"><img src="/logo/agy.png" alt=""><span>Antigravity</span></div>
+<div class="agent a3"><i>C</i><span>Codex</span></div>
+<div class="agent a4"><img src="/logo/agentos.svg" alt=""><span>AgentOS</span></div>
+<div class="agent a5"><img src="/logo/opencode.svg" alt=""><span>OpenCode</span></div>
+<div class="agent a6"><i>P</i><span>Pi</span></div>
+</div>
+<svg class="lines small" viewBox="0 0 302 58" aria-hidden="true"><defs>
+<path id="s1" d="M21 0C21 40 111 18 111 58"/><path id="s2" d="M73 0C73 34 127 24 127 58"/><path id="s3" d="M125 0C125 30 143 28 143 58"/>
+<path id="s4" d="M177 0C177 30 159 28 159 58"/><path id="s5" d="M229 0C229 34 175 24 175 58"/><path id="s6" d="M281 0C281 40 191 18 191 58"/></defs>
+<g class="rail"><use href="#s1"/><use href="#s2"/><use href="#s3"/><use href="#s4"/><use href="#s5"/><use href="#s6"/></g>
+<use class="flow" href="#s1"/><use class="flow" href="#s2"/><use class="flow" href="#s3"/><use class="flow" href="#s4"/><use class="flow" href="#s5"/><use class="flow" href="#s6"/></svg>
 <main>
-<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#2152ff"/><path d="M7 21h18l-2.5 4h-13z" fill="#fff"/><path d="M10 19V9l6 10z" fill="#fff"/><path d="M17.5 19V6l7 13z" fill="#fff" opacity=".8"/></svg>
+<img class="logo" src="/logo/fleetos.svg" alt="">
 <h1>{{title}}</h1>
 <p>{{text}}</p>
 {{more}}
 </main>
+</div>
 </body>
 </html>

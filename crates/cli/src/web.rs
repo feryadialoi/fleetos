@@ -67,6 +67,8 @@ const PICKER_JS: &str = include_str!("../web/picker.js");
 const CLAUDE_LOGO: &str = include_str!("../web/logo/claude.svg");
 const AGY_LOGO: &[u8] = include_bytes!("../web/logo/agy.png");
 const OPENCODE_LOGO: &str = include_str!("../web/logo/opencode.svg");
+/// FleetOS's own: the tab icon, the console's header and the pages before it.
+const FLEETOS_LOGO: &str = include_str!("../web/logo/fleetos.svg");
 const AGENTOS_LOGO: &str = include_str!("../web/logo/agentos.svg");
 const DS_CSS: &str = include_str!("../web/ds.css");
 const APP_CSS: &str = include_str!("../web/app.css");
@@ -456,6 +458,7 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "claude.svg" => asset("image/svg+xml", CLAUDE_LOGO),
         "agy.png" => asset("image/png", AGY_LOGO),
         "opencode.svg" => asset("image/svg+xml", OPENCODE_LOGO),
+        "fleetos.svg" => asset("image/svg+xml", FLEETOS_LOGO),
         "agentos.svg" => asset("image/svg+xml", AGENTOS_LOGO),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
@@ -1303,6 +1306,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/logo/claude.svg", get(|s, h| static_file(s, h, "claude.svg")))
         .route("/logo/agy.png", get(|s, h| static_file(s, h, "agy.png")))
         .route("/logo/opencode.svg", get(|s, h| static_file(s, h, "opencode.svg")))
+        .route("/logo/fleetos.svg", get(|s, h| static_file(s, h, "fleetos.svg")))
         .route("/logo/agentos.svg", get(|s, h| static_file(s, h, "agentos.svg")))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
