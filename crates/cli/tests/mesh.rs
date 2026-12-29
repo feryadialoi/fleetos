@@ -806,3 +806,35 @@ fn an_ask_on_a_paired_host_reports_its_state_back_by_receipt() {
     assert_eq!(reply["text"], json!("a"));
     assert!(peek(&mut a).get("state").is_none());
 }
+
+/// While a computer is standalone no paired host controls it, also one paired with `--control`
+/// (specs/console-access.md).
+// spec: console-access.AC-004
+#[test]
+fn a_standalone_computer_is_controlled_by_no_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home, a_fp) = paired(dir.path(), "");
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    fleetos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let ask = json!({ "host": "vps" });
+    let standalone = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleetos"))
+            .arg("standalone")
+            .args(args)
+            .env("FLEETOS_HOME", &b_home)
+            .output()
+            .expect("run fleetos");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    until("control from the paired host", 20, || a.tool("fleetos_status", ask.clone())["isError"] != json!(true));
+
+    standalone(&["--no-open", "--port", "0"]);
+    let said = refused(&mut a, "fleetos_status", ask.clone());
+    assert!(said.contains("control_not_allowed") && said.contains("standalone"), "{said}");
+
+    standalone(&["--off"]);
+    let got = a.tool("fleetos_status", ask);
+    assert!(got["isError"] != json!(true), "allowed again without pairing anew: {got}");
+}

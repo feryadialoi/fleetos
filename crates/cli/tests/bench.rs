@@ -63,8 +63,8 @@ fn check(r: &Value, rounds: u64) {
     // fleetos_request_approval (DESIGN.md 16.26) took them to 9295: the one channel an agent
     // can trust for its user's answer. fleetos_run (DESIGN.md 16.34) took them from 9388 to
     // 9752, and fleetos_schedule's script to 9779. fleetos_spawn's effort (DESIGN.md 16.37) took
-    // them to 9836.
-    assert!(list["bytes"].as_u64() < Some(9850), "{r}");
+    // them to 9836, and the kind agentos (DESIGN.md 16.43) to 9866.
+    assert!(list["bytes"].as_u64() < Some(9880), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");

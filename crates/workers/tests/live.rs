@@ -22,7 +22,7 @@ fn model(kind: AgentKind) -> Option<String> {
         AgentKind::Agy => Some("gemini-3.8-flash-low".into()),
         AgentKind::Opencode => Some("claude-agent/haiku".into()),
         AgentKind::Pi => Some("opencode-go/claude-haiku-5-5".into()),
-        AgentKind::Codex => None,
+        AgentKind::Codex | AgentKind::Agentos => None,
     }
 }
 

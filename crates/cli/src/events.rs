@@ -12,8 +12,13 @@ use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
 /// Notes stay in `fleetos watch`.
-pub(crate) const KINDS: [&str; 23] = [
+pub(crate) const KINDS: [&str; 28] = [
+    "handled",
     "scheduled",
+    "schedule_cron",
+    "standalone",
+    "computer_online",
+    "computer_offline",
     "schedule_added",
     "schedule_proposed",
     "schedule_approved",
@@ -55,6 +60,7 @@ pub(crate) fn agent(worker: &str) -> (&'static str, Color) {
         "agy" => ("▲", Color::Kind(75)),
         "opencode" => ("◇", Color::Kind(141)),
         "pi" => ("π", Color::Kind(220)),
+        "agentos" => ("■", Color::Kind(63)),
         _ => ("•", Color::Plain),
     }
 }
@@ -152,16 +158,16 @@ pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool
 /// The card a terminal sees above a followed feed: what is shown, and each kind's mark.
 fn header(style: &Style) -> String {
     let title = " FleetOS events · following ";
-    let marks: Vec<String> = ["claude", "codex", "agy", "opencode", "pi"]
+    let marks: Vec<String> = ["claude", "codex", "agy", "opencode", "pi", "agentos"]
         .iter()
         .map(|kind| {
             let (mark, color) = agent(kind);
             format!("{} {kind}", color.paint(mark, true))
         })
         .collect();
-    let legend = marks.join("   ");
+    let legend = marks.join("  ");
     // Each mark is one column wide, so the legend is as wide as its plain text.
-    let legend_width = "✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi".chars().count();
+    let legend_width = "✻ claude  ◆ codex  ▲ agy  ◇ opencode  π pi  ■ agentos".chars().count();
     let width = style.width.unwrap_or(80).min(80);
     let dim = |t: &str| Color::Dim.paint(t, true);
     if width < legend_width + 4 {
@@ -332,6 +338,15 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
         }
         "schedule_on" => ("on", Color::Green, format!("by {}", field("by"))),
         "schedule_off" => ("off", Color::Amber, format!("by {}", field("by"))),
+        "computer_online" => ("host", Color::Green, "connected".to_owned()),
+        "computer_offline" => ("host", Color::Amber, "disconnected".to_owned()),
+        "standalone" => (
+            "alone",
+            Color::Plain,
+            if data["on"] == json!(true) { "on: no other computer controls this one" } else { "off" }.to_owned(),
+        ),
+        "schedule_cron" => ("when", Color::Plain, format!("{} (by {})", field("words"), field("by"))),
+        "handled" => ("handled", Color::Dim, format!("by {}", field("by"))),
         "schedule_removed" => ("removed", Color::Amber, format!("by {}", field("by"))),
         "dispatched" => {
             let first = field("prompt").trim().lines().next().unwrap_or("");

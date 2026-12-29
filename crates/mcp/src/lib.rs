@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "FleetOS connects you to other coding agents (claude, codex, agy, opencode, pi). \
+const INSTRUCTIONS: &str = "FleetOS connects you to other coding agents (claude, codex, agy, opencode, pi, agentos). \
 fleetos_peers shows who is live; fleetos_ask asks one (wait_s returns the reply in the same call, else fleetos_wait \
 on the thread); fleetos_inbox or fleetos_wait read your mail; fleetos_reply answers an ask, fleetos_progress reports on a long one. \
 Paired machines are reached by host: pi@@vps asks a pi on host vps. Where a host lets this one \
@@ -521,7 +521,7 @@ fn tools() -> Value {
     let flag = |d: &str| json!({ "type": "boolean", "description": d });
     let text = |d: &str| json!({ "type": "string", "description": d });
     let refs = |d: &str| json!({ "type": "array", "maxItems": 10, "items": { "type": "object" }, "description": d });
-    let kind = || json!({ "type": "string", "enum": ["claude", "codex", "agy", "opencode", "pi"] });
+    let kind = || json!({ "type": "string", "enum": ["claude", "codex", "agy", "opencode", "pi", "agentos"] });
     let tier = |d: &str| json!({ "type": "string", "enum": ["deep", "standard", "fast"], "description": d });
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         let mut schema = json!({ "type": "object", "properties": properties });

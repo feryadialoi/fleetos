@@ -83,7 +83,7 @@ impl SchedState {
 pub(super) struct ScheduleParams {
     #[serde(rename = "as")]
     caller: String,
-    /// add, list, approve, on, off, remove, run
+    /// add, list, approve, on, off, remove, run, mcp, cron
     op: String,
     name: Option<String>,
     cron: Option<String>,
@@ -150,7 +150,7 @@ impl Daemon {
         match p.op.as_str() {
             "add" => self.schedule_add(p),
             "list" => self.schedule_list(p.runs.unwrap_or(RUNS_SHOWN)),
-            "approve" | "on" | "off" | "remove" | "run" | "mcp" => {
+            "approve" | "on" | "off" | "remove" | "run" | "mcp" | "cron" => {
                 let name = need(&p.name, "name")?.to_owned();
                 let s = self
                     .store()
@@ -173,10 +173,13 @@ impl Daemon {
                 if p.op == "mcp" {
                     return self.schedule_mcp(s, p.mcp.as_deref());
                 }
+                if p.op == "cron" {
+                    return self.schedule_cron(s, need(&p.cron, "cron")?);
+                }
                 self.schedule_change(&p.op, s)
             }
             other => Err(RpcError::invalid_params(format!(
-                "op {other:?}: use add, list, approve, on, off, remove, run or mcp"
+                "op {other:?}: use add, list, approve, on, off, remove, run, mcp or cron"
             ))),
         }
     }
@@ -313,6 +316,31 @@ impl Daemon {
             "schedule_mcp",
             json!({ "by": HUMAN, "mcp": spec["mcp"] }),
         );
+        let now_s = self.store().schedule(&s.name).map_err(store_err)?;
+        match now_s {
+            Some(s) => self.view(&s, RUNS_SHOWN),
+            None => to_value(json!({ "removed": s.name })),
+        }
+    }
+
+    /// Run `s` at other times from now on: plain words or cron (specs/web-console.md R-008).
+    fn schedule_cron(self: &Arc<Self>, s: Schedule, cron: &str) -> RpcResult {
+        let now = self.now();
+        let line = crate::cron::to_cron(cron).map_err(RpcError::invalid_params)?;
+        let parsed = Cron::parse(&line).map_err(RpcError::invalid_params)?;
+        if parsed.next_after(now).is_none() {
+            return Err(RpcError::invalid_params(format!("cron {line:?} never comes due")));
+        }
+        self.store()
+            .set_schedule_cron(&s.name, &line, now)
+            .map_err(store_err)?;
+        self.event(
+            None,
+            &format!("schedule.{}", s.name),
+            "schedule_cron",
+            json!({ "by": HUMAN, "cron": line, "words": parsed.describe() }),
+        );
+        self.schedules.wake.notify_one();
         let now_s = self.store().schedule(&s.name).map_err(store_err)?;
         match now_s {
             Some(s) => self.view(&s, RUNS_SHOWN),

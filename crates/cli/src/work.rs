@@ -35,12 +35,16 @@ pub struct Work {
     /// While it runs: the step it is on, or what it waits for.
     pub doing: Option<String>,
     pub result: String,
+    /// The last thing it said between its steps, whole.
+    pub said: String,
     pub check: Option<(bool, String)>,
     pub tokens: u64,
     pub took_s: Option<i64>,
     pub steps: Vec<Step>,
     /// Files it wrote or edited, each once, in the order first touched.
     pub files: Vec<String>,
+    /// The same files as the agent named them.
+    pub paths: Vec<String>,
 }
 
 /// Read task `task`'s row and every event of it.
@@ -79,7 +83,7 @@ fn clock(event: &Value, zone: UtcOffset) -> String {
 }
 
 /// The verb a tool call is said with.
-fn verb(tool: &str) -> &'static str {
+pub(crate) fn verb(tool: &str) -> &'static str {
     match tool {
         "Bash" | "shell" | "exec_command" | "local_shell" | "run_shell_command" | "bash" => "ran",
         "Write" | "write" | "write_file" | "create_file" => "wrote",
@@ -145,6 +149,9 @@ impl Work {
                         && matches!(verb(&tool), "wrote" | "edited")
                     {
                         for p in paths {
+                            if !w.paths.contains(&p) {
+                                w.paths.push(p.clone());
+                            }
                             let shown = call_text(&json!({ "tool": tool, "detail": format!("{{\"file_path\":{}}}", json!(p)), "cwd": cwd }));
                             if !w.files.contains(&shown) {
                                 w.files.push(shown);
@@ -164,6 +171,7 @@ impl Work {
                 "said" => {
                     let first = text("text").trim().lines().next().unwrap_or("").to_owned();
                     if !first.is_empty() {
+                        w.said = text("text").trim().to_owned();
                         w.steps.push(step("said", first, Color::Dim));
                     }
                 }
@@ -280,7 +288,7 @@ impl Work {
         json!({
             "task": self.task, "headline": self.headline(), "worker": self.worker,
             "state": self.state, "prompt": self.prompt, "doing": self.doing,
-            "result": self.result,
+            "result": self.result, "said": self.said, "tokens": self.tokens, "took": self.took_s,
             "check": self.check.as_ref().map(|(passed, output)| json!({ "passed": passed, "output": output })),
             "steps": steps, "files": self.files,
         })

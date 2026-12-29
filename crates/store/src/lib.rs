@@ -403,6 +403,13 @@ pub struct Host {
     /// Whether this host may control the workers on this machine (DESIGN.md section 9.6).
     #[serde(default)]
     pub control: bool,
+    /// Set by `fleetos login` (specs/console-access.md): `owner` where this computer lets that
+    /// host's signed-in owner act as its person, `computer` where that host let us.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// When it last connected or disconnected, in unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
     #[serde(with = "time::serde::rfc3339")]
     pub paired_at: OffsetDateTime,
 }
@@ -481,6 +488,16 @@ CREATE TABLE IF NOT EXISTS hosts (
     paired_at   TEXT NOT NULL,
     control     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS web_owners (
+    email TEXT PRIMARY KEY,
+    sub   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_sessions (
+    hash       TEXT PRIMARY KEY,
+    email      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS metrics (
     seq  INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -543,6 +560,10 @@ CREATE TABLE IF NOT EXISTS script_steps (
 CREATE INDEX IF NOT EXISTS script_steps_of ON script_steps (run, seq);
 ";
 
+/// What the person accepted or dismissed (specs/web-console.md R-002): `task:<id>`, `run:<id>`.
+const HANDLED: &str =
+    "CREATE TABLE handled (what TEXT PRIMARY KEY, at TEXT NOT NULL) WITHOUT ROWID";
+
 /// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
 /// an older table as it is.
 fn migrate(conn: &Connection) -> Result<()> {
@@ -561,6 +582,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         Ok(())
     };
     add("hosts", "control", "INTEGER NOT NULL DEFAULT 0")?;
+    add("hosts", "link", "TEXT")?;
+    add("hosts", "seen_at", "INTEGER")?;
     add("workers", "worktree", "TEXT")?;
     add("workers", "branch", "TEXT")?;
     add("workers", "exited", "INTEGER NOT NULL DEFAULT 0")?;
@@ -587,6 +610,21 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("schedule_runs", "output", "TEXT")?;
     for column in ["repo", "branch", "pr", "role"] {
         add("tasks", column, "TEXT")?;
+    }
+    let tracked: bool = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'handled'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !tracked {
+        // Work that ended before it could be marked counts as handled (R-004). One transaction:
+        // a table made without its rows would list all of it as new.
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE; {HANDLED};
+             INSERT INTO handled SELECT 'task:' || id, updated_at FROM tasks
+                WHERE state IN ('done', 'cancelled', 'failed');
+             COMMIT;"
+        ))?;
     }
     Ok(())
 }
@@ -1472,11 +1510,83 @@ impl Store {
             "INSERT INTO hosts (label, fingerprint, addr, paired_at, control)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(label) DO UPDATE SET
-                fingerprint = ?2, addr = ?3, paired_at = ?4, control = ?5",
+                fingerprint = ?2, addr = ?3, paired_at = ?4, control = ?5, link = NULL",
             params![label, fingerprint, addr, ts(now)?, control],
         )?;
         self.host(label)?
             .ok_or_else(|| StoreError::Invalid(format!("host {label} vanished")))
+    }
+
+    /// Whether `sub` is the person who signs in as `email`: the first one who does.
+    pub fn web_owner(&self, email: &str, sub: &str) -> Result<bool> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO web_owners (email, sub) VALUES (?1, ?2)",
+            params![email, sub],
+        )?;
+        let kept: String = self.conn.query_row(
+            "SELECT sub FROM web_owners WHERE email = ?1",
+            params![email],
+            |r| r.get(0),
+        )?;
+        Ok(kept == sub)
+    }
+
+    /// Keep a browser's session by the hash of its token, and forget those that ran out.
+    pub fn web_session_add(
+        &self,
+        hash: &str,
+        email: &str,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM web_sessions WHERE expires_at <= ?1",
+            params![now.unix_timestamp()],
+        )?;
+        self.conn.execute(
+            "INSERT INTO web_sessions (hash, email, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, email, now.unix_timestamp(), until.unix_timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// Whose session it is and until when; none when it ended or ran out.
+    pub fn web_session(
+        &self,
+        hash: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<(String, OffsetDateTime)>> {
+        let got: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT email, expires_at FROM web_sessions WHERE hash = ?1 AND expires_at > ?2",
+                params![hash, now.unix_timestamp()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(got.and_then(|(email, at)| {
+            Some((email, OffsetDateTime::from_unix_timestamp(at).ok()?))
+        }))
+    }
+
+    /// End one session, or every one.
+    pub fn web_session_end(&self, hash: Option<&str>) -> Result<usize> {
+        Ok(match hash {
+            Some(h) => self.conn.execute("DELETE FROM web_sessions WHERE hash = ?1", params![h])?,
+            None => self.conn.execute("DELETE FROM web_sessions", [])?,
+        })
+    }
+
+    pub fn host_seen(&self, label: &str, now: OffsetDateTime) -> Result<()> {
+        let set = "UPDATE hosts SET seen_at = ?2 WHERE label = ?1";
+        self.conn.execute(set, params![label, now.unix_timestamp()])?;
+        Ok(())
+    }
+
+    /// Set what `fleetos login` made of a paired host. Pairing it again by hand clears it.
+    pub fn link_host(&self, label: &str, link: &str) -> Result<bool> {
+        let set = "UPDATE hosts SET link = ?2 WHERE label = ?1";
+        Ok(self.conn.execute(set, params![label, link])? == 1)
     }
 
     /// Forget a host and drop what was waiting to go to it. Returns false if it was not paired.
@@ -1495,7 +1605,7 @@ impl Store {
 
     pub fn hosts(&self) -> Result<Vec<Host>> {
         let mut st = self.conn.prepare(
-            "SELECT label, fingerprint, addr, paired_at, control FROM hosts ORDER BY label",
+            "SELECT label, fingerprint, addr, paired_at, control, link, seen_at FROM hosts ORDER BY label",
         )?;
         let rows = st.query_map([], |r| {
             Ok(Host {
@@ -1504,6 +1614,8 @@ impl Store {
                 addr: r.get(2)?,
                 paired_at: parse_ts(&r.get::<_, String>(3)?)?,
                 control: r.get(4)?,
+                link: r.get(5)?,
+                seen_at: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1807,6 +1919,47 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         note: r.get(7)?,
         output: r.get(8)?,
     })
+}
+
+/// What the person has handled, and what turns used (specs/web-console.md).
+impl Store {
+    /// Record that `what` (`task:<id>` or `run:<id>`) is handled; false when it already was.
+    pub fn mark_handled(&self, what: &str, now: OffsetDateTime) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO handled (what, at) VALUES (?1, ?2)",
+            params![what, ts(now)?],
+        )? == 1)
+    }
+
+    /// The last `limit` things handled, newest first.
+    pub fn handled(&self, limit: u32) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT what FROM handled ORDER BY at DESC, what DESC LIMIT ?1")?;
+        let rows = st.query_map(params![limit], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tokens of the turns that ended at `since` or later, by worker, most first.
+    pub fn tokens_by_worker(&self, since: OffsetDateTime) -> Result<Vec<(String, u64)>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT worker, SUM({TASK_TOKENS}) AS n FROM tasks
+             WHERE usage IS NOT NULL AND usage_at >= ?1 GROUP BY worker HAVING n > 0
+             ORDER BY n DESC, worker"
+        ))?;
+        let rows = st.query_map(params![unix_ms(since)], |r| {
+            Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Change when a schedule runs. Its earlier due times stay as they were recorded.
+    pub fn set_schedule_cron(&self, name: &str, cron: &str, now: OffsetDateTime) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE schedules SET cron = ?2, handled_until = ?3 WHERE name = ?1",
+            params![name, cron, ts(now)?],
+        )? == 1)
+    }
 }
 
 /// Schedules and their runs (DESIGN.md section 16.20).
@@ -3162,6 +3315,34 @@ mod tests {
         reg(&mut s, AgentKind::Codex, "fleetos");
         assert_eq!(s.mark_all_idle().expect("idle"), 1);
         assert!(!s.endpoints(None, None).expect("list")[0].live);
+    }
+
+    // spec: web-console.AC-004
+    #[test]
+    fn work_that_ended_before_handling_was_kept_counts_as_handled() {
+        let (done, open) = (Uuid::now_v7(), Uuid::now_v7());
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(SCHEMA).expect("schema");
+        for (id, state) in [(done, "done"), (open, "running")] {
+            conn.execute(
+                "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, created_at, updated_at)
+                 VALUES (?1, 'w', 'human', 'p', 'human', ?2, '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z')",
+                params![id.to_string(), state],
+            )
+            .expect("old task");
+        }
+        migrate(&conn).expect("migrate");
+        let s = Store { conn };
+        assert_eq!(s.handled(10).expect("q"), [format!("task:{done}")]);
+        // A task that ends later is new, also after the next start.
+        s.set_task_state(open, "done", None, OffsetDateTime::now_utc())
+            .expect("end");
+        migrate(&s.conn).expect("a second run changes nothing");
+        assert_eq!(s.handled(10).expect("q").len(), 1);
+        let now = OffsetDateTime::now_utc();
+        assert!(s.mark_handled(&format!("task:{open}"), now).expect("mark"));
+        assert!(!s.mark_handled(&format!("task:{open}"), now).expect("again"));
+        assert_eq!(s.handled(10).expect("q")[0], format!("task:{open}"));
     }
 
     #[test]

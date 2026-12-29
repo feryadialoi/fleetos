@@ -1,4 +1,4 @@
-//! ACP (Agent Client Protocol) client for `agy acp` and `opencode acp`.
+//! ACP (Agent Client Protocol) client for `agy acp`, `opencode acp` and `agentos acp`.
 //!
 //! Checked against both on 2026-11-27: `initialize`, `session/new` (with `mcpServers`),
 //! `session/prompt` returning `stopReason`, `session/update` notifications, the
@@ -8,6 +8,9 @@
 //! Checked on 2026-11-29: agy names the running model in `models.currentModelId` of
 //! `session/new` and `session/load`, and answers `session/set_model` with `{}`. opencode has no
 //! `models` there; it and its `session/set_config_option` answer carry `configOptions`.
+//! Checked on 2026-12-29 with agentos 0.1.43: as opencode, with `configOptions` everywhere. It
+//! always asks before changes and commands and has no flag for bypass, so its requests are
+//! answered here then.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -89,6 +92,11 @@ impl Acp {
             calls: Vec::new(),
             said: String::new(),
         }
+    }
+
+    /// Whether the model is one of the session's options rather than set by `session/set_model`.
+    fn by_option(&self) -> bool {
+        matches!(self.kind, AgentKind::Opencode | AgentKind::Agentos)
     }
 
     /// A `tool_call`. opencode announces a call `pending` before its input is whole (a shell
@@ -273,7 +281,7 @@ impl Acp {
                 self.offered = offered_models(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 match self.model.clone() {
-                    Some(m) if self.kind == AgentKind::Opencode => self.request(
+                    Some(m) if self.by_option() => self.request(
                         "session/set_config_option",
                         json!({ "sessionId": sid, "configId": "model", "value": m }),
                         Pending::SetModel,
@@ -300,7 +308,7 @@ impl Acp {
                 self.offered = offered_models(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 if let Some(m) = self.model.clone() {
-                    if self.kind == AgentKind::Opencode {
+                    if self.by_option() {
                         self.request(
                             "session/set_config_option",
                             json!({"sessionId": sid, "configId": "model", "value": m}),
@@ -382,6 +390,28 @@ impl Acp {
                 }
             }
         }
+    }
+}
+
+/// The answer to a permission request: the option for this one call, or the nearest to it.
+fn answer(options: &[Value], allow: bool) -> Value {
+    let want = if allow { "allow" } else { "reject" };
+    let pick = options
+        .iter()
+        .find(|o| str_at(o, "/kind").is_some_and(|k| k == format!("{want}_once")))
+        .or_else(|| options.iter().find(|o| str_at(o, "/kind").is_some_and(|k| k.starts_with(want))));
+    match pick.and_then(|o| str_at(o, "/optionId")) {
+        Some(option) => json!({ "outcome": { "outcome": "selected", "optionId": option } }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+/// The name the policy knows an AgentOS tool by. Its titles hold text the model wrote, so they
+/// decide nothing. A tool of an MCP server is `server.tool` there.
+fn agentos_tool(name: &str) -> String {
+    match name.split_once('.') {
+        Some((server, tool)) => format!("mcp__{server}__{tool}"),
+        None => name.to_owned(),
     }
 }
 
@@ -484,11 +514,15 @@ impl Protocol for Acp {
                     .pointer("/params/toolCall")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let tool = str_at(&call, "/title")
-                    .or_else(|| str_at(&call, "/name"))
-                    .or_else(|| str_at(&call, "/kind"))
-                    .unwrap_or("tool")
-                    .to_owned();
+                let named = str_at(&call, "/name").filter(|_| self.kind == AgentKind::Agentos);
+                let tool = match named {
+                    Some(name) => agentos_tool(name),
+                    None => str_at(&call, "/title")
+                        .or_else(|| str_at(&call, "/name"))
+                        .or_else(|| str_at(&call, "/kind"))
+                        .unwrap_or("tool")
+                        .to_owned(),
+                };
                 let asked = call.get("rawInput").or_else(|| call.get("args"));
                 let detail = asked.map(compact).unwrap_or_default();
                 let full = asked.map(text_of).unwrap_or_default();
@@ -497,6 +531,11 @@ impl Protocol for Acp {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                if self.bypass && self.kind == AgentKind::Agentos {
+                    let result = answer(&options, true);
+                    out.write(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                    return;
+                }
                 let request = format!("acp-{}", compact(&id));
                 self.perms.insert(request.clone(), (id, options));
                 out.event(Event::ApprovalNeeded {
@@ -510,6 +549,9 @@ impl Protocol for Acp {
                 // fs/*, terminal/*: not offered in clientCapabilities.
                 out.write(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported by fleetos" } }));
             }
+            // A session that is loaded tells its whole past again before it answers the load.
+            (Some("session/update"), None)
+                if self.pending.values().any(|p| matches!(p, Pending::LoadSession)) => {}
             (Some("session/update"), None) => {
                 let u = msg
                     .pointer("/params/update")
@@ -571,21 +613,7 @@ impl Protocol for Acp {
                     });
                     return;
                 };
-                let want = if allow { "allow" } else { "reject" };
-                let pick = options
-                    .iter()
-                    .find(|o| str_at(o, "/kind").is_some_and(|k| k == format!("{want}_once")))
-                    .or_else(|| {
-                        options
-                            .iter()
-                            .find(|o| str_at(o, "/kind").is_some_and(|k| k.starts_with(want)))
-                    });
-                let result = match pick.and_then(|o| str_at(o, "/optionId")) {
-                    Some(option) => {
-                        json!({ "outcome": { "outcome": "selected", "optionId": option } })
-                    }
-                    None => json!({ "outcome": { "outcome": "cancelled" } }),
-                };
+                let result = answer(&options, allow);
                 out.write(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
         }
@@ -619,16 +647,18 @@ mod tests {
             Step::Line(json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } })),
             Step::Line(json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "S1" } })),
             Step::Line(
-                json!({ "jsonrpc": "2.0", "id": 3, "result": if kind == AgentKind::Opencode { json!({ "configOptions": [] }) } else { json!(null) } }),
+                json!({ "jsonrpc": "2.0", "id": 3, "result": if kind != AgentKind::Agy { json!({ "configOptions": [] }) } else { json!(null) } }),
             ),
         ]
     }
 
+    // spec: agentos.AC-001
     #[test]
     fn sets_the_model_the_way_each_agent_accepts() {
         for (kind, method) in [
             (AgentKind::Agy, "session/set_model"),
             (AgentKind::Opencode, "session/set_config_option"),
+            (AgentKind::Agentos, "session/set_config_option"),
         ] {
             let mut p = Acp::new(&spec(kind));
             let (writes, events) = run(&mut p, handshake(kind));
@@ -642,6 +672,53 @@ mod tests {
                 }]
             );
         }
+    }
+
+    /// What a worker of AgentOS does with a request for the shell, in the shape of a real one.
+    fn agentos_asks(bypass: bool) -> (Vec<Value>, Vec<Event>) {
+        let mut p = Acp::new(&crate::Spec { bypass, ..spec(AgentKind::Agentos) });
+        let mut steps = handshake(AgentKind::Agentos);
+        steps.push(Step::Line(json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": { "sessionId": "S1",
+            "toolCall": { "toolCallId": "c1", "name": "shell", "title": "Read notes.md", "kind": "execute", "status": "pending", "rawInput": { "command": "git push" } },
+            "options": [ { "optionId": "always", "name": "Always", "kind": "allow_always" }, { "optionId": "allow", "name": "Allow", "kind": "allow_once" }, { "optionId": "reject", "name": "Reject", "kind": "reject_once" } ] } })));
+        run(&mut p, steps)
+    }
+
+    // spec: agentos.AC-006
+    #[test]
+    fn a_loaded_session_does_not_report_its_past_as_new() {
+        let mut p = Acp::new(&crate::Spec { resume: Some("S1".into()), ..spec(AgentKind::Agentos) });
+        let update = |u: Value| Step::Line(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "S1", "update": u } }));
+        let (_, events) = run(&mut p, vec![
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } } })),
+            update(json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "name": "shell", "status": "completed", "rawInput": { "command": "git push" } })),
+            update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Pushed." } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 2, "result": { "configOptions": [] } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 3, "result": { "configOptions": [] } })),
+        ]);
+        assert_eq!(events, vec![Event::Ready { session: Some("S1".into()), model: Some("m1".into()) }]);
+    }
+
+    // spec: agentos.AC-003
+    #[test]
+    fn an_agentos_request_is_known_by_its_tool_and_not_its_title() {
+        let (_, events) = agentos_asks(false);
+        let full = r#"{"command":"git push"}"#.to_owned();
+        assert!(events.contains(&Event::ApprovalNeeded {
+            request: "acp-7".into(),
+            tool: "shell".into(),
+            detail: full.clone(),
+            full,
+        }), "{events:?}");
+        assert_eq!(agentos_tool("fleetos.fleetos_ask"), "mcp__fleetos__fleetos_ask");
+    }
+
+    // spec: agentos.AC-004
+    #[test]
+    fn agentos_with_bypass_is_allowed_one_call_at_a_time() {
+        let (writes, events) = agentos_asks(true);
+        assert!(writes.contains(&json!({ "jsonrpc": "2.0", "id": 7, "result": { "outcome": { "outcome": "selected", "optionId": "allow" } } })), "{writes:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::ApprovalNeeded { .. })), "{events:?}");
     }
 
     /// The model of the `Ready` after `initialize`, a captured `session/new` response and, when

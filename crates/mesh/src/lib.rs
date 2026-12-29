@@ -6,7 +6,9 @@
 //! SHA-256 of the other side's certificate. No CA, no hostnames.
 //!
 //! On a connection, either side opens one bidirectional stream per request: a JSON request,
-//! then a JSON response, each ended by finishing the stream.
+//! then a JSON response, each ended by finishing the stream. A request that ends in a newline
+//! instead keeps its stream open (`open`): one line answers it, then both sides send what they
+//! agreed on, such as a terminal.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,8 +24,9 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-pub use quinn::Connection;
+pub use quinn::{Connection, RecvStream, SendStream};
 
 /// Largest request or response accepted on a stream.
 pub const MAX_FRAME: usize = 4 << 20;
@@ -349,22 +352,53 @@ pub async fn request(conn: &Connection, req: &Value) -> Result<Value> {
     Ok(serde_json::from_slice(&buf)?)
 }
 
-/// Answer the requests the other side opens on `conn` until it closes.
-pub async fn serve<F, Fut>(conn: Connection, handler: F)
+/// A stream that stays open after its request, as each side holds it.
+pub struct Open {
+    pub send: SendStream,
+    pub recv: BufReader<RecvStream>,
+}
+
+/// A line of JSON, or the whole stream when it ends without one: the value, and whether the
+/// stream goes on.
+async fn read_json(recv: &mut BufReader<RecvStream>) -> Result<(Value, bool)> {
+    let mut buf = Vec::new();
+    let most = MAX_FRAME as u64 + 1;
+    recv.take(most).read_until(b'\n', &mut buf).await.map_err(|e| MeshError(e.to_string()))?;
+    if buf.len() > MAX_FRAME {
+        return Err(MeshError("too long".into()));
+    }
+    let goes_on = buf.last() == Some(&b'\n');
+    Ok((serde_json::from_slice(&buf)?, goes_on))
+}
+
+/// Send `req` on a stream that stays open: the answer to it, and the stream.
+pub async fn open(conn: &Connection, req: &Value) -> Result<(Value, Open)> {
+    let (mut send, recv) = conn.open_bi().await?;
+    let mut recv = BufReader::new(recv);
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    send.write_all(&line).await?;
+    let (answer, _) = read_json(&mut recv).await?;
+    Ok((answer, Open { send, recv }))
+}
+
+/// Answer the requests the other side opens on `conn` until it closes: `handler` those with one
+/// answer, `opened` those whose stream stays open.
+pub async fn serve<F, Fut, G, Gut>(conn: Connection, handler: F, opened: G)
 where
     F: Fn(Value) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Value> + Send,
+    G: Fn(Value, Open) -> Gut + Clone + Send + Sync + 'static,
+    Gut: std::future::Future<Output = ()> + Send,
 {
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+    while let Ok((mut send, recv)) = conn.accept_bi().await {
         let h = handler.clone();
+        let opened = opened.clone();
         tokio::spawn(async move {
-            let resp = match recv.read_to_end(MAX_FRAME).await {
-                Ok(buf) => match serde_json::from_slice::<Value>(&buf) {
-                    Ok(req) => h(req).await,
-                    Err(e) => {
-                        serde_json::json!({ "ok": false, "reason": "bad_request", "message": e.to_string() })
-                    }
-                },
+            let mut recv = BufReader::new(recv);
+            let resp = match read_json(&mut recv).await {
+                Ok((req, true)) => return opened(req, Open { send, recv }).await,
+                Ok((req, false)) => h(req).await,
                 Err(e) => {
                     serde_json::json!({ "ok": false, "reason": "bad_request", "message": e.to_string() })
                 }
@@ -444,7 +478,14 @@ mod tests {
             let back = request(&conn, &json!({ "q": "from b" }))
                 .await
                 .expect("b asks a");
-            tokio::spawn(serve(conn, |v: Value| async move { json!({ "echo": v }) }));
+            tokio::spawn(serve(
+                conn,
+                |v: Value| async move { json!({ "echo": v }) },
+                |v: Value, mut s: Open| async move {
+                    s.send.write_all(format!("{v}\n").as_bytes()).await.expect("answer");
+                    tokio::io::copy(&mut s.recv, &mut s.send).await.expect("echo");
+                },
+            ));
             // Keep accepting, as fleetosd does, so later handshakes are answered (or refused).
             tokio::spawn(async move { while server.accept().await.is_some() {} });
             (label, back)
@@ -452,14 +493,24 @@ mod tests {
 
         let conn = a.connect(b_addr, &b_fp).await.expect("a dials b");
         assert_eq!(a.label_of(&conn).as_deref(), Some("bee"));
-        tokio::spawn(serve(conn.clone(), |_v: Value| async move {
-            json!({ "a": "here" })
-        }));
+        tokio::spawn(serve(
+            conn.clone(),
+            |_v: Value| async move { json!({ "a": "here" }) },
+            |_v, _s| async {},
+        ));
         let (label, back) = accepted.await.expect("join");
         assert_eq!(label, "ay");
         assert_eq!(back, json!({ "a": "here" }));
         let got = request(&conn, &json!({ "n": 1 })).await.expect("request");
         assert_eq!(got, json!({ "echo": { "n": 1 } }));
+        let (answer, mut s) = open(&conn, &json!({ "n": 2 })).await.expect("open");
+        assert_eq!(answer, json!({ "n": 2 }));
+        for word in ["one", "two"] {
+            s.send.write_all(word.as_bytes()).await.expect("send");
+            let mut back = [0u8; 3];
+            s.recv.read_exact(&mut back).await.expect("back");
+            assert_eq!(back, word.as_bytes());
+        }
 
         // c is not paired with b: the handshake or the first request fails.
         let stranger = tokio::time::timeout(Duration::from_secs(10), async {

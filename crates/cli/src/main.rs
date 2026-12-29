@@ -4,6 +4,7 @@ mod attach;
 mod bench;
 mod events;
 mod hook;
+mod login;
 mod models;
 mod run;
 // Used by build.rs; here so its tests run.
@@ -15,6 +16,7 @@ mod stats;
 mod top;
 mod update;
 mod web;
+mod board;
 mod work;
 
 use std::process::ExitCode;
@@ -378,6 +380,36 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["once", "web"])]
         float: bool,
     },
+    /// Serve the console at a fixed address on this computer, http://localhost:7480, without a
+    /// sign-in, and let no other computer control this one. It stays on over restarts.
+    #[command(display_order = 3)]
+    Standalone {
+        /// Close the page; computers paired with --control may control this one again.
+        #[arg(long)]
+        off: bool,
+        /// Print the address without opening a browser (as over ssh).
+        #[arg(long, conflicts_with = "off")]
+        no_open: bool,
+        /// Another port than 7480.
+        #[arg(long, conflicts_with = "off")]
+        port: Option<u16>,
+    },
+    /// Join a FleetOS server: its page then shows this computer's agents and may control them,
+    /// from any browser you sign in with. You allow it on that page.
+    #[command(display_order = 3)]
+    Login {
+        /// The address of the page, such as https://fleetos.example.com.
+        url: String,
+        /// Print the address without opening a browser (as over ssh).
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Leave the FleetOS server joined with `fleetos login`.
+    #[command(display_order = 3)]
+    Logout {
+        /// Which one, when there are several (fleetos hosts).
+        server: Option<String>,
+    },
     /// The models each agent CLI offers, what each tier runs, and the efforts it takes: what
     /// `spawn --model` and `--effort` accept. Read from each CLI's own list.
     #[command(display_order = 3)]
@@ -686,6 +718,17 @@ fn float_console(focus: Option<String>) -> ExitCode {
     }
 }
 
+/// Print how a command went.
+fn said(got: Result<String, String>) -> ExitCode {
+    match got {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 fn fail(e: impl std::fmt::Display) -> ExitCode {
     eprintln!("fleetos: {e}");
     ExitCode::FAILURE
@@ -699,10 +742,23 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
     match cmd {
         Cmd::Daemon { idle_exit } => {
             let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
-            match fleetos_daemon::serve_in(zone, paths, idle_exit).await {
+            match fleetos_daemon::serve_with_page(zone, paths, idle_exit, Some(web::host)).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             }
+        }
+        Cmd::Standalone { off, no_open, port } => web::standalone(&paths, !off, port, !no_open).await,
+        Cmd::Login { url, no_open } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            said(login::login(&Client::new(paths), &url, !no_open).await)
+        }
+        Cmd::Logout { server } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            said(login::logout(&Client::new(paths), server.as_deref()).await)
         }
         Cmd::Mcp { kind, project } => {
             let cwd = std::env::current_dir().ok();

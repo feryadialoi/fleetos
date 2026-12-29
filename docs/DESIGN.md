@@ -2085,3 +2085,68 @@ starts it, so `TZ=UTC` moved every schedule. specs/restart-environment.md:
 - An autostart (no previous daemon) keeps the starter's `TZ`, and its `PATH` gets the entries of
   `$SHELL -l -c` it lacks appended (3 second bound, killed with its process group, the starter's
   `PATH` as it is on any failure). Limit: a `PATH` set only in `.zshrc` is not found.
+
+### 16.41 The web console shows work, not lists, and a page that is always there (built 2026-12-29)
+
+`specs/web-console.md` and the standalone part of `specs/console-access.md`. Asked for by the user:
+the console and the control system were behind their other tools.
+
+- The page has one panel of what needs the person, a map of agents under the one that gave them
+  work, and one box to start work or tell an agent something. Last hour, automations and computers
+  are other views of the same cards. `board.rs` makes all of it from what `fleetos console` reads;
+  `/api/board` replaces `/api/fleet` and `/api/hosts`.
+- Finished or failed work the person gave stays until they accept or dismiss it: table `handled`
+  holds `task:<id>` and `run:<id>`, written by the method `handle`, for `human` only. Work that
+  ended before the table was made counts as handled, so an update does not list it all.
+- `schedule` has op `cron`, for `human` only: it changes the time and keeps runs and prompt.
+- `usage` counts tokens of the turns that ended in the last 24 hours. The sum shown before was each
+  worker's since it started.
+- `session_opened` and `session_closed` are events, so the page needs no timer to see sessions.
+- `fleetos standalone` (`server/page.rs`) serves the page from fleetosd at `http://localhost:7480`,
+  with no sign-in and no token. The file `$FLEETOS_HOME/standalone` holds the port and brings the
+  page back after a restart. The page runs in a tokio runtime of its own, which `--off` ends with
+  every stream and terminal in it. The CLI crate has the page, so it gives fleetosd a `PageHost`.
+- Another website cannot use it: `Host` must be this server's, `/api` calls carry `X-FleetOS-UI`,
+  and a websocket must have the page's own `Origin`. Any program on the computer can.
+- While standalone is on, `on_control` refuses every paired host, also one paired with `--control`.
+
+### 16.42 One page for all computers, with a sign-in (built 2026-12-29)
+
+The login part of `specs/console-access.md`: FleetOS on a server shows and controls the user's
+laptops, reached from any browser.
+
+- `[login]` in `config.toml` makes fleetosd serve the page with Google sign-in (OpenID Connect code
+  flow with state, nonce and PKCE; `crates/cli/src/login.rs`, routes in `web/door.rs`). A part of
+  the settings, a `url` that is not https, or standalone on the same daemon: the page does not open
+  and the log says why. Plain http is taken for localhost only, for tests.
+- Sessions are rows of `web_sessions` by the hash of their token. `web_owners` pins an address to
+  the Google `sub` that signed in first. Each open stream and terminal ends with its session.
+- `fleetos login` sends the computer's name, certificate fingerprint and the hash of a secret; the
+  signed-in owner allows it by its code; the answer is given once, within 2 minutes, to the one
+  with the secret. Both sides then pair, with `hosts.link`: `owner` on the laptop, `computer` on
+  the server. `control` stays off on both sides, so section 9.6 is as before for every other host.
+- The mesh op `owner` runs a method as `human` on the laptop, for a host with link `owner` only and
+  from a fixed list (`server/owner.rs`): pairing, login and standalone are not on it. On the server
+  the method `remote`, for `human` only, sends it. `Client::on(host)` makes any call that way.
+- `board.rs` reads each joined computer beside this one and names its ids `<id>@<computer>`; the web
+  server takes that apart again to know whom to call. One that does not answer in 5 s is left out.
+- The page follows the events feed of each joined computer with the same long poll as its own. The
+  events `computer_online` and `computer_offline` start and end that. Turning standalone on or off
+  drops the laptop's connection, which it makes anew, so the server's page reads it again.
+- Times are shown in the browser's zone. A schedule keeps the zone of its computer.
+- A name that resolves to IPv4 and IPv6 is dialed at IPv4: a listener on `0.0.0.0` is not at the other.
+- A mesh request that ends in a newline keeps its stream open after one line of answer. The op
+  `terminal` uses it: `attach` with `host`, for the person's own processes only, carries the frames
+  of a worker's terminal on a joined computer. Frame kind 2 says that the connection was lost.
+
+### 16.43 Choosing the agent in the box, and AgentOS (built 2026-12-29)
+
+- `web/picker.js`: the agent by its mark, then a tier, or one model and an effort, read from
+  `/api/models` of the computer the work goes to (`specs/web-console.md` R-018). Antigravity lists
+  each effort of a model as its own model; the picker shows them as one.
+- `web/lists.js` is every list the page opens: one panel, one look, the same keys (R-019).
+- The marks in `web/logo`: Claude's from Simple Icons (CC0), Antigravity's and OpenCode's from T3 Code (MIT),
+  AgentOS's drawn for this page: it had none but a bot avatar, too detailed for 16 pixels.
+- AgentOS is a kind (`specs/agentos.md`): `agentos acp` for workers, `agentos run` for an ask. The
+  policy knows its tools by name and not by title. Run live with 0.1.43: an edit and a command
+  went through the `worktree` policy, a `git push` was held and denied, FleetOS's tools answered.

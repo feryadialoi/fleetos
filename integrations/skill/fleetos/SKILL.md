@@ -1,6 +1,6 @@
 ---
 name: fleetos
-description: Work with other coding agents through FleetOS (the fleetos_* MCP tools). Use when asking another agent (claude, codex, agy, opencode, pi) to do or review something, when a FleetOS message, ask or nudge arrives and needs an answer, when supervising worker agents (spawn, dispatch, watch, approve, cancel), when planning work for other agents or choosing their model tier, or when reaching an agent on another machine (pi@@vps). Load it before planning such work, not only before running it.
+description: Work with other coding agents through FleetOS (the fleetos_* MCP tools). Use when asking another agent (claude, codex, agy, opencode, pi, agentos) to do or review something, when a FleetOS message, ask or nudge arrives and needs an answer, when supervising worker agents (spawn, dispatch, watch, approve, cancel), when planning work for other agents or choosing their model tier, or when reaching an agent on another machine (pi@@vps). Load it before planning such work, not only before running it.
 ---
 
 # FleetOS
@@ -92,6 +92,7 @@ you spawn anything. A plan that puts every worker on the top model is the mistak
   task it gets. Implementing a design someone already made is standard, however large.
 - Do not name a `model` to get a stronger one: `model` wins over `tier` and skips this table.
   Name one only when the user asked for that model.
+- agentos has no tiers: without `model` it runs the one its own configuration names, at its cost.
 - For agy, opencode and pi the tiers map to models in `~/.fleetos/config.toml` (`[tiers.<kind>]`).
   `fleetos_spawn` answers with the `model` the worker runs: **read it**. If it is that kind's top
   model (Opus, `gemini-4-neon-high`, an `-xhigh` or `-high` flagship) for work that is not

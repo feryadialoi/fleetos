@@ -145,7 +145,7 @@ impl Daemon {
     ) -> Result<(), RpcError> {
         let method = req.method.as_str();
         let claims = req.params.get("as").is_some_and(Value::is_string);
-        if !claims && !matches!(method, "pair" | "unpair" | "register" | "attach") {
+        if !claims && !matches!(method, "pair" | "unpair" | "leave" | "register" | "attach") {
             return Ok(());
         }
         let who = cache.get_or_insert_with(|| self.caller_of(peer)).clone();
@@ -156,7 +156,7 @@ impl Daemon {
         };
         match method {
             // A paired host can be given control here: never a worker's choice.
-            "pair" | "unpair" if matches!(who, Caller::Worker(_)) => {
+            "pair" | "unpair" | "leave" if matches!(who, Caller::Worker(_)) => {
                 return Err(refused(format!(
                     "a worker cannot pair or unpair hosts; this process runs inside {}",
                     shown(&who)
@@ -189,8 +189,11 @@ impl Daemon {
             }
             "attach" => {
                 let worker = req.params.get("worker").and_then(Value::as_str).unwrap_or("");
+                // On a computer that joined this one, only its owner acts.
+                let there = req.params.get("host").is_some();
                 let allowed = match &who {
                     Caller::Free => true,
+                    _ if there => false,
                     Caller::Worker(w) => self.is_above(w, worker),
                     Caller::Agent(names) => names.iter().any(|n| self.is_above(n, worker)),
                 };

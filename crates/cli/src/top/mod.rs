@@ -79,6 +79,11 @@ fn list(v: Value) -> Vec<Value> {
 
 /// Read the workers, their tasks and open approvals, here and on each paired host.
 pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
+    read_tasks(client, 50).await
+}
+
+/// [`read`] with the last `limit` tasks.
+pub(crate) async fn read_tasks(client: &Client, limit: u32) -> Result<Fleet, String> {
     let mut fleet = Fleet {
         workers: list(
             client
@@ -88,7 +93,7 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
         ),
         tasks: list(
             client
-                .call("tasks", json!({}))
+                .call("tasks", json!({ "limit": limit }))
                 .await
                 .map_err(|e| e.to_string())?,
         ),
@@ -129,6 +134,10 @@ pub(crate) async fn read(client: &Client) -> Result<Fleet, String> {
         };
         if host["connected"] != Value::Bool(true) {
             fleet.unreachable.push((label.to_owned(), "offline".into()));
+            continue;
+        }
+        // A computer that joined with `fleetos login` is read as its person (board.rs).
+        if host["link"] == json!("computer") {
             continue;
         }
         match client.call("status", json!({ "host": label })).await {

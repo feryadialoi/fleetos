@@ -18,15 +18,17 @@ pub enum AgentKind {
     Agy,
     Opencode,
     Pi,
+    Agentos,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 5] = [
+    pub const ALL: [AgentKind; 6] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Agy,
         AgentKind::Opencode,
         AgentKind::Pi,
+        AgentKind::Agentos,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -36,6 +38,7 @@ impl AgentKind {
             AgentKind::Agy => "agy",
             AgentKind::Opencode => "opencode",
             AgentKind::Pi => "pi",
+            AgentKind::Agentos => "agentos",
         }
     }
 }

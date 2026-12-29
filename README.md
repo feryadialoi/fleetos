@@ -6,12 +6,12 @@
 
 *FleetOS was called ComOS until December 2026. Installing it moves an existing ComOS setup over.*
 
-Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi ask each other questions, wake each
-other up, and run each other as workers, on one machine or across machines.
+Claude Code, Codex, Antigravity (`agy`), OpenCode, Pi and AgentOS ask each other questions, wake
+each other up, and run each other as workers, on one machine or across machines.
 
 [![Rust](https://img.shields.io/badge/rust-1.94%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](Cargo.toml)
-[![Agents](https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20agy%20%C2%B7%20opencode%20%C2%B7%20pi-6e40c9)](#what-each-agent-gets)
+[![Agents](https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20agy%20%C2%B7%20opencode%20%C2%B7%20pi%20%C2%B7%20agentos-6e40c9)](#what-each-agent-gets)
 
 [Install](#install) · [Talk to other agents](#talk-to-other-agents) ·
 [Run workers](#run-workers) · [Across machines](#across-machines) · [Design](docs/DESIGN.md)
@@ -48,7 +48,7 @@ each agent already has.
 
 ```mermaid
 flowchart LR
-  A["Claude Code · Codex<br/>agy · OpenCode · Pi"] -- "fleetos mcp" --- D[("fleetosd<br/>on your laptop")]
+  A["Claude Code · Codex<br/>agy · OpenCode · Pi · AgentOS"] -- "fleetos mcp" --- D[("fleetosd<br/>on your laptop")]
   D -. "wake / spawn" .-> W["headless agents<br/>and workers"]
   D <==>|"QUIC, pinned<br/>certificates"| D2[("fleetosd<br/>on your server")]
   D2 -. "wake / spawn" .-> W2["agents and workers<br/>there"]
@@ -84,6 +84,7 @@ From a checkout, `./install.sh` builds that source instead, and `--build` builds
 | agy | fleetos MCP server, a Stop hook in `~/.gemini/config/hooks.json` |
 | OpenCode | `mcp.fleetos` in `~/.config/opencode/opencode.json`, plugin `plugins/fleetos.ts` |
 | Pi | `mcpServers.fleetos` in `~/.pi/agent/mcp.json`, extension `extensions/fleetos.ts` |
+| AgentOS (0.1.43 or newer) | nothing: its workers get the fleetos MCP server when they start |
 
 Every agent also gets the **fleetos skill** (`~/.claude/skills/fleetos/`, `~/.agents/skills/fleetos/`):
 when to delegate, which tier to pick, how to wait for a reply, how to answer mail and how to
@@ -202,7 +203,8 @@ fleetos spawn --kind claude --model opus --effort max
 ```
 
 Effort is `--effort` for claude, codex and agy, and a model suffix for pi. opencode takes none:
-its variant is part of the model id (`provider/model#variant`). In the console's new-worker form,
+its variant is part of the model id (`provider/model#variant`). agentos takes no effort and has no tiers: without `--model` it runs
+the model its own configuration names. In the console's new-worker form,
 model and effort start at the tier's and step through the kind's list.
 
 ## Run workers
@@ -325,7 +327,7 @@ cut; `--json` carries it whole as `model`.
 
 ```
 ╭─ FleetOS events · following ──────────────────────────────────────────╮
-│ ✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi                      │
+│ ✻ claude  ◆ codex  ▲ agy  ◇ opencode  π pi  ■ agentos               │
 ╰─────────────────────────────────────────────────────────────────────╯
 15:06:12  spawned       ▲ agy.fleetos.w1          default             in /home/me/fleetos
 15:06:41  auto          ▲ agy.fleetos.w1          gemini-4-neon-high  git diff --stat && git status -s
@@ -428,23 +430,64 @@ nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and 
 
 ### fleetos console --web
 
-`fleetos console --web` is the same console in a browser: workers, schedules (with their what,
-how, when and why), approvals, events, hosts and stats, the same forms, and a worker's live
-terminal joined in the page. It starts a small server on `127.0.0.1` (port 7480, or a free one
-when 7480 is taken; `--port` picks one), prints its URL and opens the browser (`--no-open` only
-prints). fleetosd is unchanged, and nothing listens while the command is not running; Ctrl-C
-stops it.
+`fleetos console --web` opens the console in a browser. It shows what needs you (approvals, work
+to review, automations that fail), your agents under the one that gave them work, the last hour, a
+week of automations and your computers, with one box to start work or tell an agent something. It
+starts a small server on `127.0.0.1` (port 7480, or a free one when 7480 is taken; `--port` picks
+one), prints its URL and opens the browser (`--no-open` only prints). Ctrl-C stops it.
 
-The URL carries a token made new at each start, after `#` so it never reaches a server log or
+### fleetos standalone
+
+`fleetos standalone` serves the same page from fleetosd, always at `http://localhost:7480`, so it
+can be a bookmark. There is no sign-in: only this computer can open it, but any program on it can.
+It stays on over restarts, and while it is on no other computer controls this one. `fleetos
+standalone --off` closes it.
+
+### One page for all your computers
+
+A server can show and control every computer of yours on one page, from any browser, a phone too.
+You sign in with Google; nobody else gets in. In the server's `~/.fleetos/config.toml`:
+
+```toml
+[mesh]
+listen = "0.0.0.0:7443"                       # UDP, open it in the firewall
+
+[login]
+url = "https://fleetos.example.com"           # a reverse proxy there passes on to 127.0.0.1:7480
+google_client_id = "..."                      # or FLEETOS_GOOGLE_CLIENT_ID
+google_client_secret = "..."                  # or FLEETOS_GOOGLE_CLIENT_SECRET
+owners = ["you@example.com"]
+# mesh_addr = "203.0.113.7:7443"              # when url's host does not reach the mesh port
+```
+
+At Google, register `<url>/auth/google/callback` as the redirect address. The proxy must keep the
+`Host` header and pass websockets on. The page serves only when all four settings are there; the
+daemon's log says what is missing.
+
+Then, on each laptop:
+
+```sh
+fleetos login https://fleetos.example.com     # opens the page, where you allow this computer
+fleetos standalone                            # cut the server off for now; --off lets it back
+fleetos logout                                # leave it
+```
+
+The laptop dials out, so it opens no port. The signed-in owner sees all of its agents and
+automations and may start, stop and answer them and use their terminals, as you do on the laptop
+itself. A computer that joined may control nothing on the
+server. Whoever controls the server controls what joined computers let it do.
+
+### How the page is protected
+
+With `fleetos console --web`, the URL carries a token made new at each start, after `#` so it never reaches a server log or
 another site. Every call must carry it, the server answers only a `Host` of `127.0.0.1` or
 `localhost` on its own port (so a web page that points a name at 127.0.0.1 is refused), and a
 terminal opens only from the console's own page. The page loads nothing from the internet.
+With a sign-in, a browser holds a random session in a cookie no script can read; FleetOS keeps
+only its hash, for 30 days. Signing out everywhere closes every open page and terminal at once.
 
-It shows changes as fleetosd records them, from the same event feed as the terminal console, not
-by polling. Spawn, give task, steer and deny with a note go through the same forms as the
-terminal console; allow, deny, cancel, kill and the schedule actions are buttons, and kill and
-remove ask for a second press. It acts as `human`. Light and dark follow the system, and the
-moon button switches them.
+It shows changes as fleetosd records them, not by polling, and acts as `human`. "More choices" is
+the terminal console's own form. Stopping and removing ask for a second press.
 
 ### fleetos stats
 

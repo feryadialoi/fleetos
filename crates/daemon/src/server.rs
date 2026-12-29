@@ -20,12 +20,15 @@ use uuid::Uuid;
 
 mod check;
 mod control;
+mod desk;
 mod exchange;
 mod human_ask;
 mod identity;
 mod live;
 mod mesh;
 mod nudge;
+mod owner;
+mod page;
 mod policy;
 mod result;
 mod schedule;
@@ -35,6 +38,8 @@ mod steps;
 mod terminal;
 mod warm;
 mod user_mcp;
+
+pub use page::{Page, PageHost};
 
 pub use policy::{Parsed, Subject, parse, subject};
 
@@ -112,6 +117,8 @@ struct Daemon {
     schedules: schedule::SchedState,
     /// Scripts running now (DESIGN.md section 16.34).
     scripts: script::ScriptState,
+    /// The console page this daemon serves while standalone (specs/console-access.md).
+    page: page::PageState,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -182,6 +189,16 @@ pub async fn serve_in(
     zone: time::UtcOffset,
     paths: Paths,
     idle_exit: Option<Duration>,
+) -> Result<(), ServeError> {
+    serve_with_page(zone, paths, idle_exit, None).await
+}
+
+/// [`serve_in`], serving the console with `page` while this computer is standalone.
+pub async fn serve_with_page(
+    zone: time::UtcOffset,
+    paths: Paths,
+    idle_exit: Option<Duration>,
+    page: Option<PageHost>,
 ) -> Result<(), ServeError> {
     paths.ensure_home()?;
     let lock = File::options()
@@ -267,7 +284,10 @@ pub async fn serve_in(
         clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
         schedules: schedule::SchedState::default(),
         scripts: script::ScriptState::default(),
+        page: page::PageState::new(page, zone),
     });
+    // Before the mesh, which must know from its first call whether this computer is standalone.
+    daemon.restore_page();
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.rearm_deadlines();
@@ -349,6 +369,7 @@ pub async fn serve_in(
             _ = tokio::signal::ctrl_c() => break,
         }
     }
+    daemon.close_page();
     // Close mesh connections so paired hosts see it now, not at their idle timeout. Workers
     // and woken turns are killed when the runtime drops their tasks (kill_on_drop).
     daemon.mesh.close().await;
@@ -541,6 +562,19 @@ impl Daemon {
             });
             let resp = match parsed {
                 Ok((req, Err(e))) => response(req.id, Err(e)),
+                // The same, for a worker on a computer that joined this one.
+                Ok((req, Ok(()))) if req.method == "attach" && req.params["host"].is_string() => {
+                    match self.remote_terminal(&req.params).await {
+                        Ok(stream) => {
+                            let mut buf = serde_json::to_vec(&response(req.id, Ok(json!({ "ok": true }))))
+                                .map_err(std::io::Error::other)?;
+                            buf.push(b'\n');
+                            write.write_all(&buf).await?;
+                            return owner::relay(stream, lines.into_inner(), write).await;
+                        }
+                        Err(e) => response(req.id, Err(e)),
+                    }
+                }
                 // From a good answer on, the connection carries a terminal worker's PTY.
                 Ok((req, Ok(()))) if req.method == "attach" => {
                     let id = req.id.clone();
@@ -590,6 +624,7 @@ impl Daemon {
             {
                 eprintln!("fleetosd: could not mark {name} idle: {e}");
             }
+            self.event(None, &name, "session_closed", json!({}));
             eprintln!("fleetosd: {name} disconnected");
         }
         Ok(())
@@ -634,13 +669,22 @@ impl Daemon {
             "terminal_hook" => self.terminal_hook(req.params).await,
             "screen" => self.screen(req.params),
             "schedule" => self.schedule(params(req.params)?),
+            "handle" => self.handle(params(req.params)?),
+            "changes" => self.changes(params(req.params)?).await,
+            "handled" => self.handled(),
+            "usage" => self.usage(),
+            "computer" => self.computer(),
+            "leave" => self.leave(req.params["label"].as_str().unwrap_or("")).await,
+            "remote" => self.remote(params(req.params)?).await,
+            "web_session" => self.web_session(params(req.params)?),
+            "standalone" => self.standalone(params(req.params)?),
             "script_run" => self.script_run(params(req.params)?).await,
             "scripts" => self.scripts(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
 
-    fn register(&self, p: RegisterParams, registered: &mut Option<String>) -> RpcResult {
+    fn register(self: &Arc<Self>, p: RegisterParams, registered: &mut Option<String>) -> RpcResult {
         if let Some(name) = registered {
             return Err(RpcError::app(
                 "already_registered",
@@ -671,6 +715,7 @@ impl Daemon {
         drop(store);
         eprintln!("fleetosd: {} registered", ep.name);
         self.nudges.registered(&ep.name, p.pids, p.pane);
+        self.event(None, &ep.name, "session_opened", json!({}));
         *registered = Some(ep.name.clone());
         to_value(ep)
     }
@@ -843,7 +888,11 @@ impl Daemon {
                 "woken": false, "host": host,
             }));
         }
-        self.check_caller(&self.store(), &p.caller)?;
+        // The person tells a session something from the console; nothing comes back to a caller
+        // that has no inbox, so an ask still needs a live one (specs/web-console.md R-011).
+        if p.caller != control::HUMAN || env.kind != MessageKind::Tell {
+            self.check_caller(&self.store(), &p.caller)?;
+        }
         let (to_endpoint, woken) = self.deliver_local(&env, Some(&p.caller))?;
         Ok(
             json!({ "id": env.id, "thread": env.thread, "to_endpoint": to_endpoint, "woken": woken }),

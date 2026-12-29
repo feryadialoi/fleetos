@@ -5,7 +5,8 @@
 //! its one response. After a successful response the connection carries the terminal as frames
 //! both ways. From fleetosd, `[kind u8][len u32 big-endian][data]`: kind 0 bytes the agent
 //! wrote, kind 1 the size of its screen (`rows u16`, `cols u16`), sent first and whenever it
-//! changes, each followed by a redraw. To fleetosd, `[kind u8][len u16 big-endian][data]`:
+//! changes, each followed by a redraw, kind 2 why it closes, when it is on a joined computer whose
+//! connection was lost. To fleetosd, `[kind u8][len u16 big-endian][data]`:
 //! kind 0 keys, kind 1 this viewer's new size. Closing it detaches; the agent keeps running.
 
 use std::sync::Arc;
@@ -13,8 +14,7 @@ use std::sync::Arc;
 use fleetos_workers::terminal::{Out, Terminal};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{Daemon, RpcResult, params};
 use crate::rpc::RpcError;
@@ -159,8 +159,8 @@ impl Daemon {
         term: Arc<Terminal>,
         p: AttachParams,
         person: bool,
-        mut read: BufReader<OwnedReadHalf>,
-        mut write: OwnedWriteHalf,
+        mut read: impl AsyncRead + Unpin,
+        mut write: impl AsyncWrite + Unpin + Send + 'static,
     ) -> std::io::Result<()> {
         let (id, mut screen) = term.attach(p.rows, p.cols, person);
         // A viewer in a Rex pane: its label follows the worker while it is attached.

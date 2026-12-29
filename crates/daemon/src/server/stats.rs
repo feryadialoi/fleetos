@@ -105,7 +105,7 @@ fn prune_metrics(
 /// Whether a kind's headless CLI prints as it works, so the time to its first output says how
 /// long it took to start. claude and agy print one JSON document when the turn has ended.
 fn streams(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Codex | AgentKind::Opencode | AgentKind::Pi)
+    matches!(kind, AgentKind::Codex | AgentKind::Opencode | AgentKind::Pi | AgentKind::Agentos)
 }
 
 /// The output of a woken turn's process, and how long it took to print anything.

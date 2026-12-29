@@ -280,7 +280,7 @@ impl Turn {
 
 pub fn protocol(spec: &Spec) -> Box<dyn Protocol> {
     match spec.kind {
-        AgentKind::Agy | AgentKind::Opencode => Box::new(acp::Acp::new(spec)),
+        AgentKind::Agy | AgentKind::Opencode | AgentKind::Agentos => Box::new(acp::Acp::new(spec)),
         AgentKind::Claude => Box::new(claude::Claude::new(spec)),
         AgentKind::Codex => Box::new(codex::Codex::new(spec)),
         AgentKind::Pi => Box::new(pi::Pi::new(spec)),
@@ -308,7 +308,11 @@ pub fn native_steer(kind: AgentKind) -> bool {
 pub fn asks_approval(kind: AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::Claude | AgentKind::Codex | AgentKind::Agy | AgentKind::Opencode
+        AgentKind::Claude
+            | AgentKind::Codex
+            | AgentKind::Agy
+            | AgentKind::Opencode
+            | AgentKind::Agentos
     )
 }
 

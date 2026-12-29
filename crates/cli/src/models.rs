@@ -26,7 +26,9 @@ pub fn lines(v: &Value) -> Vec<String> {
     let efforts: Vec<&str> = v["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     out.push(format!(
         "  effort  {}",
-        if efforts.is_empty() {
+        if kind == "agentos" {
+            "none".to_owned()
+        } else if efforts.is_empty() {
             "none: the variant is part of the model id (provider/model#variant)".to_owned()
         } else {
             efforts.join(" ")

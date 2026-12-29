@@ -53,10 +53,10 @@ Crates (`crates/*`, one binary `fleetos` from `crates/cli`):
 - **daemon**: `server.rs` holds the `Daemon` state and the RPC dispatch; `server/*.rs` are `impl Daemon` blocks per area (`control.rs` workers and tasks, `exchange.rs` ask/reply/wait, `nudge.rs` hooks and push, `schedule.rs`, `policy.rs` approvals, `warm.rs`, `mesh.rs`, `script.rs` code mode). `config.rs` is every `config.toml` field with its default. `tools.rs` maps MCP tool calls to daemon methods, shared by the MCP server and scripts. `mailtext.rs` is the one text format for delivered mail.
 - **mcp**: the `fleetos_*` tools for one session; registers the session and keeps it alive. With `FLEETOS_CHANNEL=1` (set by `fleetos claude`) it pushes mail to Claude Code as channel notifications.
 - **adapters**: pure argv building and output parsing for one headless "wake" turn of each CLI.
-- **workers**: persistent workers over each CLI's own control protocol (claude stream-json or a terminal TUI held in a PTY, codex app-server, agy and opencode ACP, pi RPC), normalized to one `Command`/`Event` model.
+- **workers**: persistent workers over each CLI's own control protocol (claude stream-json or a terminal TUI held in a PTY, codex app-server, agy, opencode and agentos ACP, pi RPC), normalized to one `Command`/`Event` model.
 - **mesh**: daemon to daemon over QUIC with pinned self-signed certificates.
 - **rex** (`fleetos-rex-api`): Rex as the screen (DESIGN.md 16.35): worker panes, labels that follow the worker, the floating console, through `rex api call`.
-- **cli**: subcommands, the console TUI (`top/`) and web console (`web.rs`), and agent hooks (`hook.rs`).
+- **cli**: subcommands, the console TUI (`top/`) and web console (`web.rs`, what it shows in `board.rs`, the page in `web/`, its Google sign-in and `fleetos login` in `login.rs`), and agent hooks (`hook.rs`).
 
 How mail reaches an agent: a message to a live session is stored and either woken by a hook at a turn boundary, pushed (Claude channels), or, for a FleetOS worker, steered into its running task or handed to it as a new task (`deliver_to_worker` in `control.rs`); an ask to an agent with no live session starts a headless wake turn whose final text is the reply.
 
