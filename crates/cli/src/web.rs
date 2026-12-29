@@ -1,14 +1,15 @@
 //! `fleetos console --web`: the console in a browser. This process serves the page on
-//! 127.0.0.1 and passes each call to fleetosd as `human`, as the terminal console does. The
-//! rows, header, forms, schedule text and event lines come from the same code that draws the
-//! terminal console; the page only lays them out.
+//! 127.0.0.1 and passes each call to fleetosd as `human`, as the terminal console does. What
+//! the page shows comes from `board.rs` (specs/web-console.md); forms and event lines come from
+//! the code that draws the terminal console.
 //!
 //! Only this user may act through it: every call carries a token made at start (in the URL's
 //! fragment, so it is never sent in a Referer), the Host header must name 127.0.0.1 or
 //! localhost at this port (no DNS rebinding), and a websocket must come from this origin.
 //!
 //! The page updates when fleetosd records an event: one long poll on the events feed here,
-//! passed to the page as server-sent events. A worker's terminal is a websocket carrying the
+//! passed to the page as server-sent events, and one on each computer that joined with
+//! `fleetos login`, whose agents, tasks and requests end in `@<its name>` here. A worker's terminal is a websocket carrying the
 //! frames of fleetosd's `attach`.
 
 use std::collections::VecDeque;
@@ -39,7 +40,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::attach;
 use crate::events::{self, Color};
 use crate::top::console::Form;
-use crate::top::view::{self, Activity, Row};
+use crate::top::view::{self, Activity};
 
 /// The port asked for first; another is taken when it is in use.
 const PORT: u16 = 7480;
@@ -50,41 +51,67 @@ const FEED_KEPT: usize = 500;
 /// How long one wait on the events feed lasts before it is asked again.
 const FEED_WAIT_S: u64 = 30;
 
-/// The daemon methods the page may call by name, besides reading. Spawn, dispatch and steer
-/// go through forms.
-const CALLS: [&str; 4] = ["approve", "cancel", "kill", "schedule"];
+/// The daemon methods the page may call by name, besides reading.
+const CALLS: [&str; 6] = ["approve", "cancel", "handle", "kill", "schedule", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
 
 const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const DOOR_JS: &str = include_str!("../web/door.js");
+const VIEWS_JS: &str = include_str!("../web/views.js");
+const LISTS_JS: &str = include_str!("../web/lists.js");
+const PICKER_JS: &str = include_str!("../web/picker.js");
+/// The marks of Claude (Simple Icons, CC0) and Antigravity.
+const CLAUDE_LOGO: &str = include_str!("../web/logo/claude.svg");
+const AGY_LOGO: &[u8] = include_bytes!("../web/logo/agy.png");
+const OPENCODE_LOGO: &str = include_str!("../web/logo/opencode.svg");
+const AGENTOS_LOGO: &str = include_str!("../web/logo/agentos.svg");
+const DS_CSS: &str = include_str!("../web/ds.css");
 const APP_CSS: &str = include_str!("../web/app.css");
 const XTERM_JS: &str = include_str!("../web/vendor/xterm.js");
 const XTERM_CSS: &str = include_str!("../web/vendor/xterm.css");
 const FIT_JS: &str = include_str!("../web/vendor/addon-fit.js");
 
+/// Who may use the page.
+enum Access {
+    /// Whoever has the token of this start (`fleetos console --web`).
+    Token(String),
+    /// Every program on this computer (`fleetos standalone`): a call carries a header that
+    /// another website cannot send.
+    Standalone,
+    /// The owners, signed in with Google (`[login]`, on a server).
+    Login(Box<crate::login::Login>),
+}
+
 struct Web {
     paths: Paths,
     client: Client,
-    token: String,
+    access: Access,
     port: u16,
     zone: UtcOffset,
     host: String,
     cwd: String,
     live: Mutex<Live>,
-    /// Each batch of new events, as the page draws them.
+    /// The event kinds asked for.
+    kinds: Vec<&'static str>,
+    /// Each batch of new events.
     changed: broadcast::Sender<Value>,
 }
+
+mod door;
 
 #[derive(Default)]
 struct Live {
     act: Activity,
     feed: VecDeque<Value>,
+    /// The joined computers whose events are followed.
+    followed: std::collections::HashSet<String>,
 }
 
 /// A token of 32 random bytes, in hex.
-fn new_token() -> Result<String, String> {
+pub(crate) fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -93,7 +120,7 @@ fn new_token() -> Result<String, String> {
 }
 
 /// Equal, in a time that does not depend on where they differ.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -101,73 +128,135 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// A signed-in browser.
+struct Session {
+    email: String,
+    left: Duration,
+    hash: String,
+    ended: broadcast::Receiver<String>,
+}
+
+/// When what a call opened must close: its session ended or ran out. Never without a session.
+async fn over(session: Option<Session>) {
+    let Some(mut s) = session else {
+        return std::future::pending().await;
+    };
+    let ended = async {
+        loop {
+            match s.ended.recv().await {
+                Ok(h) if h == "*" || h == s.hash => return,
+                Ok(_) => {}
+                // Missed some, or the page closes: the browser opens it again if it still may.
+                Err(_) => return,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(s.left, ended).await;
+}
+
+fn text_of<'h>(headers: &'h HeaderMap, name: &str) -> &'h str {
+    headers.get(name).and_then(|h| h.to_str().ok()).unwrap_or("")
+}
+
 impl Web {
-    /// The two names this server answers to.
-    fn hosts(&self) -> [String; 2] {
-        [
-            format!("127.0.0.1:{}", self.port),
-            format!("localhost:{}", self.port),
-        ]
+    /// The names this server answers to: its own on this computer, or its public one.
+    fn hosts(&self) -> Vec<String> {
+        match &self.access {
+            Access::Login(l) => vec![l.cfg.url.split("://").nth(1).unwrap_or("").to_owned()],
+            _ => vec![format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)],
+        }
     }
 
-    /// Refuse a request for another host name; with `token`, also one without the token.
-    fn check(
+    /// Refuse a request for another host name.
+    fn own_host(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let host = text_of(headers, header::HOST.as_str());
+        if self.hosts().iter().any(|h| h == host) { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
+    }
+
+    /// Whether a page of this server sent the request: a browser says so itself.
+    fn own_origin(&self, headers: &HeaderMap) -> bool {
+        let origin = text_of(headers, header::ORIGIN.as_str());
+        match &self.access {
+            Access::Login(l) => origin == l.cfg.url,
+            _ => self.hosts().iter().any(|h| origin == format!("http://{h}")),
+        }
+    }
+
+    /// The session of this browser, on a page with a sign-in.
+    async fn signed_in(&self, headers: &HeaderMap) -> Option<Session> {
+        let Access::Login(login) = &self.access else {
+            return None;
+        };
+        let token = door::cookie(headers, crate::login::SESSION)?;
+        // Before the session is read, so that its end is not missed in between.
+        let ended = login.ended.subscribe();
+        let (email, left) = login.session(&self.client, token).await?;
+        Some(Session { email, left: Duration::from_secs(left), hash: crate::login::hash(token), ended })
+    }
+
+    /// Refuse a call that is not the person's. A page with a sign-in gives their session.
+    async fn check(
         &self,
         headers: &HeaderMap,
         token: Option<&str>,
-        need_token: bool,
-    ) -> Result<(), StatusCode> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
-        if !self.hosts().iter().any(|h| h == host) {
-            return Err(StatusCode::MISDIRECTED_REQUEST);
-        }
-        if !need_token {
-            return Ok(());
-        }
-        let given = headers
-            .get("x-fleetos-token")
-            .and_then(|h| h.to_str().ok())
-            .or(token)
-            .unwrap_or("");
-        if same(given, &self.token) {
-            Ok(())
-        } else {
-            Err(StatusCode::UNAUTHORIZED)
+        from_page: bool,
+    ) -> Result<Option<Session>, StatusCode> {
+        self.own_host(headers)?;
+        // Another website can send neither this header nor, for a socket, our origin.
+        let ours = !from_page || headers.contains_key("x-fleetos-ui");
+        match &self.access {
+            Access::Token(expected) => {
+                let given = headers
+                    .get("x-fleetos-token")
+                    .and_then(|h| h.to_str().ok())
+                    .or(token)
+                    .unwrap_or("");
+                if same(given, expected) { Ok(None) } else { Err(StatusCode::UNAUTHORIZED) }
+            }
+            _ if !ours => Err(StatusCode::FORBIDDEN),
+            Access::Standalone => Ok(None),
+            Access::Login(_) => {
+                self.signed_in(headers).await.map(Some).ok_or(StatusCode::UNAUTHORIZED)
+            }
         }
     }
 
-    /// A websocket must also come from this page.
-    fn check_origin(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
-        let origin = headers
-            .get(header::ORIGIN)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
-        if self.hosts().iter().any(|h| origin == format!("http://{h}")) {
-            Ok(())
-        } else {
-            Err(StatusCode::FORBIDDEN)
-        }
+    /// A websocket must come from this page: a browser lets no page set its headers, but sends
+    /// where it comes from.
+    async fn check_socket(
+        &self,
+        headers: &HeaderMap,
+        token: Option<&str>,
+    ) -> Result<Option<Session>, StatusCode> {
+        let session = self.check(headers, token, false).await?;
+        if self.own_origin(headers) { Ok(session) } else { Err(StatusCode::FORBIDDEN) }
     }
 
-    /// An event's time as `HH:MM:SS` in this machine's zone.
-    fn clock(&self, e: &Value) -> String {
+    /// The zone to show times in: the browser's, which says it with each call.
+    fn zone_of(&self, headers: &HeaderMap) -> UtcOffset {
+        text_of(headers, "x-fleetos-zone")
+            .parse()
+            .ok()
+            .and_then(|m: i32| UtcOffset::from_whole_seconds(m.checked_mul(60)?).ok())
+            .unwrap_or(self.zone)
+    }
+
+    /// An event's time as `HH:MM:SS` in `zone`.
+    fn clock(e: &Value, zone: UtcOffset) -> String {
         e["at"]
             .as_str()
             .and_then(|a| OffsetDateTime::parse(a, &Rfc3339).ok())
             .map(|t| {
-                let t = t.to_offset(self.zone);
+                let t = t.to_offset(zone);
                 format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
             })
             .unwrap_or_else(|| "--:--:--".into())
     }
 
     /// One event as the feed draws it: pieces of text, each with its color.
-    fn event_json(&self, e: &Value) -> Value {
+    fn event_json(e: &Value, zone: UtcOffset) -> Value {
         let pieces: Vec<Value> = events::line_pieces(
-            &self.clock(e),
+            &Web::clock(e, zone),
             e["kind"].as_str().unwrap_or(""),
             &e["data"],
             e["worker"].as_str().unwrap_or(""),
@@ -213,63 +302,101 @@ fn palette(n: u8) -> String {
     }
 }
 
-/// One row of the tree for the page.
-fn row_json(r: &Row) -> Value {
-    match r {
-        Row::Root(name, model) => json!({ "root": name, "model": model }),
-        Row::Worker(w) => json!({
-            "name": w.name, "prefix": w.prefix, "what": w.what,
-            "standing": w.standing.label(),
-            "class": format!("{:?}", w.standing).to_lowercase(),
-            "since": w.since, "title": w.title, "note": w.note, "terminal": w.terminal,
-            "task": w.task, "approval": w.approval, "tokens": w.tokens,
-            "peer": w.standing == view::Standing::Peer,
-        }),
-    }
-}
-
 /// Follow fleetosd's events feed: keep what the tree and the feed need, and tell the pages.
-fn follow(web: Arc<Web>, since: Option<i64>, kinds: Vec<&'static str>) {
+/// `label` is the joined computer whose feed it is; none is this one's.
+fn follow(web: Arc<Web>, label: Option<String>, since: Option<i64>) {
+    let client = match &label {
+        Some(l) => web.client.on(l),
+        None => web.client.clone(),
+    };
     tokio::spawn(async move {
         let mut cursor = since;
         loop {
-            let params = json!({ "since": cursor, "kinds": kinds, "timeout_s": FEED_WAIT_S });
-            match web.client.call("events", params).await {
+            // Without a cursor the answer is the latest events, at once.
+            let params = json!({ "since": cursor, "kinds": web.kinds, "timeout_s": FEED_WAIT_S });
+            match client.call("events", params).await {
                 Ok(v) => {
                     cursor = v["cursor"].as_i64().or(cursor);
                     let got = v["events"].as_array().cloned().unwrap_or_default();
-                    if got.is_empty() {
-                        continue;
-                    }
-                    let drawn: Vec<Value> = got
-                        .iter()
-                        .filter(|e| !events::quiet(e))
-                        .map(|e| web.event_json(e))
-                        .collect();
-                    // The tasks these events are of: an open work view of one reads it again.
-                    let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(|t| t.is_string()).collect();
-                    if let Ok(mut live) = web.live.lock() {
-                        for e in got {
-                            live.act.add(&e);
-                            if events::quiet(&e) {
-                                continue;
-                            }
-                            live.feed.push_back(e);
-                        }
-                        while live.feed.len() > FEED_KEPT {
-                            live.feed.pop_front();
-                        }
-                    }
-                    // No page open is no error.
-                    let _ = web.changed.send(json!({ "events": drawn, "tasks": tasks }));
+                    web.heard(got, label.as_deref());
                 }
-                Err(_) => {
+                Err(e) => {
                     let _ = web.changed.send(json!({ "events": [] }));
+                    if e.to_string().contains("control_not_allowed") {
+                        // Standalone: it connects anew when that is turned off.
+                        web.unfollow(label.as_deref());
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Some(l) = &label {
+                        // Taken off first: a connection made from here on starts a new follower.
+                        web.unfollow(Some(l));
+                        if !web.connected(l).await || !web.followed(l) {
+                            return;
+                        }
+                    }
                 }
             }
         }
     });
+}
+
+impl Web {
+    fn heard(self: &Arc<Self>, mut got: Vec<Value>, label: Option<&str>) {
+        if got.is_empty() {
+            return;
+        }
+        for e in &mut got {
+            if let Some(l) = label {
+                crate::board::theirs(e, &["worker", "task"], l);
+            } else if e["kind"] == json!("computer_online") {
+                self.follow_joined(e["worker"].as_str().unwrap_or(""));
+            }
+        }
+        // The tasks these events are of: an open work view of one reads it again.
+        let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(Value::is_string).collect();
+        let mut shown = Vec::new();
+        if let Ok(mut live) = self.live.lock() {
+            for e in got {
+                live.act.add(&e);
+                if !events::quiet(&e) {
+                    shown.push(e.clone());
+                    live.feed.push_back(e);
+                }
+            }
+            while live.feed.len() > FEED_KEPT {
+                live.feed.pop_front();
+            }
+        }
+        // No page open is no error.
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks }));
+    }
+
+    /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
+    fn follow_joined(self: &Arc<Self>, label: &str) {
+        let (web, label) = (self.clone(), label.to_owned());
+        tokio::spawn(async move {
+            if web.joined(&label).await && web.followed(&label) {
+                follow(web, Some(label), None);
+            }
+        });
+    }
+
+    /// Note that `label` is followed; false when it was already.
+    fn followed(&self, label: &str) -> bool {
+        self.live.lock().is_ok_and(|mut l| l.followed.insert(label.to_owned()))
+    }
+
+    fn unfollow(&self, label: Option<&str>) {
+        if let (Some(l), Ok(mut live)) = (label, self.live.lock()) {
+            live.followed.remove(l);
+        }
+    }
+
+    async fn connected(&self, label: &str) -> bool {
+        let hosts = self.client.call("hosts", json!({})).await.unwrap_or(Value::Null);
+        crate::board::joined(&hosts).any(|h| h["label"] == json!(label) && h["connected"] == json!(true))
+    }
 }
 
 #[derive(Deserialize)]
@@ -279,7 +406,7 @@ struct TokenQuery {
 
 type Shared = State<Arc<Web>>;
 
-fn asset(content_type: &'static str, body: &'static str) -> Response {
+fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
@@ -291,31 +418,48 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
 }
 
 async fn index(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, false) {
+    if let Err(code) = web.own_host(&headers) {
         return code.into_response();
     }
-    let mut res = asset("text/html; charset=utf-8", INDEX);
-    // Only this server's own scripts and connections; no page may frame it. Styles may be
-    // inline because xterm.js writes its own `<style>` to lay out the terminal grid.
-    let csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; \
-               img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-    if let Ok(v) = HeaderValue::from_str(csp) {
-        res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+    if matches!(web.access, Access::Login(_)) && web.signed_in(&headers).await.is_none() {
+        return door::sign_in(StatusCode::OK, "/", None);
     }
-    res.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    let mut res = asset("text/html; charset=utf-8", INDEX);
+    page_headers(&mut res);
     res
 }
 
+/// What a page may load and who may frame it.
+fn page_headers(res: &mut Response) {
+    // Only this server's own scripts and connections; no page may frame it. Styles may be
+    // inline because xterm.js writes its own `<style>` to lay out the terminal grid.
+    let csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; \
+               img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, csp),
+        (header::REFERRER_POLICY, "same-origin"),
+        (header::CACHE_CONTROL, "no-store"),
+    ] {
+        res.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
+}
+
 async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str) -> Response {
-    if let Err(code) = web.check(&headers, None, false) {
+    if let Err(code) = web.own_host(&headers) {
         return code.into_response();
     }
     match path {
         "app.js" => asset("text/javascript; charset=utf-8", APP_JS),
+        "views.js" => asset("text/javascript; charset=utf-8", VIEWS_JS),
+        "lists.js" => asset("text/javascript; charset=utf-8", LISTS_JS),
+        "picker.js" => asset("text/javascript; charset=utf-8", PICKER_JS),
+        "claude.svg" => asset("image/svg+xml", CLAUDE_LOGO),
+        "agy.png" => asset("image/png", AGY_LOGO),
+        "opencode.svg" => asset("image/svg+xml", OPENCODE_LOGO),
+        "agentos.svg" => asset("image/svg+xml", AGENTOS_LOGO),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
+        "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
+        "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
         "xterm.js" => asset("text/javascript; charset=utf-8", XTERM_JS),
         "xterm.css" => asset("text/css; charset=utf-8", XTERM_CSS),
         "addon-fit.js" => asset("text/javascript; charset=utf-8", FIT_JS),
@@ -327,63 +471,321 @@ fn error(code: StatusCode, message: impl Into<String>) -> Response {
     (code, Json(json!({ "error": message.into() }))).into_response()
 }
 
-/// The tree, its header, the schedules with their text, and the open approvals.
-async fn fleet(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+/// The board: everything the page's main views show (specs/web-console.md).
+async fn board(State(web): Shared, headers: HeaderMap) -> Response {
+    let session = match web.check(&headers, None, true).await {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let zone = web.zone_of(&headers);
+    match crate::board::read(&web.client, web.zone).await {
+        Ok(read) => {
+            let mut board = match web.live.lock() {
+                Ok(live) => read.board(&live.act, &web.host, zone),
+                Err(_) => read.board(&Activity::default(), &web.host, zone),
+            };
+            board["me"] = json!(session.map(|s| s.email));
+            Json(board).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+/// What each worker did in the last hour (R-007), from the events of the tasks it had then.
+async fn hour(State(web): Shared, headers: HeaderMap) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    let fleet = match crate::top::read(&web.client).await {
-        Ok(f) => f,
-        Err(e) => return error(StatusCode::BAD_GATEWAY, format!("no daemon: {e}")),
+    let read = match crate::board::read(&web.client, web.zone).await {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_GATEWAY, e),
     };
-    let now_ms = view_now();
-    let rows = match web.live.lock() {
-        Ok(live) => view::rows(&fleet, &live.act, now_ms, None),
-        Err(_) => view::rows(&fleet, &Activity::default(), now_ms, None),
-    };
-    let workers: Vec<Value> = crate::top::console::worker_rows(rows.clone())
-        .iter()
-        .map(|r| {
-            let mut v = row_json(r);
-            // The task its work view opens: the one it runs, else its latest (DESIGN.md 16.31).
-            if let Row::Worker(w) = r {
-                v["work_task"] = json!(
-                    w.task
-                        .clone()
-                        .or_else(|| crate::top::latest_task(&fleet.tasks, &w.name))
-                );
+    let now = view_now();
+    let from = now - 60 * 60 * 1000;
+    // Side by side: a joined computer answers in network time.
+    let mut loads = tokio::task::JoinSet::new();
+    for t in &read.fleet.tasks {
+        let ended = matches!(t["state"].as_str(), Some("done" | "failed" | "cancelled"));
+        if ended && view::ms(t["updated_at"].as_str()) < from {
+            continue;
+        }
+        let (Some(id), Some(worker)) = (t["id"].as_str(), t["worker"].as_str()) else {
+            continue;
+        };
+        let (client, id, worker) = read.at(&web.client, id, worker);
+        // One cut off by a restart has no event of its end.
+        let end = ended.then(|| view::ms(t["updated_at"].as_str()));
+        let failed = t["state"] == json!("failed");
+        loads.spawn(async move { (worker, end, failed, crate::work::load(&client, &id).await) });
+    }
+    let mut by: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+    while let Some(done) = loads.join_next().await {
+        match done {
+            Ok((worker, end, failed, Ok((_, events)))) => {
+                let spans = by.entry(worker).or_default();
+                spans.extend(crate::board::spans(&events, from, end.unwrap_or(now)));
+                if let Some(end) = end.filter(|_| failed)
+                    && !spans.iter().any(|s| s["state"] == json!("fail") && s["to"] == json!(end))
+                    && !events.iter().any(|e| e["kind"] == json!("turn_ended"))
+                {
+                    spans.push(json!({ "state": "fail", "from": end, "to": end }));
+                }
             }
-            v
-        })
+            Ok((.., Err(e))) => return error(StatusCode::BAD_GATEWAY, e),
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    for spans in by.values_mut() {
+        spans.sort_by_key(|s| s["from"].as_i64());
+    }
+    Json(json!({ "from": from, "to": now, "workers": by })).into_response()
+}
+
+/// What a task changed in its files, from git (the window's Changes tab).
+async fn changes(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    let (client, id, _) = web.at(&q.id).await;
+    let (row, events) = match crate::work::load(&client, &id).await {
+        Ok(got) => got,
+        Err(e) => return error(StatusCode::BAD_GATEWAY, e),
+    };
+    let work = crate::work::Work::from(&row, &events, web.zone);
+    // Asked of the daemon where the files are.
+    match client.call("changes", json!({ "as": "human", "task": id, "paths": work.paths })).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct TellRequest {
+    agent: String,
+    text: String,
+}
+
+/// Say something to an agent (R-011): into the task it runs, as its next task when it has none,
+/// or as a message to a session FleetOS did not start. Answers how it was sent.
+async fn tell(State(web): Shared, headers: HeaderMap, Json(r): Json<TellRequest>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    match web.tell(r.agent.trim(), r.text.trim()).await {
+        Ok(message) => Json(json!({ "message": message })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct StartRequest {
+    goal: String,
+    /// The joined computer to start it on; none is this one.
+    #[serde(default)]
+    host: Option<String>,
+    cwd: String,
+    kind: String,
+    /// A tier, or one model; the effort is the tier's or the model's own unless given.
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    /// Plain words for a schedule; none starts it now.
+    #[serde(default)]
+    when: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelsQuery {
+    kind: String,
+    /// The joined computer to ask; empty is this one.
+    #[serde(default)]
+    host: String,
+}
+
+/// What an agent offers on the computer the work goes to: its models, tiers and efforts.
+async fn models(State(web): Shared, headers: HeaderMap, Query(q): Query<ModelsQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    let client = match web.on(Some(&q.host)).await {
+        Ok((client, _)) => client,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match client.call("models", json!({ "kind": q.kind })).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn start(State(web): Shared, headers: HeaderMap, Json(r): Json<StartRequest>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    match web.start(&r).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// A short name for work, from the words of its goal: `fix-login-test`.
+fn name_of(goal: &str) -> String {
+    const SMALL: [&str; 18] = [
+        "the", "a", "an", "to", "for", "of", "and", "in", "on", "that", "this", "is", "it", "my",
+        "me", "with", "please", "at",
+    ];
+    let words: Vec<String> = goal
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(|w| w.trim_matches('-').to_ascii_lowercase())
+        .filter(|w| !w.is_empty() && !SMALL.contains(&w.as_str()))
+        .take(3)
         .collect();
-    let now = OffsetDateTime::now_utc().to_offset(web.zone);
-    let schedules: Vec<Value> = fleet
-        .schedules
+    if words.is_empty() { "new-work".into() } else { words.join("-") }
+}
+
+impl Web {
+    async fn tell(&self, agent: &str, said: &str) -> Result<String, String> {
+        if said.is_empty() {
+            return Err("say something first".into());
+        }
+        let (client, name, joined) = &self.at(agent).await;
+        let call = |method: &'static str, params: Value| async move {
+            client.call(method, params).await.map_err(|e| e.to_string())
+        };
+        let read = crate::board::read(&self.client, self.zone).await?;
+        let Some(worker) = read.fleet.workers.iter().find(|w| w["name"] == json!(agent)) else {
+            call("send", json!({ "as": "human", "to": name, "kind": "tell", "text": said })).await?;
+            return Ok(format!("Sent to {agent}. It reads it at its next step."));
+        };
+        // Its task on a paired host is reached there.
+        let host = agent.rsplit_once('@').map(|(_, h)| h).filter(|_| joined.is_none());
+        let there = |id: &Value| {
+            let id = id.as_str().unwrap_or("");
+            if joined.is_some() { bare(id).to_owned() } else { id.to_owned() }
+        };
+        if let Some(task) = worker["current_task"].as_str()
+            && matches!(worker["state"].as_str(), Some("busy" | "awaiting_approval"))
+        {
+            call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said })).await?;
+            return Ok(format!("{agent} was told"));
+        }
+        call("dispatch", json!({ "as": "human", "worker": name, "prompt": said })).await?;
+        // Told what to change: the work that waited to be looked at was looked at.
+        for t in read.fleet.tasks.iter().filter(|t| {
+            t["worker"] == json!(agent) && matches!(t["state"].as_str(), Some("done" | "failed" | "cancelled"))
+        }) {
+            if host.is_none() {
+                call("handle", json!({ "as": "human", "task": there(&t["id"]) })).await?;
+            }
+        }
+        Ok(format!("{agent} works on it"))
+    }
+
+    async fn start(&self, r: &StartRequest) -> Result<Value, String> {
+        let goal = r.goal.trim();
+        if goal.is_empty() {
+            return Err("say what to do first".into());
+        }
+        let (client, on) = self.on(r.host.as_deref()).await?;
+        if on.is_empty() && !std::path::Path::new(&r.cwd).is_dir() {
+            return Err(format!("{} is not a folder on this computer", r.cwd));
+        }
+        let name = name_of(goal);
+        let client = &client;
+        let call = |method: &'static str, params: Value| async move {
+            client.call(method, params).await.map_err(|e| e.to_string())
+        };
+        if let Some(when) = &r.when {
+            let taken = call("schedule", json!({ "as": "human", "op": "list", "runs": 1 })).await?;
+            let taken: Vec<&str> =
+                taken.as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
+            let name = free(&name, |n| taken.contains(&n));
+            let s = call("schedule", json!({ "as": "human", "op": "add", "name": name, "cron": when,
+                "why": "You asked for it in the console", "kind": r.kind, "tier": r.tier,
+                "model": r.model, "effort": r.effort, "cwd": r.cwd, "prompt": goal })).await?;
+            return Ok(json!({ "schedule": format!("{}{on}", s["name"].as_str().unwrap_or(&name)),
+                "message": format!("{} is on: {}", s["name"].as_str().unwrap_or(&name),
+                    s["when"]["words"].as_str().unwrap_or(when)) }));
+        }
+        let live = call("status", json!({})).await?;
+        let names: Vec<&str> =
+            live.as_array().into_iter().flatten().filter_map(|w| w["name"].as_str()).collect();
+        let name = free(&name, |n| names.contains(&format!("{}.{n}", r.kind).as_str()));
+        let w = call("spawn", json!({ "as": "human", "kind": r.kind, "tier": r.tier, "name": name,
+            "model": r.model, "effort": r.effort, "cwd": r.cwd }))
+        .await
+        .map_err(|e| if e.contains("supervisor_limit") { full(&live) } else { e })?;
+        let worker = w["name"].as_str().ok_or("fleetosd named no worker")?.to_owned();
+        if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal })).await {
+            // A worker nobody gave work would stay up for nothing.
+            let _ = call("kill", json!({ "as": "human", "worker": worker })).await;
+            return Err(e);
+        }
+        Ok(json!({ "agent": format!("{worker}{on}"), "message": format!("{worker}{on} started") }))
+    }
+}
+
+/// An id without the computer it is on.
+fn bare(id: &str) -> &str {
+    id.rsplit_once('@').map_or(id, |(id, _)| id)
+}
+
+impl Web {
+    async fn joined(&self, label: &str) -> bool {
+        let hosts = self.client.call("hosts", json!({})).await.unwrap_or(Value::Null);
+        crate::board::joined(&hosts).any(|h| h["label"] == json!(label))
+    }
+
+    /// Where `id` (an agent, a task, a request, a schedule or a run as the board names it) is:
+    /// the daemon to call, its id there, and the joined computer when it is on one.
+    async fn at(&self, id: &str) -> (Client, String, Option<String>) {
+        if let Some((there, label)) = id.rsplit_once('@')
+            && self.joined(label).await
+        {
+            return (self.client.on(label), there.to_owned(), Some(label.to_owned()));
+        }
+        (self.client.clone(), id.to_owned(), None)
+    }
+
+    /// The daemon of the computer `host`, and what its names end with on the board.
+    async fn on(&self, host: Option<&str>) -> Result<(Client, String), String> {
+        match host.filter(|h| !h.is_empty()) {
+            None => Ok((self.client.clone(), String::new())),
+            Some(h) if self.joined(h).await => Ok((self.client.on(h), format!("@{h}"))),
+            Some(h) => Err(format!("{h} is not among your computers")),
+        }
+    }
+}
+
+/// What to do when no more agents may be open, from the workers there are.
+fn full(live: &Value) -> String {
+    let mine: Vec<&Value> =
+        live.as_array().into_iter().flatten().filter(|w| w["supervisor"] == json!("human")).collect();
+    let idle: Vec<&str> = mine
         .iter()
-        .map(|s| {
-            let mut s = s.clone();
-            s["text"] = json!(crate::schedule::render(&s, now));
-            s
-        })
+        .filter(|w| w["state"] == json!("idle"))
+        .filter_map(|w| w["name"].as_str())
+        .take(3)
         .collect();
-    let approvals: Vec<Value> = fleet
-        .approvals
-        .iter()
-        .map(|a| {
-            let mut a = a.clone();
-            a["summary"] = json!(events::call_text(&a));
-            a
-        })
-        .collect();
-    Json(json!({
-        "header": view::header(&web.host, &rows, &fleet),
-        "rows": workers,
-        "schedules": schedules,
-        "approvals": approvals,
-        "scripts": fleet.scripts,
-        "unreachable": fleet.unreachable,
-    }))
-    .into_response()
+    let open = format!("You have {} agents open, the most at once.", mine.len());
+    if idle.is_empty() {
+        format!("{open} All of them are at work: wait for one, or stop one.")
+    } else {
+        format!("{open} Give this to one that is idle, or end it: {}.", idle.join(", "))
+    }
+}
+
+/// `name`, or `name-2`, `name-3` when it is taken.
+pub(crate) fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut out = name.to_owned();
+    let mut n = 2;
+    while taken(&out) {
+        out = format!("{name}-{n}");
+        n += 1;
+    }
+    out
 }
 
 fn view_now() -> i64 {
@@ -392,49 +794,50 @@ fn view_now() -> i64 {
 
 /// The events kept so far, as the feed draws them.
 async fn feed(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
     let kept: Vec<Value> = match web.live.lock() {
         Ok(live) => live.feed.iter().cloned().collect(),
         Err(_) => Vec::new(),
     };
-    let drawn: Vec<Value> = kept.iter().map(|e| web.event_json(e)).collect();
+    let zone = web.zone_of(&headers);
+    let drawn: Vec<Value> = kept.iter().map(|e| Web::event_json(e, zone)).collect();
     Json(json!({ "events": drawn })).into_response()
 }
 
 /// Each change, as it happens.
 async fn stream(State(web): Shared, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
-    if let Err(code) = web.check(&headers, q.t.as_deref(), true) {
-        return code.into_response();
-    }
-    let changes = BroadcastStream::new(web.changed.subscribe()).filter_map(|got| {
+    let session = match web.check(&headers, q.t.as_deref(), true).await {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let zone = web.zone_of(&headers);
+    let changes = BroadcastStream::new(web.changed.subscribe()).filter_map(move |got| {
         // A page that fell behind only misses lines; its next read of the fleet is whole.
-        let v = got.unwrap_or_else(|_| json!({ "events": [] }));
+        let mut v = got.unwrap_or_else(|_| json!({ "events": [] }));
+        let drawn: Vec<Value> =
+            v["events"].as_array().into_iter().flatten().map(|e| Web::event_json(e, zone)).collect();
+        v["events"] = json!(drawn);
         Some(Ok::<_, Infallible>(Event::default().data(v.to_string())))
     });
+    let changes = futures_util::StreamExt::take_until(changes, Box::pin(over(session)));
     Sse::new(changes)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
 
-async fn hosts(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
-        return code.into_response();
-    }
-    match web.client.call("hosts", json!({})).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
-    }
-}
-
 async fn stats(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    match web.client.call("stats", json!({})).await {
-        Ok(v) => Json(json!({ "text": crate::stats::text(&v) })).into_response(),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+    let usage = crate::board::usage(&web.client).await;
+    match (web.client.call("stats", json!({})).await, usage) {
+        (Ok(v), Ok(usage)) => {
+            Json(json!({ "text": crate::stats::text(&v), "usage": usage })).into_response()
+        }
+        (Err(e), _) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+        (_, Err(e)) => error(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -446,12 +849,13 @@ struct TaskQuery {
 /// One task's work, for a worker or a schedule's run: what it was asked, is doing, produced,
 /// and every step it took (DESIGN.md section 16.31).
 async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    match crate::work::load(&web.client, &q.id).await {
+    let (client, id, _) = web.at(&q.id).await;
+    match crate::work::load(&client, &id).await {
         Ok((row, events)) => {
-            Json(crate::work::Work::from(&row, &events, web.zone).json()).into_response()
+            Json(crate::work::Work::from(&row, &events, web.zone_of(&headers)).json()).into_response()
         }
         Err(e) => error(StatusCode::BAD_GATEWAY, e),
     }
@@ -459,10 +863,11 @@ async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>
 
 /// One script run with its code and steps (DESIGN.md 16.34).
 async fn script(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    match web.client.call("scripts", json!({ "run": q.id })).await {
+    let (client, id, _) = web.at(&q.id).await;
+    match client.call("scripts", json!({ "run": id })).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -482,6 +887,9 @@ struct FormRequest {
     /// For a new worker: the agent kind chosen, whose models the form offers.
     #[serde(default)]
     agent: String,
+    /// The joined computer it is for; empty is this one.
+    #[serde(default)]
+    host: String,
     #[serde(default)]
     values: serde_json::Map<String, Value>,
 }
@@ -504,7 +912,9 @@ impl Web {
         }
         if let Some(kind) = form.wants_models() {
             let answer = self
-                .client
+                .on(Some(&r.host))
+                .await?
+                .0
                 .call("models", json!({ "kind": kind }))
                 .await
                 .map_err(|e| e.to_string());
@@ -520,7 +930,7 @@ async fn form_get(
     headers: HeaderMap,
     Query(r): Query<FormRequest>,
 ) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
     match web.form(&r).await {
@@ -532,7 +942,7 @@ async fn form_get(
 
 /// Send a filled form: the same checks and call as the terminal console's.
 async fn form_send(State(web): Shared, headers: HeaderMap, Json(r): Json<FormRequest>) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
     let mut form = match web.form(&r).await {
@@ -552,7 +962,11 @@ async fn form_send(State(web): Shared, headers: HeaderMap, Json(r): Json<FormReq
         );
     }
     let (method, params) = form.call();
-    match web.client.call(method, params).await {
+    let client = match web.on(Some(&r.host)).await {
+        Ok((client, _)) => client,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match client.call(method, params).await {
         Ok(v) => Json(json!({ "message": form.done(&v) })).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -567,7 +981,7 @@ struct CallRequest {
 
 /// One of a few daemon calls, always as `human`.
 async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>) -> Response {
-    if let Err(code) = web.check(&headers, None, true) {
+    if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
     if !CALLS.contains(&r.method.as_str()) {
@@ -578,7 +992,23 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
     }
     let mut params = r.params;
     params.insert("as".into(), json!("human"));
-    match web.client.call(&r.method, Value::Object(params)).await {
+    if r.method == "unpair" {
+        let label = params.get("label").and_then(Value::as_str).unwrap_or("");
+        if !web.joined(label).await {
+            return error(StatusCode::BAD_REQUEST, format!("{label} did not join with fleetos login"));
+        }
+    }
+    let mut client = web.client.clone();
+    let about = ["request_id", "task", "worker", "schedule", "name"].into_iter().find(|k| params.contains_key(*k));
+    if let Some(key) = about {
+        let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
+        if joined.is_some() {
+            client = there;
+            params.insert(key.into(), json!(id));
+            params.remove("host");
+        }
+    }
+    match client.call(&r.method, Value::Object(params)).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -600,19 +1030,23 @@ async fn attach_ws(
     Query(q): Query<AttachQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if let Err(code) = web
-        .check(&headers, q.t.as_deref(), true)
-        .and_then(|()| web.check_origin(&headers))
-    {
-        return code.into_response();
-    }
+    let session = match web.check_socket(&headers, q.t.as_deref()).await {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
     let paths = web.paths.clone();
+    let (_, worker, host) = web.at(&q.worker).await;
     upgrade.on_upgrade(move |ws| async move {
-        carry(ws, paths, q.worker, q.rows, q.cols).await;
+        // Dropping it detaches: no key reaches the agent after the session ended.
+        tokio::select! {
+            () = carry(ws, paths, worker, host, q.rows, q.cols) => {}
+            () = over(session) => {}
+        }
     })
 }
 
-async fn carry(mut ws: WebSocket, paths: Paths, worker: String, rows: u16, cols: u16) {
+/// `host` is the joined computer the worker is on, when it is on one.
+async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<String>, rows: u16, cols: u16) {
     let refuse = |msg: String| Message::Text(json!({ "error": msg }).to_string().into());
     let stream = match UnixStream::connect(paths.socket()).await {
         Ok(s) => s,
@@ -622,8 +1056,11 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, rows: u16, cols:
         }
     };
     let (read, mut write) = stream.into_split();
-    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach",
-        "params": { "worker": worker, "rows": rows.max(1), "cols": cols.max(1) } });
+    let mut params = json!({ "worker": worker, "rows": rows.max(1), "cols": cols.max(1) });
+    if let Some(host) = host {
+        params["host"] = json!(host);
+    }
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "attach", "params": params });
     let mut line = req.to_string().into_bytes();
     line.push(b'\n');
     if write.write_all(&line).await.is_err() {
@@ -653,6 +1090,11 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, rows: u16, cols:
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
                     for (kind, data) in attach::take_frames(&mut pending) {
+                        // Why it closes (crates/daemon/src/server/terminal.rs).
+                        if kind == 2 {
+                            let _ = ws.send(refuse(String::from_utf8_lossy(&data).into_owned())).await;
+                            return;
+                        }
                         let mut msg = vec![kind];
                         msg.extend(data);
                         if ws.send(Message::Binary(msg.into())).await.is_err() {
@@ -694,7 +1136,84 @@ pub fn run(port: Option<u16>, open: bool) -> ExitCode {
     if let Err(e) = rt.block_on(crate::start_daemon(&paths)) {
         eprintln!("fleetos: could not start fleetosd: {e}");
     }
+    // The page that is always there does the same.
+    if port.is_none()
+        && let Ok(v) = rt.block_on(Client::new(paths.clone()).call("standalone", json!({})))
+        && let Some(url) = v["url"].as_str()
+    {
+        println!("FleetOS console at {url}");
+        if open {
+            open_browser(url);
+        }
+        return ExitCode::SUCCESS;
+    }
     rt.block_on(serve(paths, port, open, zone))
+}
+
+/// `fleetos standalone`: turn the daemon's own page on or off.
+pub async fn standalone(paths: &Paths, on: bool, port: Option<u16>, open: bool) -> ExitCode {
+    if let Err(e) = crate::start_daemon(paths).await {
+        return crate::fail(format!("could not start fleetosd: {e}"));
+    }
+    let params = json!({ "as": "human", "on": on, "port": port });
+    let v = match Client::new(paths.clone()).call("standalone", params).await {
+        Ok(v) => v,
+        Err(e) => return crate::fail(e),
+    };
+    let Some(url) = v["url"].as_str() else {
+        println!("Standalone is off. Computers paired with --control may control this one.");
+        return ExitCode::SUCCESS;
+    };
+    println!("FleetOS console at {url}");
+    println!("It is always there, also after a restart. No other computer controls this one.");
+    println!("Turn it off with: fleetos standalone --off");
+    if open {
+        open_browser(url);
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The page the daemon serves itself ([`fleetos_daemon::PageHost`]).
+pub fn host(
+    listener: std::net::TcpListener,
+    paths: &Paths,
+    zone: UtcOffset,
+    page: fleetos_daemon::Page,
+) -> Result<tokio::runtime::Runtime, String> {
+    let access = match page {
+        fleetos_daemon::Page::Standalone => Access::Standalone,
+        fleetos_daemon::Page::Login(cfg) => Access::Login(Box::new(crate::login::Login::new(cfg)?)),
+    };
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("console-page")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let paths = paths.clone();
+    rt.spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(l) => l,
+            Err(e) => return eprintln!("fleetosd: the console page is not open: {e}"),
+        };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let web = web(paths, access, port, zone, home).await;
+        if let Err(e) = axum::serve(listener, router(web)).await {
+            eprintln!("fleetosd: the console page closed: {e}");
+        }
+    });
+    Ok(rt)
 }
 
 async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> ExitCode {
@@ -720,6 +1239,25 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
         Ok(a) => a.port(),
         Err(e) => return crate::fail(e),
     };
+    let url = format!("http://127.0.0.1:{port}/#t={token}");
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let web = web(paths, Access::Token(token), port, zone, cwd).await;
+    println!("FleetOS console at {url}");
+    println!("Only this URL works (its token is new each start). Ctrl-C stops it.");
+    if open {
+        open_browser(&url);
+    }
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    match axum::serve(listener, router(web)).with_graceful_shutdown(stop).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => crate::fail(e),
+    }
+}
+
+/// The page's state, following fleetosd's events from now on.
+async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: String) -> Arc<Web> {
     let client = Client::new(paths.clone());
     let mut kinds: Vec<&'static str> = crate::top::KINDS.to_vec();
     kinds.extend(
@@ -731,36 +1269,44 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
     let web = Arc::new(Web {
         paths,
         client,
-        token,
+        access,
         port,
         zone,
         host: crate::top::hostname(),
-        cwd: std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
+        cwd,
         live: Mutex::new(Live::default()),
+        kinds,
         changed,
     });
     // The latest events, then everything after them.
     let first = web
         .client
-        .call("events", json!({ "kinds": kinds, "timeout_s": 0 }))
+        .call("events", json!({ "kinds": web.kinds, "timeout_s": 0 }))
         .await
         .unwrap_or(Value::Null);
-    if let Ok(mut live) = web.live.lock() {
-        for e in first["events"].as_array().into_iter().flatten() {
-            live.act.add(e);
-            if !events::quiet(e) {
-                live.feed.push_back(e.clone());
-            }
-        }
+    web.heard(first["events"].as_array().cloned().unwrap_or_default(), None);
+    follow(web.clone(), None, first["cursor"].as_i64());
+    let hosts = web.client.call("hosts", json!({})).await.unwrap_or(Value::Null);
+    for h in crate::board::joined(&hosts).filter(|h| h["connected"] == json!(true)) {
+        web.follow_joined(h["label"].as_str().unwrap_or(""));
     }
-    follow(web.clone(), first["cursor"].as_i64(), kinds);
+    web
+}
 
-    let app = Router::new()
+fn router(web: Arc<Web>) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/app.js", get(|s, h| static_file(s, h, "app.js")))
+        .route("/views.js", get(|s, h| static_file(s, h, "views.js")))
+        .route("/lists.js", get(|s, h| static_file(s, h, "lists.js")))
+        .route("/picker.js", get(|s, h| static_file(s, h, "picker.js")))
+        .route("/logo/claude.svg", get(|s, h| static_file(s, h, "claude.svg")))
+        .route("/logo/agy.png", get(|s, h| static_file(s, h, "agy.png")))
+        .route("/logo/opencode.svg", get(|s, h| static_file(s, h, "opencode.svg")))
+        .route("/logo/agentos.svg", get(|s, h| static_file(s, h, "agentos.svg")))
+        .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
+        .route("/ds.css", get(|s, h| static_file(s, h, "ds.css")))
         .route(
             "/vendor/xterm.js",
             get(|s, h| static_file(s, h, "xterm.js")),
@@ -773,43 +1319,22 @@ async fn serve(paths: Paths, port: Option<u16>, open: bool, zone: UtcOffset) -> 
             "/vendor/addon-fit.js",
             get(|s, h| static_file(s, h, "addon-fit.js")),
         )
-        .route("/api/fleet", get(fleet))
+        .route("/api/board", get(board))
+        .route("/api/hour", get(hour))
+        .route("/api/changes", get(changes))
+        .route("/api/tell", post(tell))
+        .route("/api/start", post(start))
+        .route("/api/models", get(models))
         .route("/api/events", get(feed))
         .route("/api/stream", get(stream))
-        .route("/api/hosts", get(hosts))
         .route("/api/stats", get(stats))
         .route("/api/task", get(task))
         .route("/api/script", get(script))
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))
-        .with_state(web.clone());
-
-    let url = format!("http://127.0.0.1:{port}/#t={}", web.token);
-    println!("FleetOS console at {url}");
-    println!("Only this URL works (its token is new each start). Ctrl-C stops it.");
-    if open {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        let _ = std::process::Command::new(opener)
-            .arg(&url)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    match axum::serve(listener, app)
-        .with_graceful_shutdown(stop)
-        .await
-    {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => crate::fail(e),
-    }
+        .merge(door::routes())
+        .with_state(web)
 }
 
 #[cfg(test)]
@@ -817,11 +1342,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_full_fleet_names_the_agents_to_end() {
+        let w = |name: &str, state: &str, by: &str| json!({ "name": name, "state": state, "supervisor": by });
+        let live = json!([w("claude.a", "idle", "human"), w("claude.b", "busy", "human"), w("claude.c", "idle", "claude.x.1")]);
+        assert_eq!(full(&live), "You have 2 agents open, the most at once. Give this to one that is idle, or end it: claude.a.");
+        assert!(full(&json!([w("claude.b", "busy", "human")])).ends_with("wait for one, or stop one."));
+    }
+
+    #[test]
     fn compares_tokens_whole() {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "ab"));
         assert!(!same("", "a"));
+    }
+
+    #[test]
+    fn work_is_named_by_the_words_that_matter() {
+        assert_eq!(name_of("Fix the login test that fails sometimes"), "fix-login-test");
+        assert_eq!(name_of("请检查"), "new-work");
+        assert_eq!(free("a", |n| n == "a" || n == "a-2"), "a-3");
     }
 
     #[test]

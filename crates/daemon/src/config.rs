@@ -129,6 +129,94 @@ pub struct MeshConfig {
     pub workdir: Option<std::path::PathBuf>,
 }
 
+/// The console page with a sign-in, for a server (specs/console-access.md). On when all of it is
+/// set. `FLEETOS_GOOGLE_CLIENT_ID` and `FLEETOS_GOOGLE_CLIENT_SECRET` stand in for the two keys
+/// when they are not in the file.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoginConfig {
+    /// Where the page is reached, such as `https://fleetos.example.com`. A reverse proxy there
+    /// passes requests on to `127.0.0.1:<port>`.
+    pub url: String,
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    /// The Google addresses that may sign in. They run commands on every joined computer.
+    pub owners: Vec<String>,
+    pub port: u16,
+    /// Where joined computers dial this one, `<host>:<port>`: the UDP address of `[mesh] listen`
+    /// as they see it, not through an HTTP proxy.
+    pub mesh_addr: Option<String>,
+    /// Another OpenID Connect provider than Google, for tests.
+    pub issuer: String,
+}
+
+impl Default for LoginConfig {
+    fn default() -> Self {
+        LoginConfig {
+            url: String::new(),
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            owners: Vec::new(),
+            port: 7480,
+            mesh_addr: None,
+            issuer: "https://accounts.google.com".into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LoginConfig {
+    /// Without the secret, which must not reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginConfig").field("url", &self.url).finish_non_exhaustive()
+    }
+}
+
+impl LoginConfig {
+    /// The settings to serve the page with, none when no part is set, or what is missing or
+    /// wrong (R-005). `env` reads the environment.
+    pub fn ready(&self, env: impl Fn(&str) -> Option<String>) -> Result<Option<LoginConfig>, String> {
+        let mut l = self.clone();
+        for (value, name) in [
+            (&mut l.google_client_id, "FLEETOS_GOOGLE_CLIENT_ID"),
+            (&mut l.google_client_secret, "FLEETOS_GOOGLE_CLIENT_SECRET"),
+        ] {
+            if value.is_empty() {
+                *value = env(name).unwrap_or_default();
+            }
+        }
+        l.url = l.url.trim_end_matches('/').to_owned();
+        for o in &mut l.owners {
+            *o = o.trim().to_lowercase();
+        }
+        l.owners.retain(|o| !o.is_empty());
+        let parts = [
+            ("url", l.url.is_empty()),
+            ("google_client_id", l.google_client_id.is_empty()),
+            ("google_client_secret", l.google_client_secret.is_empty()),
+            ("owners", l.owners.is_empty()),
+        ];
+        let missing: Vec<&str> = parts.iter().filter(|(_, m)| *m).map(|(n, _)| *n).collect();
+        if missing.len() == parts.len() {
+            return Ok(None);
+        }
+        if !missing.is_empty() {
+            return Err(format!("[login] in config.toml is not complete, missing: {}", missing.join(", ")));
+        }
+        let host = l.url.strip_prefix("https://").or_else(|| {
+            // Plain http only where nothing leaves this computer.
+            let host = l.url.strip_prefix("http://")?;
+            matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")).then_some(host)
+        });
+        if host.is_none_or(|h| h.is_empty() || h.contains('/')) {
+            return Err(format!(
+                "[login] url must be https with no path, such as https://fleetos.example.com, not {}",
+                l.url
+            ));
+        }
+        Ok(Some(l))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
@@ -310,6 +398,7 @@ pub struct Config {
     pub metrics: MetricsConfig,
     pub workers: WorkersConfig,
     pub mesh: MeshConfig,
+    pub login: LoginConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,
     pub wake: WakeConfig,
@@ -376,6 +465,31 @@ mod tests {
     use super::*;
 
     // spec: schedule-keep.AC-003
+    // spec: console-access.AC-005
+    #[test]
+    fn a_login_is_on_only_when_all_of_it_is_set() {
+        let login = |s: &str| toml::from_str::<Config>(s).expect("parse").login;
+        let none = |_: &str| None;
+        assert!(login("").ready(none).expect("nothing set").is_none());
+        let e = login("[login]\ngoogle_client_id = \"x\"\n").ready(none).expect_err("a part");
+        assert!(e.contains("url") && e.contains("google_client_secret") && e.contains("owners"), "{e}");
+        assert!(!e.contains("google_client_id"), "{e}");
+        let whole = |url: &str| {
+            login(&format!(
+                "[login]\nurl = \"{url}\"\ngoogle_client_id = \"x\"\nowners = [\"Ada@Example.com \"]\n"
+            ))
+        };
+        let env = |n: &str| (n == "FLEETOS_GOOGLE_CLIENT_SECRET").then(|| "s3cret".to_owned());
+        let l = whole("https://f.example.com/").ready(env).expect("whole").expect("on");
+        assert_eq!((l.url.as_str(), l.google_client_secret.as_str()), ("https://f.example.com", "s3cret"));
+        assert_eq!(l.owners, ["ada@example.com"]);
+        assert!(!format!("{l:?}").contains("s3cret"));
+        for bad in ["http://f.example.com", "https://f.example.com/x", "https://"] {
+            assert!(whole(bad).ready(env).expect_err(bad).contains("https"), "{bad}");
+        }
+        assert!(whole("http://localhost:7480").ready(env).is_ok());
+    }
+
     #[test]
     fn a_scheduled_runs_worker_is_kept_an_hour_by_default() {
         let cfg: Config = toml::from_str("").expect("parse");

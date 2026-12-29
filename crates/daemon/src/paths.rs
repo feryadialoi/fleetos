@@ -42,6 +42,11 @@ impl Paths {
         self.home.join("mesh")
     }
 
+    /// There while this computer is standalone; holds the port of its console page.
+    pub fn standalone(&self) -> PathBuf {
+        self.home.join("standalone")
+    }
+
     /// The MCP servers of the user's that a worker keeps, one file per worker.
     pub fn worker_mcp(&self, worker: &str) -> PathBuf {
         self.home.join("worker-mcp").join(format!("{worker}.json"))

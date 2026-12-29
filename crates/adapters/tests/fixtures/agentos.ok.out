@@ -1,0 +1,9 @@
+{"type":"run_state_entered","run_id":"01a2c2f5-f384-728b-9399-805d137bb3dd","state":"ready"}
+{"type":"run_started","run_id":"01a2c2f5-f384-728b-9399-805d137bb3dd","model":"haiku"}
+{"type":"run_state_entered","run_id":"01a2c2f5-f384-728b-9399-805d137bb3dd","state":"running"}
+{"type":"turn_started","index":1}
+{"type":"model_response_chunk","text":"pong"}
+{"type":"turn_completed","index":1,"usage":{"input_tokens":8217,"output_tokens":4,"cached_input_tokens":7558}}
+{"type":"run_state_entered","run_id":"01a2c2f5-f384-728b-9399-805d137bb3dd","state":"completed"}
+{"type":"run_completed","run_id":"01a2c2f5-f384-728b-9399-805d137bb3dd","usage":{"input_tokens":8217,"output_tokens":4,"cached_input_tokens":7558},"turns":1}
+{"session_id":"01a2c2f5-f381-71b8-965b-d046c9393567","text":"pong","tool_calls":0,"turns":1,"type":"result","usage":{"cached_input_tokens":7558,"input_tokens":8217,"output_tokens":4}}

@@ -83,15 +83,29 @@ impl Conn {
 #[derive(Debug, Clone)]
 pub struct Client {
     paths: Paths,
+    /// Call this computer, which joined this one, instead (specs/console-access.md).
+    host: Option<String>,
 }
 
 impl Client {
     pub fn new(paths: Paths) -> Self {
-        Client { paths }
+        Client { paths, host: None }
+    }
+
+    /// The same calls, made on the joined computer `host` as its person.
+    pub fn on(&self, host: &str) -> Client {
+        Client { paths: self.paths.clone(), host: Some(host.to_owned()) }
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        Conn::open(&self.paths).await?.call(method, params).await
+        let mut conn = Conn::open(&self.paths).await?;
+        match &self.host {
+            None => conn.call(method, params).await,
+            Some(host) => {
+                let there = json!({ "as": "human", "host": host, "method": method, "params": params });
+                conn.call("remote", there).await
+            }
+        }
     }
 }
 

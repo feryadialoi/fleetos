@@ -1,7 +1,29 @@
-// The FleetOS console in a browser. The server sends the rows, header, schedule text, event
-// lines and forms as the terminal console draws them; this file only lays them out and sends
-// what is clicked. Every text from fleetosd goes in as text, never as markup.
+// The FleetOS console in a browser (specs/web-console.md): what needs you, the agents at work,
+// and one box to say something. Every text from fleetosd goes in as text, never as markup, and
+// an update changes only what changed.
 'use strict';
+
+// A report as its agent wrote it: lists, code and bold drawn, still only as text.
+function prose(el, text) {
+  if (el.dataset.text === text) return;
+  el.dataset.text = text;
+  const inline = (line) => line.split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map((p) => (p.length > 2 && p[0] === '`' && p.at(-1) === '`' ? h('code', {}, p.slice(1, -1)) : /^\*\*[^*]+\*\*$/.test(p) ? h('b', {}, p.slice(2, -2)) : p));
+  const out = [];
+  let code = null;
+  for (const line of text.split('\n')) {
+    const item = line.match(/^(\s*)[-*]\s+(.*)$/), head = line.match(/^#{1,6}\s+(.*)$/);
+    if (/^\s*```/.test(line)) { code = code ? null : h('pre'); if (code) out.push(code); }
+    else if (code) code.append(`${line}\n`);
+    else if (item) out.push(h('div', { class: 'item', style: `margin-left:${Math.min(item[1].length, 8) * 6}px` }, h('span', {}, inline(item[2]))));
+    else if (line.trim()) out.push(h('div', { class: head ? 'head' : '' }, inline(head ? head[1] : line)));
+    else out.push(h('div', { class: 'gap' }));
+  }
+  el.replaceChildren(...out);
+}
+const btn = (label, onclick, look = '') => h('button', { type: 'button', class: `ds-btn ds-btn-sm ${look}`, onclick }, label);
+const phone = () => innerWidth <= 900;
+
+// --- Talking to the server -------------------------------------------------------------------
 
 // The token arrives in the URL's fragment; it is kept for this tab only and taken out of the
 // address bar. A new URL pasted into this tab changes only the fragment, so read it again then.
@@ -14,1053 +36,545 @@ function takeToken() {
   return sessionStorage.getItem('fleetos-token') || '';
 }
 let TOKEN = takeToken();
-window.addEventListener('hashchange', () => {
-  TOKEN = takeToken();
-  location.reload();
-});
+addEventListener('hashchange', () => { TOKEN = takeToken(); location.reload(); });
 
-const TABS = [
-  { key: 'workers', title: 'Workers', icon: ['M4 6h16', 'M4 12h16', 'M4 18h10'] },
-  { key: 'schedules', title: 'Schedules', icon: ['M12 7v5l3 2', 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18z'] },
-  { key: 'approvals', title: 'Approvals', icon: ['M9 12l2 2 4-4', 'M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z'] },
-  { key: 'events', title: 'Events', icon: ['M3 12h4l3-8 4 16 3-8h4'] },
-  { key: 'hosts', title: 'Hosts', icon: ['M4 5h16v6H4z', 'M4 13h16v6H4z', 'M8 8h.01', 'M8 16h.01'] },
-  { key: 'stats', title: 'Stats', icon: ['M5 20V10', 'M12 20V4', 'M19 20v-7'] },
-  { key: 'scripts', title: 'Scripts', icon: ['M8 7l-5 5 5 5', 'M16 7l5 5-5 5'] },
-];
-const ICONS = {
-  close: ['M6 6l12 12', 'M18 6L6 18'],
-  theme: ['M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z'],
-  plus: ['M12 5v14', 'M5 12h14'],
-  terminal: ['M4 17l6-5-6-5', 'M12 19h8'],
-};
-const EVENTS_KEPT = 500;
-
-const S = {
-  tab: 'workers',
-  fleet: null,
-  fetchedAt: 0,
-  // The item the drawer shows: [tab, key].
-  open: null,
-  events: [],
-  hosts: null,
-  stats: null,
-  live: false,
-  // A destructive button pressed once: its id. Pressed again, it acts.
-  armed: null,
-};
-
-const $ = (id) => document.getElementById(id);
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-// An element with attributes and children; strings become text nodes.
-function h(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === 'class') e.className = v;
-    else if (k.startsWith('on')) e[k] = v;
-    else e.setAttribute(k, v === true ? '' : v);
-  }
-  for (const k of kids.flat()) {
-    if (k === null || k === undefined || k === false) continue;
-    e.append(typeof k === 'string' || typeof k === 'number' ? document.createTextNode(String(k)) : k);
-  }
-  return e;
-}
-
-// --- Patching ---------------------------------------------------------------------------------
-// A redraw builds the new view, then patches the page to it: what did not change stays the same
-// node, so a selection, a scroll position and focus survive the stream's updates.
-
-const HANDLERS = ['onclick', 'ondblclick', 'onkeydown', 'oninput', 'onchange', 'onsubmit'];
-
-function sameKind(a, b) {
-  return a.nodeType === b.nodeType && (a.nodeType !== 1 || (a.namespaceURI === b.namespaceURI && a.tagName === b.tagName));
-}
-
-function patchNode(from, to) {
-  if (from.nodeType !== 1) {
-    if (from.data !== to.data) from.data = to.data;
-    return;
-  }
-  for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
-  for (const a of to.attributes) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
-  for (const k of HANDLERS) if (from[k] !== to[k]) from[k] = to[k];
-  patchChildren(from, to);
-}
-
-// Make `from`'s children those of `to`, keeping every node that can stay.
-function patchChildren(from, to) {
-  const was = [...from.childNodes];
-  const now = [...to.childNodes];
-  now.forEach((node, i) => {
-    const old = was[i];
-    if (!old) from.append(node);
-    else if (sameKind(old, node)) patchNode(old, node);
-    else from.replaceChild(node, old);
-  });
-  for (const old of was.slice(now.length)) old.remove();
-}
-
-// Fill `el` the way `build(el)` would fill an empty one, by patching.
-function patchInto(el, build) {
-  const next = el.cloneNode(false);
-  build(next);
-  patchChildren(el, next);
-}
-
-// True while a person is selecting: a press not yet let go, or text selected on the page.
-function selecting() {
-  const sel = window.getSelection();
-  return pressed || (sel && !sel.isCollapsed && sel.toString().trim() !== '');
-}
-
-let pressed = false;
-let renderLater = false;
-document.addEventListener('pointerdown', () => { pressed = true; });
-document.addEventListener('pointerup', () => {
-  pressed = false;
-  // An update that came in during the drag is drawn now; the patch keeps the new selection.
-  if (renderLater) {
-    renderLater = false;
-    render();
-  }
-});
-
-// A click that ends a text selection is a selection, not a click on the row.
-function clicked(fn) {
-  return (ev) => {
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed && sel.toString().trim() !== '') return;
-    fn(ev);
-  };
-}
-
-function icon(paths) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) {
-    svg.setAttribute(k, v);
-  }
-  for (const d of paths) {
-    const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', d);
-    svg.append(p);
-  }
-  return svg;
-}
-
+const headers = () => ({ 'x-fleetos-ui': 'page', 'x-fleetos-token': TOKEN, 'x-fleetos-zone': String(-new Date().getTimezoneOffset()), 'content-type': 'application/json' });
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    ...options,
-    headers: { 'x-fleetos-token': TOKEN, 'content-type': 'application/json' },
+  const res = await fetch(path, { ...options, headers: headers() }).catch(() => {
+    throw new Error('FleetOS does not answer. It may be restarting, or this page was turned off.');
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401) throw new Error('This page has no valid token: open the URL that fleetos console --web printed.');
+    // The session ended: the address itself shows the sign-in.
+    if (res.status === 401 && board?.me) location.reload();
+    if (res.status === 401) throw new Error('This page has no valid key. Open the address that fleetos console --web printed.');
     throw new Error(body.error || `${res.status} ${res.statusText}`);
   }
   return body;
 }
-
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
 
 function toast(text, bad = false) {
-  if (!text) return;
-  const t = h('div', { class: `toast${bad ? ' bad' : ''}` }, text);
-  $('toasts').append(t);
-  setTimeout(() => t.remove(), bad ? 7000 : 3500);
+  const el = $('toast');
+  set(el, text);
+  el.classList.toggle('bad', bad);
+  el.classList.add('on');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove('on'), bad ? 8000 : 3200);
 }
 
-// `42s`, `5m07s`, `1h04m`, as the terminal console writes ages.
-function age(ms) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const pad = (n) => String(n).padStart(2, '0');
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m${pad(s % 60)}s`;
-  return `${Math.floor(s / 3600)}h${pad(Math.floor((s % 3600) / 60))}m`;
-}
-
-// "in 16h", "3d ago".
-function relative(iso) {
-  const d = new Date(iso).getTime() - Date.now();
-  const s = Math.abs(d) / 1000;
-  const amount = s < 3600 ? `${Math.round(s / 60)}m` : s < 172800 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
-  return d < 0 ? `${amount} ago` : `in ${amount}`;
-}
-
-// A time as "Tue 8 Dec 14:49" in `zone` ("+07:00", the daemon's zone that a schedule names),
-// not the browser's; without one, in the offset it was written with.
-function when(iso, zone) {
-  if (!iso) return '';
-  const m = (zone || iso).match(/([+-])(\d\d):(\d\d)$/);
-  const offset = m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 0;
-  const t = new Date(new Date(iso).getTime() + offset * 60000);
-  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${days[t.getUTCDay()]} ${t.getUTCDate()} ${months[t.getUTCMonth()]} ${pad(t.getUTCHours())}:${pad(t.getUTCMinutes())}`;
-}
-
-// A standing as a pill: the words without the terminal's mark, colored by what it means.
-const TONE = {
-  working: 'current live', checking: 'info', done: 'current',
-  needsyou: 'waiting', proposed: 'waiting',
-  stalled: 'bad', failed: 'bad',
-  scheduleon: 'current',
-};
-function pill(cls, label) {
-  return h('span', { class: `pill ${TONE[cls] || 'past'}` }, label.replace(/^\S+\s/, ''));
-}
-
-// --- Reading ---------------------------------------------------------------------------------
-
-let reading = false;
-let readAgain = false;
-
-// Read the fleet; changes that come in while a read runs are read once more after it.
-async function readFleet() {
-  if (reading) {
-    readAgain = true;
-    return;
-  }
-  reading = true;
+// Do something and say how it went; the button cannot be pressed twice meanwhile.
+async function act(button, work, done) {
+  if (button) button.disabled = true;
   try {
-    S.fleet = await api('/api/fleet');
-    S.fetchedAt = Date.now();
-    for (const [hostName, why] of S.fleet.unreachable) toast(`${hostName} unreachable: ${why}`, true);
-  } catch (e) {
-    S.fleet = null;
-    toast(e.message, true);
-  }
-  reading = false;
-  render();
-  if (readAgain) {
-    readAgain = false;
-    readFleet();
-  }
-}
-
-async function readTab() {
-  try {
-    if (S.tab === 'hosts') S.hosts = await api('/api/hosts');
-    if (S.tab === 'stats') S.stats = await api('/api/stats');
+    const got = await work();
+    toast(done || got?.message || 'Done');
+    read();
+    return got;
   } catch (e) {
     toast(e.message, true);
+    return null;
+  } finally {
+    if (button) button.disabled = false;
   }
-  render();
 }
-
-function follow() {
-  const source = new EventSource(`/api/stream?t=${TOKEN}`);
-  source.onopen = () => {
-    S.live = true;
-    renderRailFoot();
-  };
-  source.onerror = () => {
-    S.live = false;
-    renderRailFoot();
-  };
-  source.onmessage = (m) => {
-    const got = JSON.parse(m.data);
-    // An open work view follows its task as it goes.
-    for (const task of got.tasks || []) if (WORK[task] && S.openWork === task) loadWork(task, true);
-    // An open script follows its run: its events carry the run id as their task.
-    for (const task of got.tasks || []) if (S.open?.[0] === 'scripts' && S.open[1] === task) loadScript(task, true);
-    if (got.events.length) {
-      S.events.push(...got.events);
-      S.events.splice(0, Math.max(0, S.events.length - EVENTS_KEPT));
-    }
-    readFleet();
-  };
-}
-
-// --- Acting ----------------------------------------------------------------------------------
-
-async function call(method, params, done) {
-  try {
-    await post('/api/call', { method, params });
-    toast(done);
-  } catch (e) {
-    toast(e.message, true);
-  }
-  readFleet();
-}
-
-function btn(label, onclick, cls = '', ico = null) {
-  return h('button', { class: `btn ${cls}`, type: 'button', onclick }, ico ? icon(ico) : null, label);
-}
+const call = (method, params) => post('/api/call', { method, params });
 
 // A button that acts on the second press: the first one asks.
-function armedBtn(id, label, act) {
-  const armed = S.armed === id;
-  return h('button', {
-    class: `btn ${armed ? 'armed' : 'danger'}`,
-    type: 'button',
-    onclick: () => {
-      if (armed) {
-        S.armed = null;
-        act();
-      } else {
-        S.armed = id;
-        render();
-      }
-    },
-  }, armed ? `${label}: press again` : label);
+function sure(label, question, doIt, look = 'ds-btn-danger') {
+  const b = btn(label, () => {
+    if (b.dataset.sure) { doIt(b); return; }
+    b.dataset.sure = '1';
+    set(b, question);
+    setTimeout(() => { delete b.dataset.sure; set(b, label); }, 4000);
+  }, look);
+  return b;
 }
 
-// --- Forms -----------------------------------------------------------------------------------
+// --- State -----------------------------------------------------------------------------------
 
-let openForm = null;
+let board = null, ahead = 0, trouble = '', live = false, form = 'map';
+const now = () => Date.now() + ahead;
+const by = (id) => board?.agents.find((a) => a.id === id);
+// 'claude.site@laptop' is claude.site, on laptop: said once, not in every name.
+const at = (id) => { const i = id.lastIndexOf('@'), host = id.slice(i + 1); return i > 0 && board?.computers.some((c) => c.id === host) ? [id.slice(0, i), host] : [id, '']; };
+const short = (id) => at(id)[0];
+const on = (host) => (host ? ` on ${host}` : '');
+const full = (id) => `${short(id)}${on(at(id)[1])}`;
+const time = (ms) => {
+  const s = Math.max(0, ms / 1000);
+  if (s < 60) return `${s | 0}s`;
+  if (s < 3600) return `${(s / 60) | 0}m`;
+  if (s < 172800) return `${(s / 3600) | 0}h ${((s % 3600) / 60) | 0}m`;
+  return `${(s / 86400) | 0} days`;
+};
+const pad = (n) => String(n).padStart(2, '0');
+// Times are in the zone of this browser; a schedule's own zone comes with it.
+const local = (ms) => new Date(ms + (board?.zone || 0) * 60000);
+const hm = (ms) => `${pad(local(ms).getUTCHours())}:${pad(local(ms).getUTCMinutes())}`;
+const dayNo = (ms) => Math.floor((ms + (board?.zone || 0) * 60000) / 864e5);
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function day(ms) {
+  const d = dayNo(ms) - dayNo(now()), t = local(ms);
+  if (d === 0) return 'today';
+  if (d === 1) return 'tomorrow';
+  if (d === -1) return 'yesterday';
+  return Math.abs(d) < 7 ? DAYS[t.getUTCDay()] : `${t.getUTCDate()} ${MONTHS[t.getUTCMonth()]}`;
+}
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const cls = (state) => ({ starting: 'working', stuck: 'fail', asks: 'checking' }[state] || state);
 
-// Field names as a person reads them, where the short name is not a word.
-const LABELS = { cwd: 'Directory', cron: 'Custom cron', at: 'At', does: 'Does', run: 'Command', on_fail: 'When it fails' };
-
-// A model or effort left to the tier: not sent, so the tier decides.
-const TIERS_OWN = "tier's";
-
-async function showForm(kind, args = {}, keep = null) {
-  let form;
+let reading = false, again = false;
+// Read the board; changes that come in while a read runs are read once more after it.
+async function read() {
+  if (reading) { again = true; return; }
+  reading = true;
   try {
-    form = await api(`/api/form?${new URLSearchParams({ kind, ...args })}`);
+    const got = await api('/api/board');
+    ahead = got.now - Date.now();
+    board = got;
+    trouble = '';
   } catch (e) {
-    toast(e.message, true);
-    return;
+    trouble = e.message;
   }
-  openForm = { kind, args };
-  $('form-title').textContent = form.title;
-  $('form-error').textContent = '';
-  const fieldEl = (f) => {
-    const id = `field-${f.label}`;
-    let input;
-    if (f.free) {
-      // An id can be typed; the kind's list is offered as the browser narrows it.
-      const list = `${id}-list`;
-      input = h('span', {},
-        h('input', { id, name: f.label, type: 'text', list, autocomplete: 'off', spellcheck: 'false', placeholder: f.tiers || TIERS_OWN }),
-        h('datalist', { id: list }, f.choices.filter((c) => c !== TIERS_OWN).map((c) => h('option', { value: c }))));
-      input.firstChild.value = f.value === TIERS_OWN ? '' : f.value;
-    } else if (f.choices.length) {
-      input = h('select', { id, name: f.label }, f.choices.map((c) => h('option', { value: c, selected: c === f.value }, c === TIERS_OWN && f.tiers ? f.tiers : c)));
-      // A new worker's kind decides which models and efforts the form offers.
-      if (kind === 'spawn' && f.label === 'kind') {
-        input.onchange = () => showForm('spawn', { agent: input.value }, formValues());
-      }
-    } else if (['prompt', 'why', 'text', 'note'].includes(f.label)) {
-      input = h('textarea', { id, name: f.label });
-      input.value = f.value;
-    } else {
-      input = h('input', { id, name: f.label, type: 'text', autocomplete: 'off', spellcheck: 'false' });
-      input.value = f.value;
-    }
-    // A dropdown needs no hint; the terminal's says which keys change it.
-    return h('div', { class: 'field' },
-      h('label', { for: id }, LABELS[f.label] || f.label[0].toUpperCase() + f.label.slice(1), f.required ? h('span', { class: 'req' }, ' *') : null),
-      input,
-      f.choices.length && !f.free ? null : h('div', { class: 'help' }, f.free ? 'type an id, or pick one from the list' : f.hint));
-  };
-  // Choices that follow each other share a line.
-  const out = [];
-  for (let i = 0; i < form.fields.length; i += 1) {
-    const f = form.fields[i];
-    const next = form.fields[i + 1];
-    if (f.choices.length && next && next.choices.length) {
-      out.push(h('div', { class: 'field-pair' }, fieldEl(f), fieldEl(next)));
-      i += 1;
-    } else {
-      out.push(fieldEl(f));
-    }
-  }
-  $('form-inputs').replaceChildren(...out);
-  // Shown again for another kind: what was already filled in stays, but the model and effort,
-  // which belong to the kind before.
-  if (keep) {
-    for (const input of $('form-inputs').querySelectorAll('[name]')) {
-      if (!['kind', 'model', 'effort'].includes(input.name) && input.name in keep) input.value = keep[input.name];
-    }
-  }
-  $('form-error').textContent = form.error || '';
-  if (!$('form').open) $('form').showModal();
-  if (keep) $('field-kind')?.focus();
-  else $('form-inputs').querySelector('input, textarea')?.focus();
+  reading = false;
+  draw();
+  if (again) { again = false; read(); }
 }
 
-function formValues() {
-  const values = {};
-  for (const input of $('form-inputs').querySelectorAll('[name]')) values[input.name] = input.value;
-  return values;
-}
-
-async function sendForm(event) {
-  event.preventDefault();
-  const values = formValues();
-  $('form-send').disabled = true;
-  try {
-    const r = await post('/api/form', { kind: openForm.kind, ...openForm.args, values });
-    $('form').close();
-    toast(r.message);
-    readFleet();
-  } catch (e) {
-    $('form-error').textContent = e.message;
-  }
-  $('form-send').disabled = false;
-}
-
-// --- Terminal --------------------------------------------------------------------------------
-
-let terminal = null;
-
-function openTerminal(worker) {
-  $('terminal-panel').hidden = false;
-  $('terminal-title').textContent = `${worker} · Detach leaves it running`;
-  const term = new window.Terminal({
-    cursorBlink: true,
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 13,
-    theme: { background: '#0a0d13', foreground: '#e6eaf2' },
-  });
-  const fit = new window.FitAddon.FitAddon();
-  term.loadAddon(fit);
-  term.open($('terminal'));
-  fit.fit();
-  const query = new URLSearchParams({ t: TOKEN, worker, rows: term.rows, cols: term.cols });
-  const ws = new WebSocket(`ws://${location.host}/api/attach?${query}`);
-  ws.binaryType = 'arraybuffer';
-  const encoder = new TextEncoder();
-  const send = (kind, bytes) => {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    const msg = new Uint8Array(bytes.length + 1);
-    msg[0] = kind;
-    msg.set(bytes, 1);
-    ws.send(msg);
-  };
-  ws.onmessage = (m) => {
-    if (typeof m.data === 'string') {
-      const got = JSON.parse(m.data);
-      closeTerminal(got.error ? `attach ${worker}: ${got.error}` : `${worker} ended`, Boolean(got.error));
-      return;
-    }
-    const data = new Uint8Array(m.data);
-    if (data[0] === 0) {
-      term.write(data.subarray(1));
-    } else if (data[0] === 1 && data.length === 5) {
-      // Another viewer set the screen's size: show it at that size, not garbled.
-      const rows = (data[1] << 8) | data[2];
-      const cols = (data[3] << 8) | data[4];
-      if (rows !== term.rows || cols !== term.cols) term.resize(cols, rows);
-    }
-  };
-  ws.onclose = () => {
-    if (terminal && terminal.ws === ws) closeTerminal(`Detached from ${worker}; it keeps running.`);
-  };
-  term.onData((d) => send(0, encoder.encode(d)));
-  term.onBinary((d) => send(0, Uint8Array.from(d, (c) => c.charCodeAt(0))));
-  const resized = () => {
-    fit.fit();
-    send(1, new Uint8Array([term.rows >> 8, term.rows & 255, term.cols >> 8, term.cols & 255]));
-  };
-  window.addEventListener('resize', resized);
-  terminal = { term, ws, resized, worker };
-  term.focus();
-}
-
-function closeTerminal(text, bad = false) {
-  if (!terminal) return;
-  const { term, ws, resized } = terminal;
-  terminal = null;
-  window.removeEventListener('resize', resized);
-  ws.close();
-  term.dispose();
-  $('terminal').replaceChildren();
-  $('terminal-panel').hidden = true;
-  toast(text, bad);
-  readFleet();
-}
-
-// --- Rendering -------------------------------------------------------------------------------
-
-function counts() {
-  const f = S.fleet;
-  const workers = f ? f.rows.filter((r) => !r.root && !r.peer) : [];
-  const n = (cls) => workers.filter((w) => w.class === cls).length;
-  const tokens = f ? (f.header.match(/([\d.]+[kM]?) tokens/) || [])[1] : null;
-  return {
-    workers: workers.length,
-    working: n('working'),
-    needsYou: n('needsyou'),
-    stalled: n('stalled'),
-    proposed: f ? f.schedules.filter((s) => s.state === 'proposed').length : 0,
-    schedules: f ? f.schedules.length : 0,
-    approvals: f ? f.approvals.length : 0,
-    scripts: f ? (f.scripts || []).filter((r) => r.state === 'running').length : 0,
-    tokens: tokens || '0',
-  };
-}
-
-function render() {
-  if (pressed) {
-    renderLater = true;
-    return;
-  }
-  const c = counts();
-  const badge = { schedules: c.proposed, approvals: c.approvals };
-  const count = { workers: c.workers, schedules: c.schedules, scripts: c.scripts };
-  patchInto($('nav'), (nav) => nav.append(...TABS.map((t) => h('button', {
-    class: 'space', type: 'button', 'aria-current': String(S.tab === t.key), onclick: () => pick(t.key),
-  }, icon(t.icon), h('span', { class: 'space-name' }, t.title),
-  badge[t.key] ? h('span', { class: 'space-badge' }, badge[t.key])
-    : count[t.key] !== undefined ? h('span', { class: 'space-count' }, count[t.key]) : null))));
-  $('mobile-nav').replaceChildren(...TABS.map((t) => h('option', { value: t.key, selected: S.tab === t.key }, t.title)));
-  const tab = TABS.find((t) => t.key === S.tab);
-  $('title').textContent = tab.title;
-  const waiting = c.approvals + c.proposed;
-  document.title = waiting ? `(${waiting}) FleetOS` : 'FleetOS';
-  $('host').textContent = S.fleet ? S.fleet.header.split(' · ')[1] : '';
-  const stat = (value, label, cls, go) => h(go ? 'button' : 'div', { class: `stat${cls ? ` ${cls}` : ''}`, type: go ? 'button' : undefined, onclick: go }, h('div', { class: 'stat-value' }, value), h('div', { class: 'stat-label' }, label));
-  patchInto($('stats'), (stats) => stats.append(
-    stat(c.workers, 'workers'),
-    stat(c.working, 'working'),
-    stat(c.approvals, 'waiting on you', c.approvals ? 'attention' : '', c.approvals ? () => pick('approvals') : null),
-    stat(c.stalled, 'stalled', c.stalled ? 'alarm' : ''),
-    stat(c.tokens, 'tokens today'),
-  ));
-  renderRailFoot();
-  const body = $('body');
-  const atEnd = !body.dataset.scrolled;
-  patchInto(body, (next) => {
-    if (!S.fleet && ['workers', 'schedules', 'approvals', 'scripts'].includes(S.tab)) {
-      next.append(empty('No answer from fleetosd', 'Start it with fleetos daemon, or open the URL fleetos console --web printed.'));
-    } else {
-      ({ workers: renderWorkers, schedules: renderSchedules, approvals: renderApprovals, events: renderEvents, hosts: renderHosts, stats: renderStats, scripts: renderScripts })[S.tab](next);
-    }
-  });
-  // Events follow the newest lines unless scrolled back to read.
-  if (S.tab === 'events' && atEnd) body.scrollTop = body.scrollHeight;
-  renderDrawer();
-}
-
-function renderRailFoot() {
-  $('status-dot').className = `status-dot ${S.live ? 'ok' : 'bad'}`;
-  $('status-text').textContent = S.live ? 'live' : 'reconnecting';
-}
-
-function empty(title, text, action) {
-  return h('div', { class: 'empty' }, h('h2', {}, title), h('p', {}, text), action || null);
-}
-
-function renderWorkers(body) {
-  const f = S.fleet;
-  body.append(h('div', { class: 'toolbar' },
-    btn('New worker', () => showForm('spawn'), 'primary', ICONS.plus),
-    h('span', { class: 'toolbar-note' }, 'Click a worker for its details. Terminal workers open in the browser.')));
-  const rows = f.rows;
-  if (!rows.some((r) => !r.root)) {
-    body.append(empty('No workers yet', 'A worker is a coding agent FleetOS runs for you.'));
-    return;
-  }
-  const lapsed = Date.now() - S.fetchedAt;
-  let list = null;
-  for (const r of rows) {
-    if (r.root) {
-      list = h('div', { class: 'list' });
-      body.append(h('div', { class: 'group' },
-        h('div', { class: 'group-title' }, r.root, r.model ? h('span', { class: 'kind-tag' }, r.model) : null),
-        list));
-      continue;
-    }
-    const depth = Math.max(0, Math.round([...r.prefix].length / 3) - 1);
-    list.append(h('div', {
-      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'workers' && S.open[1] === r.name),
-      onclick: clicked(() => openItem('workers', r.name)),
-      onkeydown: (ev) => ev.key === 'Enter' && openItem('workers', r.name),
-      ondblclick: () => r.terminal && !r.peer && !r.name.includes('@') && openTerminal(r.name),
-    },
-    depth ? h('span', { class: 'indent' }, `${'  '.repeat(depth - 1)}└`) : null,
-    h('div', { class: 'row-main' },
-      h('div', { class: 'row-top' },
-        h('span', { class: 'row-name' }, r.name),
-        h('span', { class: 'chip' }, r.what),
-        r.terminal ? h('span', { class: 'term-mark' }, '▣ terminal') : null),
-      r.title ? h('div', { class: 'row-title' }, r.title) : null,
-      r.note ? h('div', { class: 'meta' }, h('span', { class: 'note' }, r.note)) : null),
-    h('div', { class: 'row-side' },
-      pill(r.class, r.standing),
-      r.since === null ? null : h('span', { class: 'age', 'data-since': r.since }, age(r.since + lapsed)))));
-  }
-}
-
-const SCHEDULE_STATE = { proposed: ['proposed', '⏸ proposed'], on: ['scheduleon', '⏱ on'], off: ['scheduleoff', '○ off'] };
-
-function renderSchedules(body) {
-  const f = S.fleet;
-  body.append(h('div', { class: 'toolbar' },
-    btn('New schedule', () => showForm('schedule'), 'primary', ICONS.plus),
-    h('span', { class: 'toolbar-note' }, 'Each schedule says what it runs, how, when and why.')));
-  if (!f.schedules.length) {
-    body.append(empty('No schedules', 'A schedule starts a new worker on a timetable, with a reason you can read.'));
-    return;
-  }
-  body.append(h('div', { class: 'list' }, f.schedules.map((s) => {
-    const [cls, label] = SCHEDULE_STATE[s.state] || ['', s.state];
-    const next = s.when.next && s.when.next[0];
-    return h('div', {
-      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'schedules' && S.open[1] === s.name),
-      onclick: clicked(() => openItem('schedules', s.name)),
-      onkeydown: (ev) => ev.key === 'Enter' && openItem('schedules', s.name),
-    },
-    h('div', { class: 'row-main' },
-      h('div', { class: 'row-top' },
-        h('span', { class: 'row-name' }, s.name),
-        h('span', { class: 'chip' }, `${s.what.kind} ${(s.what.model || s.what.tier || '').replace(/^.*\//, '').replace(/^claude-/, '')}`)),
-      h('div', { class: 'row-title' }, s.when.words),
-      h('div', { class: 'meta' }, h('span', { class: 'note' }, s.state === 'proposed' ? `Proposed by ${s.by}: ${s.why}` : s.why))),
-    h('div', { class: 'row-side' },
-      pill(cls, label),
-      next ? h('span', { class: 'age' }, `next ${relative(next)}`) : null));
-  })));
-}
-
-// --- Scripts (DESIGN.md 16.34) ----------------------------------------------------------------
-
-const SCRIPT_STATE = { running: ['working', '● running'], done: ['done', '✓ done'], failed: ['failed', '✕ failed'], cancelled: ['scheduleoff', '○ cancelled'], interrupted: ['failed', '✕ interrupted'] };
-const SCRIPTS = {};
-const READING_SCRIPT = new Map();
-
-function renderScripts(body) {
-  const runs = S.fleet.scripts || [];
-  body.append(h('div', { class: 'toolbar' },
-    h('span', { class: 'toolbar-note' }, 'A script is a plan an agent sent as one program: it calls fleetos and returns only what it needs.')));
-  if (!runs.length) {
-    body.append(empty('No scripts yet', 'An agent runs one with fleetos_run; you, with fleetos run-script <file>.'));
-    return;
-  }
-  body.append(h('div', { class: 'list' }, runs.map((r) => {
-    const [cls, label] = SCRIPT_STATE[r.state] || ['', r.state];
-    return h('div', {
-      class: 'row clickable', role: 'button', tabindex: '0', 'aria-current': String(S.open?.[0] === 'scripts' && S.open[1] === r.run),
-      onclick: clicked(() => { openItem('scripts', r.run); loadScript(r.run); }),
-      onkeydown: (ev) => { if (ev.key === 'Enter') { openItem('scripts', r.run); loadScript(r.run); } },
-    },
-    h('div', { class: 'row-main' },
-      h('div', { class: 'row-top' }, h('span', { class: 'row-name' }, r.caller), h('span', { class: 'chip' }, `${r.calls} calls`)),
-      h('div', { class: 'row-title' }, h('code', {}, r.code_head || '')),
-      h('div', { class: 'meta' }, h('span', { class: 'note' }, r.error || ''))),
-    h('div', { class: 'row-side' }, pill(cls, label), h('span', { class: 'age' }, relative(r.created_at))));
-  })));
-}
-
-// Read a run with its code and steps; `again` reads it anew. Reads of one run never overlap.
-async function loadScript(run, again) {
-  if (SCRIPTS[run] && !again) return;
-  if (READING_SCRIPT.has(run)) {
-    READING_SCRIPT.set(run, true);
-    return;
-  }
-  READING_SCRIPT.set(run, false);
-  if (!SCRIPTS[run]) SCRIPTS[run] = { loading: true };
-  try {
-    SCRIPTS[run] = await api(`/api/script?${new URLSearchParams({ id: run })}`);
-  } catch (e) {
-    if (!SCRIPTS[run] || SCRIPTS[run].loading) SCRIPTS[run] = { unread: e.message };
-  }
-  const more = READING_SCRIPT.get(run);
-  READING_SCRIPT.delete(run);
-  if (S.open?.[0] === 'scripts' && S.open[1] === run) renderDrawer();
-  if (more) loadScript(run, true);
-}
-
-function scriptDrawer(r) {
-  const [cls, label] = SCRIPT_STATE[r.state] || ['', r.state];
-  const d = SCRIPTS[r.run] || { loading: true };
-  const body = [h('div', { class: 'drawer-title' }, `Script by ${r.caller}`),
-    h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, `${r.calls} calls · ${r.cpu_ms} ms CPU`))];
-  if (d.unread) body.push(h('p', { class: 'section-text' }, `Could not read it: ${d.unread}`));
-  if (d.loading) body.push(h('p', { class: 'section-text dim' }, 'Reading...'));
-  if (d.code !== undefined) {
-    body.push(section('Code', h('pre', { class: 'run-text' }, d.code)));
-    body.push(section('Steps', d.steps && d.steps.length
-      ? h('div', { class: 'feed run-feed' }, d.steps.map((s) => feedLine([
-        [`  ${s.kind.padEnd(5)} `, s.kind === 'end' ? (d.state === 'done' ? 'green' : 'red') : 'dim'], [s.text, '']])))
-      : h('p', { class: 'section-text dim' }, 'Nothing yet.')));
-    if (d.error) body.push(section('Error', h('pre', { class: 'run-text' }, d.error)));
-    if (d.result !== undefined && d.result !== null) body.push(section('Returned', h('pre', { class: 'run-text' }, JSON.stringify(d.result, null, 2))));
-  }
-  if (r.state === 'running') {
-    body.push(section('Actions', h('div', { class: 'actions' },
-      armedBtn(`cancel:${r.run}`, 'Cancel', () => call('cancel', { task: r.run }, 'Cancelled the script; its workers keep running.')))));
-  }
-  body.push(h('div', { class: 'work-ref' }, h('code', {}, `fleetos scripts ${r.run}`)));
-  return { status: pill(cls, label), body };
-}
-
-function renderApprovals(body) {
-  const f = S.fleet;
-  if (!f.approvals.length) {
-    body.append(empty('Nothing waits on you', 'When a worker asks to run something its permissions do not allow, it shows here.'));
-    return;
-  }
-  for (const a of f.approvals) {
-    let full = a.full || a.detail || '';
+// The daemon's events, as they happen. A lost connection is opened again, a little later each time.
+async function follow() {
+  for (let wait = 500; ; wait = Math.min(wait * 2, 15000)) {
     try {
-      full = JSON.stringify(JSON.parse(full), null, 2);
-    } catch {
-      // Not JSON: shown as it is.
+      const res = await fetch('/api/stream', { headers: headers() });
+      // An old key stays wrong: the page says so and waits to be opened anew.
+      if (res.status === 401) { read(); return; }
+      if (!res.ok) throw new Error(String(res.status));
+      live = true; wait = 500;
+      read();
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (let rest = ''; ;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rest += value;
+        const parts = rest.split('\n\n');
+        rest = parts.pop();
+        for (const p of parts) if (p.startsWith('data:')) heard(JSON.parse(p.slice(5)));
+      }
+    } catch { /* said in the header while it lasts */ }
+    live = false;
+    // Says so in the panel too when FleetOS is gone, not only the stream.
+    read();
+    await new Promise((r) => setTimeout(r, wait));
+  }
+}
+function heard(got) {
+  for (const w of windows.values()) if (w.task && (got.tasks || []).includes(w.task)) w.load();
+  windows.get('history')?.heard?.(got.events);
+  if (form === 'timeline') readHour();
+  read();
+}
+
+// --- Top -------------------------------------------------------------------------------------
+
+const VIEWS = [['map', 'Now'], ['timeline', 'Last hour'], ['week', 'Automations'], ['hosts', 'Computers']];
+const counts = h('span'), nextUp = h('button', { type: 'button', class: 'ds-link next-up', onclick: () => show('week') });
+const forms = h('div', { class: 'ds-tabs forms', role: 'radiogroup', 'aria-label': 'View' },
+  VIEWS.map(([k, t]) => h('button', { type: 'button', class: 'ds-tab', role: 'radio', 'data-view': k, onclick: () => show(k) }, t)));
+const theme = btn('', () => dress(document.documentElement.classList.contains('dark') ? 'light' : 'dark', true));
+function dress(to, keep) {
+  document.documentElement.className = to;
+  set(theme, to === 'dark' ? 'Light' : 'Dark');
+  if (keep) localStorage.setItem('fleetos-theme', to);
+}
+dress(localStorage.getItem('fleetos-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+// Only on a page with a sign-in.
+const account = btn('Account', () => openAccount());
+account.hidden = true;
+$('top').append(h('div', {}, h('h1', {}, 'FleetOS'), h('p', {}, counts, nextUp)), forms,
+  h('nav', { 'aria-label': 'More' }, btn('History', () => openHistory()), btn('Usage', () => openUsage()), theme, account));
+
+function drawTop() {
+  const n = (...s) => board?.agents.filter((a) => s.includes(a.state)).length || 0;
+  const idle = n('idle');
+  set(counts, trouble ? 'Not connected' : !live && board ? 'Connecting again...' : !board ? 'Reading...'
+    : `${n('working', 'checking', 'starting', 'stuck', 'asks')} working${idle ? `, ${idle} idle` : ''}`);
+  account.hidden = !board?.me;
+  let best = null;
+  for (const a of board?.automations || []) if (a.due[0] && (!best || a.due[0] < best.at)) best = { at: a.due[0], name: a.name };
+  set(nextUp, best && !trouble ? `Next run ${day(best.at)} at ${hm(best.at)}` : '');
+  nextUp.title = best ? best.name : '';
+  for (const b of forms.children) b.setAttribute('aria-checked', String(b.dataset.view === form));
+}
+
+// --- What needs you --------------------------------------------------------------------------
+
+// Joined computers whose work the page cannot show now, in a sentence; '' when there are none.
+function away() {
+  const names = board.computers.filter((c) => c.away).map((c) => c.id);
+  if (!names.length) return '';
+  const one = names.length === 1;
+  return `${names.join(' and ')} ${one ? 'is' : 'are'} not reachable now, so ${one ? 'its' : 'their'} work is not shown.`;
+}
+const noAgents = () => empty(away() ? 'No agents to show' : 'No agents yet', away() || 'Say what you want done in the box below. An agent starts on it and shows up here.');
+
+const hubTitle = h('h2'), hubSub = h('p', { class: 'sub' }), hubList = h('div');
+$('hub').append(hubTitle, hubSub, hubList);
+const needs = new Map();
+// One its lead can answer is held back for a minute: the lead mostly does, within seconds.
+const LEAD_FIRST = 60000;
+function needing() {
+  const order = ordered().map((a) => a.id);
+  const place = (n) => { const i = order.indexOf(n.agent); return i < 0 ? 1e6 : i; };
+  return (board?.needs || []).filter((n) => n.type !== 'approval' || n.mine || now() - n.asked > LEAD_FIRST)
+    .sort((a, b) => place(a) - place(b));
+}
+function drawHub() {
+  const list = needing();
+  set(hubTitle, trouble ? 'No connection' : !board ? 'FleetOS' : list.length ? `${list.length} need${list.length > 1 ? '' : 's'} you` : 'Nothing needs you');
+  set(hubSub, trouble || (!board ? 'Reading what your agents do.' : [list.length ? 'It waits here until you decide.' : away() ? '' : 'What needs a decision shows up here.', away()].filter(Boolean).join(' ')));
+  const seen = new Set();
+  let last = null;
+  for (const n of list) {
+    seen.add(n.id);
+    let item = needs.get(n.id);
+    const sig = JSON.stringify(n);
+    if (!item) {
+      item = { el: h('article', { class: 'need' }) };
+      needs.set(n.id, item);
     }
-    const what = `${a.worker} ${a.tool}`;
-    body.append(h('div', { class: 'card' },
-      h('div', { class: 'card-top' },
-        h('span', { class: 'card-title' }, a.worker),
-        h('span', { class: 'pill waiting' }, a.tool)),
-      h('div', { class: 'quote' }, h('span', { class: 'quote-label' }, 'Wants to'), a.summary),
-      h('div', { class: 'quote code' }, full),
-      h('div', { class: 'actions' },
-        btn('Allow', () => call('approve', { request_id: a.request_id, allow: true }, `Allowed ${what}.`), 'primary'),
-        btn('Allow for this task', () => call('approve', { request_id: a.request_id, allow: true, for_task: true }, `Allowed ${what} for the rest of this task.`)),
-        btn('Deny', () => call('approve', { request_id: a.request_id, allow: false }, `Denied ${what}.`)),
-        btn('Deny with note', () => showForm('deny', { request: a.request_id, what })))));
+    // One being answered in words is left alone.
+    if (item.sig !== sig && !item.writing) {
+      item.sig = sig;
+      item.el.dataset.agent = n.agent;
+      fillNeed(item, n);
+    }
+    const want = last ? last.nextSibling : hubList.firstChild;
+    if (want !== item.el) hubList.insertBefore(item.el, want);
+    last = item.el;
   }
+  for (const [id, item] of needs) if (!seen.has(id)) { item.el.remove(); needs.delete(id); }
 }
-
-// One event line as the server drew it: pieces of text, each with a class or a color.
-function feedLine(pieces) {
-  return h('div', {}, pieces.map(([text, color]) => {
-    if (!color.startsWith('#')) return h('span', { class: color }, text);
-    const span = h('span', {}, text);
-    span.style.color = color;
-    return span;
-  }));
-}
-
-function renderEvents(body) {
-  if (!S.events.length) {
-    body.append(empty('No events yet', 'Tasks given, tool calls, replies and approvals show here as they happen.'));
-    return;
-  }
-  body.append(h('div', { class: 'feed' }, S.events.map(feedLine)));
-}
-
-function renderHosts(body) {
-  const x = S.hosts;
-  body.append(h('div', { class: 'toolbar' }, btn('Reload', readTab),
-    x ? h('span', { class: 'toolbar-note' }, `This machine: ${x.fingerprint.slice(0, 16)}…`) : null));
-  if (!x) return;
-  if (!x.hosts.length) {
-    body.append(empty('No paired hosts', 'fleetos pair <label> <fingerprint> --addr ip:port pairs another machine.'));
-    return;
-  }
-  body.append(h('div', { class: 'list' }, x.hosts.map((o) => h('div', { class: 'row' },
-    h('div', { class: 'row-main' },
-      h('div', { class: 'row-top' }, h('span', { class: 'row-name' }, o.label), h('span', { class: 'chip' }, o.addr || 'dials in')),
-      h('div', { class: 'meta' }, h('span', { class: 'note' }, o.control ? 'May control workers here' : 'May not control workers here'), h('span', {}, `fingerprint ${o.fingerprint.slice(0, 16)}…`))),
-    h('div', { class: 'row-side' }, h('span', { class: `pill ${o.connected ? 'current' : 'past'}` }, o.connected ? 'connected' : 'offline'))))));
-}
-
-function renderStats(body) {
-  body.append(h('div', { class: 'toolbar' }, btn('Reload', readTab), h('span', { class: 'toolbar-note' }, 'The last 24 hours, as fleetos stats reports them.')));
-  if (S.stats) body.append(h('pre', { class: 'page-body' }, S.stats.text));
-}
-
-// --- Drawer ----------------------------------------------------------------------------------
-
-function openItem(tab, key) {
-  S.open = [tab, key];
-  S.armed = null;
-  render();
-}
-
-function closeDrawer() {
-  S.open = null;
-  S.armed = null;
-  render();
-}
-
-function section(title, ...kids) {
-  return h('div', { class: 'section' }, h('h3', {}, title), ...kids);
-}
-
-function fields(pairs) {
-  return h('dl', { class: 'fields' }, pairs.filter(([, v]) => v !== null && v !== undefined && v !== '').flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
-}
-
-function renderDrawer() {
-  if (pressed) {
-    renderLater = true;
-    return;
-  }
-  const drawer = $('drawer');
-  const f = S.fleet;
-  const [tab, key] = S.open || [];
-  const item = !f || tab !== S.tab ? null
-    : tab === 'workers' ? f.rows.find((r) => !r.root && r.name === key)
-      : tab === 'schedules' ? f.schedules.find((s) => s.name === key)
-        : tab === 'scripts' ? (f.scripts || []).find((r) => r.run === key) : null;
-  if (!item) {
-    drawer.hidden = true;
-    return;
-  }
-  const content = tab === 'workers' ? workerDrawer(item) : tab === 'scripts' ? scriptDrawer(item) : scheduleDrawer(item);
-  // Another item starts at its top; the same one keeps where it was read to.
-  const shown = `${tab}:${key}`;
-  const again = drawer.dataset.shown === shown;
-  drawer.dataset.shown = shown;
-  patchInto(drawer, (next) => next.append(
-    h('div', { class: 'drawer-head' }, content.status, h('span', { class: 'spacer' }),
-      h('button', { class: 'icon-btn', type: 'button', title: 'Close (Esc)', onclick: closeDrawer }, icon(ICONS.close))),
-    h('div', { class: 'drawer-body' }, content.body)));
-  if (!again) drawer.querySelector('.drawer-body').scrollTop = 0;
-  drawer.hidden = false;
-}
-
-function workerDrawer(w) {
-  const lapsed = Date.now() - S.fetchedAt;
-  if (w.peer) {
-    return {
-      status: pill(w.class, w.standing),
-      body: [
-        h('div', { class: 'drawer-title' }, w.name),
-        h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, w.what),
-          w.since === null ? null : h('span', { class: 'age', 'data-since': w.since }, age(w.since + lapsed))),
-        h('div', { class: 'notice' }, h('b', {}, 'Not a worker'),
-          h('span', {}, 'An agent session FleetOS did not start. It supervises no worker, so there is nothing to act on here; an agent reaches it with fleetos_ask.')),
-        section('Where', h('p', { class: 'section-text' }, w.note.replace(/ · not a worker.*$/, ''))),
-      ],
+const NEED = {
+  approval: ['Wants to run', 'wait'], proposed: ['New automation', 'wait'], failing: ['Failed', 'fail'],
+  failed: ['Failed', 'fail'], review: ['To review', 'ready'],
+};
+function fillNeed(item, n) {
+  const [word, tone] = NEED[n.type];
+  const a = by(n.agent);
+  const open = () => (n.schedule ? openAuto(n.schedule) : a ? openAgent(a) : openWork(n.agent, n.task));
+  const said = [];
+  let acts = [];
+  if (n.type === 'approval') {
+    const answer = (allow, more = {}) => (e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow, ...more }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`);
+    said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text));
+    if (!n.mine) said.push(h('p', {}, `${short(n.lead)} can answer this too. It has waited ${time(now() - n.asked)}.`));
+    const no = () => {
+      item.writing = true;
+      const why = h('textarea', { class: 'ds-input', 'aria-label': 'Why not', placeholder: 'Tell it why, or what to do instead' });
+      const row = item.el.querySelector('.acts');
+      row.before(why);
+      row.replaceChildren(btn('Deny', (e) => { item.writing = false; act(e.currentTarget, () => call('approve', { request_id: n.request, allow: false, note: why.value.trim() || null }), `${short(n.agent)} was told no`); }, 'ds-btn-primary'),
+        btn('Back', () => { item.writing = false; fillNeed(item, n); }, 'ds-btn-ghost'));
+      why.focus();
     };
-  }
-  const body = [
-    h('div', { class: 'drawer-title' }, w.name),
-    h('div', { class: 'drawer-sub' }, h('span', { class: 'chip' }, w.what),
-      w.terminal ? h('span', { class: 'term-mark' }, '▣ terminal') : null,
-      w.since === null ? null : h('span', { class: 'age', 'data-since': w.since }, age(w.since + lapsed))),
-  ];
-  if (w.approval) {
-    body.push(h('div', { class: 'notice' }, h('b', {}, 'Waits on you'), h('span', {}, w.note)),
-      h('div', { class: 'actions' },
-        btn('Allow', () => call('approve', { request_id: w.approval, allow: true }, `Allowed: ${w.note}`), 'primary'),
-        btn('Allow for this task', () => call('approve', { request_id: w.approval, allow: true, for_task: true }, `Allowed for the rest of this task: ${w.note}`)),
-        btn('Deny', () => call('approve', { request_id: w.approval, allow: false }, `Denied: ${w.note}`)),
-        btn('Deny with note', () => showForm('deny', { request: w.approval, what: w.note }))));
-  }
-  if (w.work_task) {
-    if (S.openWork !== w.work_task) {
-      S.openWork = w.work_task;
-      loadWork(w.work_task);
-    }
-    body.push(workView(w.work_task));
+    acts = [btn(n.question ? 'Yes' : 'Allow', answer(true), 'ds-btn-primary'), btn(n.question ? 'No' : 'Deny', no),
+      !n.question && btn(`Allow every ${n.tool} call in this task`, answer(true, { for_task: true }), 'ds-btn-ghost')];
+  } else if (n.type === 'proposed') {
+    const op = (o, done) => (e) => act(e.currentTarget, () => call('schedule', { op: o, name: n.schedule }), done);
+    said.push(h('p', {}, `${cap(n.text)}. Proposed by ${n.by}: ${n.why}`));
+    acts = [btn('Turn on', op('approve', `${short(n.schedule)} is on`), 'ds-btn-primary'), btn('No', op('remove', `${short(n.schedule)} was refused`)), btn('Look at it', open, 'ds-btn-ghost')];
+  } else if (n.type === 'failing') {
+    said.push(h('p', {}, `${n.count > 1 ? `The last ${n.count} runs failed` : `The run ${day(n.since)} at ${hm(n.since)} failed`}: ${n.text}`));
+    if (/\/login|not logged in/i.test(n.text)) said.push(h('p', {}, 'Log in to that agent in a terminal first, then run it again.'));
+    acts = [btn('Run it again', (e) => act(e.currentTarget, () => call('schedule', { op: 'run', name: n.schedule }), `${short(n.schedule)} is running`), 'ds-btn-primary'),
+      btn('Look at it', open), btn('Dismiss', (e) => act(e.currentTarget, () => call('handle', { schedule: n.schedule }), 'Dismissed'), 'ds-btn-ghost')];
   } else {
-    body.push(section('Work', h('p', { class: 'section-text dim' }, 'No task yet: Give task starts one.')));
+    said.push(h('p', { class: 'goal' }, n.goal));
+    if (n.text) said.push(h('p', { class: 'three' }, n.text));
+    const done = async () => { for (const task of n.tasks) await call('handle', { task }); };
+    const failed = n.type === 'failed';
+    acts = [btn('Look at it', open, 'ds-btn-primary'), btn(failed ? 'Dismiss' : 'Accept', (e) => act(e.currentTarget, done, 'Moved to History'))];
   }
-  const actions = [];
-  if (w.terminal && !w.name.includes('@')) actions.push(btn('Attach', () => openTerminal(w.name), 'primary', ICONS.terminal));
-  actions.push(btn('Give task', () => showForm('dispatch', { worker: w.name })));
-  if (w.task) {
-    actions.push(btn('Steer', () => showForm('steer', { worker: w.name, task: w.task })));
-    actions.push(btn('Cancel task', () => call('cancel', { task: w.task }, `Cancelling "${w.title}".`)));
+  item.el.replaceChildren(h('div', { class: 'need-head' }, h('button', { type: 'button', onclick: open }, marked(n.agent, short(n.agent))), h('span', { class: `t-${tone}` }, n.question ? 'Asks you' : word)),
+    at(n.agent)[1] ? h('p', { class: 'on' }, `On ${at(n.agent)[1]}`) : '', ...said, h('div', { class: 'acts' }, acts.filter(Boolean)));
+}
+
+// --- Agents: one card each, kept and moved, never rebuilt -------------------------------------
+
+const cards = new Map(), canvas = h('div', { class: 'canvas' });
+$('world').append(canvas);
+const kidsOf = (id) => board.agents.filter((a) => (a.under || null) === id);
+function ordered(under = null, out = []) {
+  if (!board) return out;
+  for (const a of kidsOf(under)) { out.push(a); ordered(a.id, out); }
+  return out;
+}
+const depth = (a) => (a.under && by(a.under) ? 1 + depth(by(a.under)) : 0);
+const selected = () => String(getSelection()).trim() !== '';
+function pressable(open) {
+  return { role: 'button', tabindex: '0', onclick: () => { if (!selected()) open(); },
+    onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); open(); } } };
+}
+function card(a) {
+  let c = cards.get(a.id);
+  if (!c) {
+    c = { name: h('span', { class: 'agent-name' }, marked(a.id, short(a.id))), state: h('span'), doing: h('p', { class: 'agent-doing' }), who: h('p', { class: 'agent-who' }) };
+    c.el = h('article', { class: 'agent fresh', ...pressable(() => openAgent(by(a.id))) }, h('div', { class: 'agent-top' }, c.name, c.state), c.doing, c.who);
+    canvas.append(c.el);
+    cards.set(a.id, c);
+    requestAnimationFrame(() => c.el.classList.remove('fresh'));
   }
-  actions.push(armedBtn(`kill:${w.name}`, 'Kill', () => call('kill', { worker: w.name }, `Killed ${w.name}.`)));
-  body.push(section('Actions', h('div', { class: 'actions' }, actions)));
-  return { status: pill(w.class, w.standing), body };
+  c.el.dataset.state = cls(a.state);
+  c.el.style.setProperty('--depth', depth(a));
+  c.el.classList.toggle('open', windows.has(`agent:${a.id}`));
+  c.state.className = `agent-state t-${cls(a.state)}`;
+  set(c.state, a.word);
+  set(c.doing, a.doing);
+  set(c.who, `${a.who}${a.project && !a.session ? `, in ${a.project}` : ''}${a.remote ? ` on ${a.host}` : ''}${a.since ? `, ${time(now() - a.since)}` : ''}`);
+  return c;
 }
-
-// A run's numbers in a line: the check, how long, tool calls, tokens.
-function runMeta(r) {
-  const out = [];
-  if (r.check && r.check.passed === true) out.push('check passed');
-  if (r.check && r.check.passed === false) out.push(`check failed (exit ${r.check.code})`);
-  if (typeof r.took_s === 'number') out.push(r.took_s < 60 ? `took ${r.took_s}s` : `took ${Math.floor(r.took_s / 60)}m${String(r.took_s % 60).padStart(2, '0')}s`);
-  if (r.blocked && r.blocked.length) out.push(`${r.blocked.length} request${r.blocked.length === 1 ? '' : 's'} denied`);
-  if (typeof r.tools === 'number') out.push(`${r.tools} tool call${r.tools === 1 ? '' : 's'}`);
-  if (r.tokens) out.push(`${r.tokens.toLocaleString()} tokens`);
-  return out.join(' · ');
-}
-
-// One run of a schedule: when and how it ended, the start of its result, and, opened, the
-// whole report, the check's output and everything its worker did.
-function runItem(r, s, tone) {
-  const open = r.task && S.openWork === r.task;
-  const first = (r.result || r.output || '').split('\n').find((l) => l.trim()) || '';
-  const waiting = r.outcome === 'running' && r.task_state === 'awaiting_approval';
-  const outcome = waiting ? 'waiting on you' : r.outcome;
-  const item = h('div', {
-    class: `chain-item ${tone[r.outcome] || ''}${r.task ? ' clickable' : ''}`,
-    title: r.task ? (open ? 'Click to close' : 'Click for the whole report and what it did') : '',
-    onclick: clicked((ev) => {
-      if (!r.task || ev.target.closest('.run-detail')) return;
-      S.openWork = open ? null : r.task;
-      renderDrawer();
-      if (!open) loadWork(r.task);
-    }),
-  },
-  h('div', { class: 'chain-top' }, h('span', {}, when(r.due_at, s.when.zone)), h('span', { class: 'age' }, outcome)),
-  first ? h('div', { class: 'run-result' }, first) : null,
-  r.output && (!r.task || open) ? h('pre', { class: 'run-text' }, r.output.trim()) : null,
-  r.worker || r.note || r.task ? h('div', { class: 'chain-note' }, [r.worker, r.note, runMeta(r)].filter(Boolean).join(' · ')) : null);
-  if (open) item.append(workView(r.task));
-  return item;
-}
-
-const WORK = {};
-
-// Read a task's work; `again` reads it anew, as its events come in. Reads of one task never
-// overlap: events that come in during a read make one more read after it.
-const READING_WORK = new Map();
-async function loadWork(task, again) {
-  if (WORK[task] && !again) return;
-  if (READING_WORK.has(task)) {
-    READING_WORK.set(task, true);
+const LEFT = 420;
+function layout() {
+  if (!board) return;
+  const list = ordered(), ids = new Set(list.map((a) => a.id));
+  for (const [id, c] of cards) if (!ids.has(id)) { c.el.remove(); cards.delete(id); }
+  for (const f of VIEWS) document.body.classList.toggle(`view-${f[0]}`, form === f[0]);
+  canvas.querySelectorAll('.drawn').forEach((x) => x.remove());
+  list.forEach((a, i) => { const el = card(a).el; if (canvas.children[i] !== el) canvas.insertBefore(el, canvas.children[i] || null); });
+  if (phone()) {
+    canvas.style.height = '';
+    if (form === 'week') phoneAutos();
+    else if (!list.length) noAgents();
     return;
   }
-  READING_WORK.set(task, false);
-  if (!WORK[task]) WORK[task] = { loading: true };
-  try {
-    WORK[task] = await api(`/api/task?${new URLSearchParams({ id: task })}`);
-  } catch (e) {
-    if (!WORK[task] || WORK[task].loading) WORK[task] = { error: e.message };
+  if (form === 'week') drawWeek(LEFT);
+  else if (form === 'hosts') drawHosts(LEFT, list);
+  else if (form === 'timeline') drawHour(LEFT);
+  else drawMap(list);
+  trace();
+}
+function empty(title, text) {
+  canvas.append(h('div', { class: 'empty drawn', style: phone() ? '' : `left:${LEFT}px;top:14px` }, h('h2', {}, title), h('p', {}, text)));
+}
+function place(at) {
+  for (const [id, p] of at) cards.get(id).el.style.transform = `translate(${p.x}px,${p.y}px)`;
+}
+function drawMap(list) {
+  if (!list.length) { canvas.style.height = ''; noAgents(); return; }
+  const wide = innerWidth - LEFT - 24;
+  const levels = Math.max(...list.map(depth)) + 1;
+  const w = Math.max(218, Math.min(300, (wide - (levels - 1) * 64) / levels));
+  const gap = Math.max(48, Math.min(150, levels > 1 ? (wide - w * levels) / (levels - 1) : 0));
+  canvas.style.setProperty('--card-w', `${w}px`);
+  // Agents alone, with nobody under them, fill the columns side by side after the trees.
+  const at = new Map(), tall = (a) => cards.get(a.id).el.offsetHeight;
+  let y = 6;
+  const put = (a) => {
+    const kids = kidsOf(a.id), start = y;
+    kids.forEach(put);
+    const own = tall(a);
+    let top = start;
+    if (kids.length) { const f = at.get(kids[0].id), l = at.get(kids.at(-1).id); top = Math.max(start, (f.y + l.y + l.h) / 2 - own / 2); }
+    at.set(a.id, { x: LEFT + depth(a) * (w + gap), y: top, h: own });
+    y = Math.max(y, top + own + 9);
+  };
+  const roots = kidsOf(null), trees = roots.filter((a) => kidsOf(a.id).length || !['idle', 'open'].includes(a.state));
+  trees.forEach(put);
+  const alone = roots.filter((a) => !trees.includes(a));
+  const cols = Math.max(1, Math.min(3, Math.floor((wide + 14) / (w + 14)))), step = cols > 1 ? Math.min(w + gap, (wide - w) / (cols - 1)) : 0;
+  if (alone.length && trees.length) y += 14;
+  for (let i = 0; i < alone.length; i += cols) {
+    const row = alone.slice(i, i + cols);
+    row.forEach((a, j) => at.set(a.id, { x: LEFT + j * step, y, h: tall(a), alone: true }));
+    y += Math.max(...row.map(tall)) + 9;
   }
-  const more = READING_WORK.get(task);
-  READING_WORK.delete(task);
-  if (S.openWork === task) renderDrawer();
-  if (more) loadWork(task, true);
+  canvas.style.height = `${y}px`;
+  drawMap.at = at;
+  place(at);
 }
 
-// A task's work (DESIGN.md 16.31): what it was asked, is doing, produced, and its steps.
-function workView(task) {
-  const d = WORK[task];
-  const box = h('div', { class: 'run-detail' });
-  if (!d || d.loading) {
-    box.append(h('p', { class: 'section-text dim' }, 'Reading…'));
-    return box;
-  }
-  if (d.error) {
-    box.append(h('p', { class: 'section-text bad' }, d.error));
-    return box;
-  }
-  box.append(h('div', { class: 'work-head' }, d.headline));
-  if (d.prompt) box.append(h('div', { class: 'run-label' }, 'Task'), h('pre', { class: 'run-text' }, d.prompt));
-  if (d.doing) box.append(h('div', { class: 'run-label' }, 'Doing'), h('p', { class: 'section-text waiting' }, d.doing));
-  if (d.result) box.append(h('div', { class: 'run-label' }, 'Result'), h('pre', { class: 'run-text' }, d.result));
-  if (d.check && !d.check.passed) {
-    box.append(h('div', { class: 'run-label' }, 'Check failed'), h('pre', { class: 'run-text' }, (d.check.output || '').trim() || 'No output.'));
-  }
-  if (d.files.length) box.append(h('div', { class: 'run-label' }, 'Files'), h('p', { class: 'section-text' }, d.files.map((f) => h('code', {}, f)).flatMap((c, i) => (i ? [', ', c] : [c]))));
-  box.append(h('div', { class: 'run-label' }, 'Steps'),
-    d.steps.length
-      ? h('div', { class: 'feed run-feed' }, d.steps.map((s) => feedLine([
-        [s.at, 'dim'], [`  ${s.verb.padEnd(12)} `, s.color], [s.text, s.color === 'dim' ? 'dim' : ''],
-        [s.note ? `  (${s.note})` : '', 'dim']])))
-      : h('p', { class: 'section-text dim' }, 'Nothing yet.'),
-    h('div', { class: 'work-ref' }, h('code', {}, `fleetos result ${task}`)));
-  return box;
+// --- Lines: who runs whom, and what waits for you ---------------------------------------------
+
+const NS = 'http://www.w3.org/2000/svg', paths = new Map();
+function line(key, x1, y1, x2, y2, look) {
+  let p = paths.get(key);
+  if (!p) { p = document.createElementNS(NS, 'path'); $('lines').append(p); paths.set(key, p); }
+  const mid = (x1 + x2) / 2, d = `M${x1} ${y1} C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`;
+  if (p.getAttribute('d') !== d) p.setAttribute('d', d);
+  if (p.getAttribute('class') !== look) p.setAttribute('class', look);
+  p.seen = true;
 }
-
-function scheduleDrawer(s) {
-  const [cls, label] = SCHEDULE_STATE[s.state] || ['', s.state];
-  const op = (name, done) => call('schedule', { op: name, name: s.name }, done);
-  const body = [h('div', { class: 'drawer-title' }, s.name)];
-  if (s.state === 'proposed') {
-    body.push(h('div', { class: 'notice' }, h('b', {}, `Proposed by ${s.by}`), h('span', {}, 'It runs only once you approve it.')),
-      h('div', { class: 'actions' },
-        btn('Approve', () => op('approve', `Approved ${s.name}: it runs on its timetable.`), 'primary'),
-        btn('Reject', () => op('remove', `Rejected ${s.name}.`), 'danger')));
+function drawLines() {
+  for (const p of paths.values()) p.seen = false;
+  if (board && !phone()) {
+    const hub = $('hub').getBoundingClientRect();
+    if (form === 'hosts') hostLines(hub);
+    if (form === 'map') {
+      for (const a of board.agents) {
+        const spot = drawMap.at?.get(a.id);
+        if (!spot || spot.alone) continue;
+        const b = cards.get(a.id).el.getBoundingClientRect(), y = b.top + b.height / 2;
+        const look = { working: 'work', checking: 'work', wait: 'wait', fail: 'fail', ready: 'ready' }[cls(a.state)] || 'dim';
+        let x1 = hub.right, y1;
+        if (a.under) { const u = cards.get(a.under).el.getBoundingClientRect(); x1 = u.right; y1 = u.top + u.height / 2; }
+        else {
+          const need = hubList.querySelector(`[data-agent="${CSS.escape(a.id)}"]`)?.getBoundingClientRect();
+          y1 = Math.max(hub.top + 22, Math.min(hub.bottom - 22, need ? need.top + 24 : y));
+        }
+        line(a.id, x1, y1, b.left, y, look);
+        if (look === 'work') line(`${a.id}~`, x1, y1, b.left, y, 'flow');
+      }
+    }
   }
-  body.push(
-    section('Why', h('p', { class: 'section-text' }, s.why)),
-    s.what.script
-      ? section('What', fields([
-        ['Script', h('pre', { class: 'run-text' }, s.what.script)],
-        ['Directory', h('code', {}, s.what.cwd)],
-      ]))
-      : s.what.run
-      ? section('What', fields([
-        ['Command', h('code', {}, s.what.run)],
-        ['Directory', h('code', {}, s.what.cwd)],
-        ['When it fails', s.what.on_fail
-          ? `${s.what.kind} · ${s.what.model || s.what.tier || 'default model'} gets: ${s.what.on_fail}`
-          : 'you are told'],
-      ]))
-      : section('What', fields([
-        ['Agent', `${s.what.kind} · ${s.what.model || s.what.tier || 'default model'}`],
-        ['Directory', h('code', {}, s.what.cwd)],
-        ['Prompt', s.what.prompt],
-      ])),
-    section('How', fields([
-      ['Each run', s.how.spawns],
-      ['Permissions', s.what.run && !s.what.on_fail ? null : s.how.permissions],
-      ['Check', s.what.run || s.what.script ? null : s.how.check ? h('code', {}, s.how.check) : 'none'],
-      ['Approvals', 'never waits: a request its permissions do not allow is denied, and you are told'],
-    ])),
-    section('When', fields([
-      ['Timetable', s.when.words],
-      ['Cron', h('code', {}, s.when.cron)],
-      ['Zone', `UTC${s.when.zone}`],
-      ['Next', s.when.next && s.when.next.length ? s.when.next.map((t) => when(t, s.when.zone)).join(' · ') : s.state === 'on' ? 'never due again' : `not while ${s.state}`],
-    ])),
-    section('Who', fields([
-      ['Added by', `${s.by}, ${when(s.created_at, s.when.zone)}`],
-      ['Approved', s.approved_at ? when(s.approved_at, s.when.zone) : null],
-    ])),
-  );
-  const runs = s.runs || [];
-  const tone = { done: 'ok', running: 'ok', failed: 'bad', error: 'bad', lost: 'bad', killed: 'bad', missed: 'waiting', skipped: 'waiting' };
-  body.push(section('Runs', runs.length
-    ? h('div', { class: 'chain' }, runs.map((r) => runItem(r, s, tone)))
-    : h('p', { class: 'section-text dim' }, 'None yet.')));
-  if (s.state !== 'proposed') {
-    body.push(section('Actions', h('div', { class: 'actions' },
-      s.state === 'on' ? btn('Turn off', () => op('off', `${s.name} is off.`)) : btn('Turn on', () => op('on', `${s.name} is on.`)),
-      btn('Run now', () => op('run', `Started a run of ${s.name}.`)),
-      armedBtn(`remove:${s.name}`, 'Remove', () => op('remove', `Removed ${s.name}; its runs stay in the history.`)))));
-  }
-  return { status: pill(cls, label), body };
+  for (const [k, p] of paths) if (!p.seen) { p.remove(); paths.delete(k); }
 }
-
-function pick(tab) {
-  S.tab = tab;
-  S.armed = null;
-  render();
-  readTab();
+let until = 0, tracing = false;
+function trace() {
+  until = performance.now() + 650;
+  if (tracing) return;
+  tracing = true;
+  (function step() { drawLines(); if (performance.now() < until) requestAnimationFrame(step); else tracing = false; })();
 }
+$('world').addEventListener('scroll', drawLines);
+$('hub').addEventListener('scroll', drawLines);
+addEventListener('resize', () => { layout(); aim(); });
 
-// --- Start -----------------------------------------------------------------------------------
+// --- The box: new work, or a word to an agent -------------------------------------------------
 
-$('brand-mark').src = document.querySelector('link[rel=icon]').href;
-$('theme').append(icon(ICONS.theme));
-const savedTheme = localStorage.getItem('fleetos-theme');
-if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-$('theme').addEventListener('click', () => {
-  const dark = getComputedStyle(document.documentElement).colorScheme === 'dark';
-  document.documentElement.dataset.theme = dark ? 'light' : 'dark';
-  localStorage.setItem('fleetos-theme', document.documentElement.dataset.theme);
+const WHEN = ['Now', 'Weekdays at 09:00', 'Every day at 09:00', 'Mondays at 09:00', 'Every hour'];
+const said = h('input', { 'aria-label': 'What to do', autocomplete: 'off' });
+const target = dropdown({ 'aria-label': 'Who gets it' });
+const folder = h('input', { class: 'pick folder', 'aria-label': 'Folder', placeholder: '/path/to/project', spellcheck: 'false', autocomplete: 'off' });
+const picker = agentPicker({ computer: () => onHost(), changed: () => {} });
+const agent = picker.button;
+const when = dropdown({ 'aria-label': 'When' }, WHEN.map((w) => ({ value: w, text: w })));
+const more = btn('More choices', () => {
+  const { kind, ...picked } = picker.value();
+  // "Mondays at 09:00" fills the form's Repeat and At.
+  const [repeat, at] = when.value.toLowerCase().replace(/^(?!week)(\w+day)s/, '$1').split(' at ');
+  showForm(when.value === 'Now' ? 'spawn' : 'schedule', cwd(), onHost(), null, kind, { ...picked, repeat, at });
+}, 'ds-btn-ghost');
+const send = h('button', { class: 'ds-btn ds-btn-primary', type: 'submit' }, 'Start');
+$('dock').append(h('div', { class: 'say' }, said, send), h('div', { class: 'opts' }, target, folder, agent, when, more));
+// New work is 'new:<computer>|<folder>', with no computer for this one and no folder for another.
+const fresh = () => target.value.startsWith('new:');
+const onHost = () => (fresh() ? target.value.slice(4).split('|')[0] : '');
+const elsewhere = () => fresh() && target.value.endsWith('|');
+const cwd = () => (elsewhere() ? folder.value.trim() : target.value.slice(target.value.indexOf('|') + 1));
+// "every weekday at 8 ..." as the schedule it names, and the goal without those words.
+const TIMED = /\b(?:on )?(every ?day|daily|every weekday|weekdays|every morning|every hour|hourly|(?:every )?(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b(?:\s+at\s+(\d{1,2})(?::(\d\d))?\s*(am|pm)?)?[,:]?\s*/i;
+function heardWhen(text) {
+  const m = text.match(TIMED);
+  // "the Monday report" names no time: a single day needs "every", an s or a time.
+  if (!m || (/^\w+day$/i.test(m[1]) && !/^(every)/i.test(m[1]) && !m[2])) return null;
+  const word = m[1].toLowerCase(), rest = cap(text.replace(m[0], '').trim().replace(/[,\s]+$/, ''));
+  if (/hour/.test(word)) return { when: 'Every hour', rest };
+  let hour = m[2] ? Number(m[2]) : 9;
+  if (/pm/i.test(m[4] || '') && hour < 12) hour += 12;
+  if (/am/i.test(m[4] || '') && hour === 12) hour = 0;
+  if (hour > 23) return null;
+  const name = word.replace(/^every /, '').replace(/s$/, '');
+  const days = /weekday/.test(word) ? 'Weekdays' : /every ?day|daily|morning/.test(word) ? 'Every day' : `${cap(name)}s`;
+  return { when: `${days} at ${pad(hour)}:${m[3] || '00'}`, rest };
+}
+let picked = false;
+said.addEventListener('input', () => {
+  if (!fresh() || picked) return;
+  const w = heardWhen(said.value)?.when;
+  const was = when.classList.contains('heard');
+  if (!w && !was) return;
+  setWhen(w || 'Now');
+  when.classList.toggle('heard', Boolean(w));
+  aim();
 });
-$('mobile-nav').addEventListener('change', (e) => pick(e.target.value));
-$('form-fields').addEventListener('submit', sendForm);
-$('form-cancel').addEventListener('click', () => $('form').close());
-$('terminal-close').addEventListener('click', () => terminal && closeTerminal(`Detached from ${terminal.worker}; it keeps running.`));
-// On the Events tab, a reader who scrolled up keeps their place while new lines come in.
-$('body').addEventListener('scroll', (e) => {
-  const b = e.target;
-  if (b.scrollTop + b.clientHeight >= b.scrollHeight - 8) delete b.dataset.scrolled;
-  else b.dataset.scrolled = '1';
+function setWhen(w) {
+  if (!when.choices.some((c) => c.value === w)) when.choices = [...when.choices, { value: w, text: w }];
+  when.value = w;
+}
+when.addEventListener('change', () => { picked = true; when.classList.remove('heard'); aim(); });
+// What the person chose. It stays theirs while its computer is away, asleep for example.
+let wanted = localStorage.getItem('fleetos-target');
+target.addEventListener('change', () => { wanted = target.value; localStorage.setItem('fleetos-target', wanted); aim(); (elsewhere() ? folder : said).focus(); });
+function drawTargets() {
+  if (!board) return;
+  const key = JSON.stringify([board.projects, board.agents.map((a) => a.id), board.computers.map((c) => [c.id, c.joined])]);
+  if (drawTargets.key === key) return;
+  drawTargets.key = key;
+  // Two folders of one name are told apart by the folder above.
+  const twice = (p) => board.projects.filter((q) => q.name === p.name && q.host === p.host).length > 1;
+  const name = (p) => (twice(p) ? p.cwd.split('/').slice(-2).join('/') : p.name);
+  const places = [null, ...board.computers.filter((c) => c.joined).map((c) => c.id)];
+  // An empty "another folder" that nobody chose gives way to a project.
+  const now = elsewhere() && !folder.value ? '' : target.value;
+  target.choices = [
+    ...places.flatMap((host) => [
+      { group: places.length > 1 ? `New work on ${host || board.host}` : 'New work' },
+      ...board.projects.filter((p) => p.host === host).map((p) => ({ value: `new:${host || ''}|${p.cwd}`, label: name(p), text: `New work in ${name(p)}${on(host)}` })),
+      { value: `new:${host || ''}|`, label: 'Another folder', text: `New work in another folder${on(host)}` },
+    ]),
+    ...(board.agents.length ? [{ group: 'Tell an agent' }] : []),
+    ...board.agents.map((a) => ({ value: `to:${a.id}`, label: full(a.id), kind: kindOf(a.id), text: `Tell ${full(a.id)}` })),
+  ];
+  const first = board.projects[0];
+  const there = [wanted, now].find((v) => target.choices.some((c) => c.value === v));
+  if (there) target.value = there;
+  else if (first) target.value = `new:${first.host || ''}|${first.cwd}`;
+  aim();
+}
+function aim() {
+  const isNew = fresh();
+  said.placeholder = !isNew ? 'Tell it something' : phone() ? 'Say what you want done' : 'Say what you want done, such as: fix the login test that fails sometimes';
+  set(send, isNew ? (when.value === 'Now' ? 'Start' : 'Turn on') : 'Send');
+  for (const el of [agent, when, more]) el.hidden = !isNew;
+  folder.hidden = !elsewhere();
+  if (isNew && board) picker.follow();
+}
+$('dock').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = said.value.trim();
+  if (!text) { said.focus(); return; }
+  if (!fresh()) {
+    if (await act(send, () => post('/api/tell', { agent: target.value.slice(3), text }))) said.value = '';
+    return;
+  }
+  if (!cwd()) { toast('Say which folder first', true); folder.focus(); return; }
+  const timed = when.classList.contains('heard') && heardWhen(text);
+  const got = await act(send, () => post('/api/start', { goal: (timed && timed.rest) || text, cwd: cwd(), host: onHost() || null, ...picker.value(), when: when.value === 'Now' ? null : when.value }));
+  if (!got) return;
+  said.value = '';
+  picked = false;
+  setWhen('Now');
+  when.classList.remove('heard');
+  aim();
+  if (got.schedule) show('week');
+  else if (form !== 'map') show('map');
 });
-document.addEventListener('keydown', (e) => {
-  if (terminal || $('form').open || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
-  if (e.key === 'Escape' && S.open) closeDrawer();
-  const n = Number(e.key);
-  if (n >= 1 && n <= TABS.length) pick(TABS[n - 1].key);
-});
-// Ages move on with the clock, without asking fleetosd anything; only their text changes.
+
+// --- Drawing ----------------------------------------------------------------------------------
+
+function draw() {
+  drawTop();
+  drawHub();
+  if (!moving) layout();
+  drawTargets();
+  for (const w of windows.values()) w.draw?.();
+}
+function show(view) {
+  form = view;
+  if (view === 'timeline') readHour();
+  $('world').scrollTop = 0;
+  draw();
+}
+draw();
+aim();
+follow();
+document.fonts?.ready.then(() => layout());
+// Only the clock on the cards and on held back requests: nothing is asked of the server.
 setInterval(() => {
-  const lapsed = Date.now() - S.fetchedAt;
-  for (const el of document.querySelectorAll('[data-since]')) {
-    const text = age(Number(el.dataset.since) + lapsed);
-    if (el.textContent !== text) el.textContent = text;
-  }
+  if (!board || document.hidden) return;
+  for (const a of board.agents) card(a);
+  if (needing().length !== needs.size) { drawHub(); trace(); }
+  for (const w of windows.values()) w.tick?.();
 }, 1000);
-
-render();
-api('/api/events').then((r) => {
-  S.events = r.events;
-}).catch(() => {}).finally(() => {
-  readFleet();
-  follow();
-});

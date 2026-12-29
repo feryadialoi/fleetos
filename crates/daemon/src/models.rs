@@ -23,14 +23,14 @@ pub struct Model {
 }
 
 /// The efforts a kind's CLI takes beside its model, as its own help lists them. opencode takes
-/// none: its variant is part of the model id (`provider/model#variant`).
+/// none: its variant is part of the model id (`provider/model#variant`). AgentOS has none.
 pub fn efforts(kind: AgentKind) -> &'static [&'static str] {
     match kind {
         AgentKind::Claude => &["low", "medium", "high", "xhigh", "max"],
         AgentKind::Codex => &["low", "medium", "high", "xhigh", "max"],
         AgentKind::Agy => &["none", "low", "medium", "high", "xhigh", "max"],
         AgentKind::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-        AgentKind::Opencode => &[],
+        AgentKind::Opencode | AgentKind::Agentos => &[],
     }
 }
 
@@ -42,6 +42,7 @@ pub fn list_args(kind: AgentKind) -> Option<&'static [&'static str]> {
         AgentKind::Codex => Some(&["debug", "models"]),
         AgentKind::Opencode => Some(&["models"]),
         AgentKind::Pi => Some(&["--list-models"]),
+        AgentKind::Agentos => Some(&["models", "list"]),
     }
 }
 
@@ -108,6 +109,19 @@ pub fn parse(kind: AgentKind, out: &str) -> Result<Vec<Model>, String> {
             .filter(|l| l.contains('/') && !l.contains(' '))
             .map(|id| own(kind, id, id))
             .collect()),
+        // `default model: provider/model`, then a heading per provider and its models, indented.
+        // A provider that lists none leaves the default as the only one known.
+        AgentKind::Agentos => {
+            let default = out.lines().find_map(|l| l.strip_prefix("default model: ")).filter(|m| *m != "(unset)");
+            let listed = out.lines().filter(|l| l.starts_with("  ")).map(str::trim).filter(|l| l.contains('/'));
+            let mut models: Vec<Model> = Vec::new();
+            for id in default.into_iter().chain(listed) {
+                if !models.iter().any(|m| m.id == id) {
+                    models.push(own(kind, id, id));
+                }
+            }
+            Ok(models)
+        }
         // A table: provider, model, context, max-out, thinking, images. A model without
         // thinking takes no effort.
         AgentKind::Pi => Ok(out
@@ -213,6 +227,14 @@ mod tests {
         assert_eq!(ids(&got), ["anthropic/claude-fable-5", "opencode-go/text-embedding-3-small"]);
         assert!(got[0].efforts.contains(&"high".to_owned()));
         assert!(got[1].efforts.is_empty(), "no thinking, no effort");
+
+        // spec: agentos.AC-002
+        let agentos = "default model: claude/haiku\n\nclaude (2 model(s)):\n  claude/opus\n  claude/haiku\n\n\
+                       zen: discovery unavailable: 404; reference models explicitly in specs like zen/<model-id>\n";
+        let got = parse(AgentKind::Agentos, agentos).expect("agentos");
+        assert_eq!(ids(&got), ["claude/haiku", "claude/opus"]);
+        let got = parse(AgentKind::Agentos, "default model: zen/glm\n\nzen: discovery unavailable\n");
+        assert_eq!(ids(&got.expect("agentos")), ["zen/glm"]);
 
         assert!(parse(AgentKind::Codex, "not json").is_err());
         assert_eq!(parse(AgentKind::Claude, "").expect("claude")[0].id, "opus");

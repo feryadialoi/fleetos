@@ -201,7 +201,7 @@ pub struct Form {
     models: Option<Value>,
 }
 
-const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi"];
+const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi", "agentos"];
 const TIERS: &[&str] = &["standard", "fast", "deep"];
 /// How often a schedule runs, as fleetosd reads plain words (`cron::to_cron`).
 const REPEATS: &[&str] = &[
@@ -329,6 +329,8 @@ impl Form {
                 ),
                 pick("kind", KINDS, "claude"),
                 pick("tier", TIERS, "fast"),
+                model_field(),
+                effort_field(),
                 typed("cwd", cwd, "where it runs", true),
                 typed(
                     "check",
@@ -357,11 +359,11 @@ impl Form {
             .filter(|v| !v.is_empty() && v != "default" && v != TIERS_OWN)
     }
 
-    /// For a new worker whose kind changed: that kind, whose models to ask fleetosd for. The
+    /// For a new worker or schedule whose kind changed: that kind, whose models to ask fleetosd for. The
     /// model and effort go back to the tier's, and opencode, which takes its variant in the
     /// model id, gets no effort field.
     pub fn wants_models(&mut self) -> Option<String> {
-        if self.send != Send::Spawn {
+        if !matches!(self.send, Send::Spawn | Send::AddSchedule) {
             return None;
         }
         let kind = self.fields.iter().find(|f| f.label == "kind")?.value.clone();
@@ -371,7 +373,7 @@ impl Form {
         self.models_for = Some(kind.clone());
         self.models = None;
         let effort_at = self.fields.iter().position(|f| f.label == "effort");
-        match (kind == "opencode", effort_at) {
+        match (matches!(kind.as_str(), "opencode" | "agentos"), effort_at) {
             (true, Some(i)) => {
                 self.fields.remove(i);
                 if self.at > i {
@@ -572,6 +574,7 @@ impl Form {
                 "schedule",
                 json!({ "as": "human", "op": "add", "name": v("name"), "cron": self.when(),
                         "why": v("why"), "kind": v("kind"), "tier": v("tier"),
+                        "model": v("model"), "effort": v("effort"),
                         "prompt": if command { None } else { v("prompt") },
                         "run": if command { v("run") } else { None },
                         "on_fail": if command { v("on_fail") } else { None },
@@ -927,6 +930,18 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: web-console.AC-018
+    #[test]
+    fn a_schedule_takes_a_model_and_an_effort() {
+        let mut f = Form::schedule("/srv/app");
+        assert_eq!(f.wants_models().as_deref(), Some("claude"));
+        f.fill_models("claude", Ok(json!({ "models": [{ "id": "opus" }], "efforts": ["max"] })));
+        f.set("model", "opus").expect("model");
+        f.set("effort", "max").expect("effort");
+        let (method, params) = f.call();
+        assert_eq!((method, &params["model"], &params["effort"]), ("schedule", &json!("opus"), &json!("max")));
+    }
 
     #[test]
     fn reads_typing_and_browsing_keys() {

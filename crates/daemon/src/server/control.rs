@@ -605,7 +605,7 @@ pub(super) struct TasksParams {
 
 #[derive(Deserialize)]
 pub(super) struct ResultParams {
-    task: Uuid,
+    pub(super) task: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -1550,9 +1550,12 @@ impl Daemon {
         };
         let effort = p.effort.filter(|e| !e.trim().is_empty());
         if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
+            let instead = match p.kind {
+                AgentKind::Opencode => "; put the variant in the model id (provider/model#variant)",
+                _ => "",
+            };
             return Err(RpcError::invalid_params(format!(
-                "effort: {} takes no effort of its own; put the variant in the model id \
-                 (provider/model#variant)",
+                "effort: {} takes no effort of its own{instead}",
                 p.kind
             )));
         }
@@ -1568,7 +1571,8 @@ impl Daemon {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
         let kind = p.kind;
-        if unmapped && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
+        // AgentOS runs one model of the person's choice, named in its configuration.
+        if unmapped && kind != AgentKind::Agentos && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
             return Err(RpcError::app(
                 "no_model_for_tier",
                 format!(
@@ -4278,6 +4282,7 @@ pub(super) mod tests {
             clock: Box::new(OffsetDateTime::now_utc),
             schedules: schedule::SchedState::default(),
             scripts: super::script::ScriptState::default(),
+            page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
         })
     }
 

@@ -30,6 +30,9 @@ use super::{Daemon, MAX_WAIT_S, RpcResult, ServeError, params, store_err, to_val
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 
+/// How long a host just dialed has to answer.
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+
 pub(super) struct MeshState {
     net: Mesh,
     trust: Trust,
@@ -72,7 +75,7 @@ impl MeshState {
         self.net.close().await;
     }
 
-    fn connection(&self, label: &str) -> Option<Connection> {
+    pub(super) fn connection(&self, label: &str) -> Option<Connection> {
         lock(&self.conns)
             .get(label)
             .filter(|c| c.close_reason().is_none())
@@ -103,6 +106,8 @@ struct PairParams {
     /// Let this host control the workers on this machine. Left out, it is cleared.
     #[serde(default)]
     control: bool,
+    /// Made by `fleetos login`, see `Host::link`.
+    link: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -206,7 +211,7 @@ pub(super) fn supervised_from(supervisor: &str, host: &str) -> bool {
     supervisor.split_once('@').is_some_and(|(_, h)| h == host)
 }
 
-fn refusal(e: &RpcError) -> Value {
+pub(super) fn refusal(e: &RpcError) -> Value {
     json!({ "ok": false, "reason": e.reason().unwrap_or("error"), "message": e.message })
 }
 
@@ -243,15 +248,26 @@ impl Daemon {
     /// Use `conn` for `label`: answer its requests and send it what is waiting.
     fn attach(self: &Arc<Self>, label: String, conn: Connection) {
         lock(&self.mesh.conns).insert(label.clone(), conn.clone());
+        self.host_event(&label, "computer_online");
         let d = self.clone();
         let from = label.clone();
         let served = conn.clone();
-        tokio::spawn(fleetos_mesh::serve(conn.clone(), move |req| {
-            let d = d.clone();
-            let from = from.clone();
-            let conn = served.clone();
-            async move { d.on_request(&from, &conn, req).await }
-        }));
+        let (d2, from2, served2) = (d.clone(), from.clone(), served.clone());
+        tokio::spawn(fleetos_mesh::serve(
+            conn.clone(),
+            move |req| {
+                let d = d.clone();
+                let from = from.clone();
+                let conn = served.clone();
+                async move { d.on_request(&from, &conn, req).await }
+            },
+            move |req, stream| {
+                let d = d2.clone();
+                let from = from2.clone();
+                let conn = served2.clone();
+                async move { d.on_terminal(&from, &conn, req, stream).await }
+            },
+        ));
         let d = self.clone();
         tokio::spawn(async move {
             d.flush(&label).await;
@@ -263,7 +279,12 @@ impl Daemon {
             {
                 conns.remove(&label);
             }
+            // A new connection may be in its place already.
+            let gone = !conns.contains_key(&label);
             drop(conns);
+            if gone {
+                d.host_event(&label, "computer_offline");
+            }
             eprintln!("fleetosd: mesh host {label} disconnected: {reason}");
         });
     }
@@ -292,13 +313,27 @@ impl Daemon {
                     conn.closed().await;
                     continue;
                 }
-                let dial = async {
-                    match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
+                let connect = async {
+                    // IPv4 first: a listener on 0.0.0.0 is not there at the name's IPv6 address,
+                    // and one on [::] is at both.
+                    let found = tokio::net::lookup_host(addr).await;
+                    match found.map(|a| a.min_by_key(std::net::SocketAddr::is_ipv6)) {
                         Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
                         Ok(None) => {
                             Err(fleetos_mesh::MeshError(format!("{addr} resolves to nothing")))
                         }
                         Err(e) => Err(e.into()),
+                    }
+                };
+                // The other side refuses our certificate only after the connection seems made: one
+                // that answers has taken it. Any answer does, also to an op it does not know.
+                let dial = async {
+                    let conn = connect.await?;
+                    let hello = json!({ "op": "hello" });
+                    match tokio::time::timeout(HELLO_WITHIN, fleetos_mesh::request(&conn, &hello)).await {
+                        Ok(Ok(_)) => Ok(conn),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(fleetos_mesh::MeshError("no answer".into())),
                     }
                 };
                 // An attempt at a port nothing is on takes a minute to time out.
@@ -481,6 +516,23 @@ impl Daemon {
                     refusal(&e)
                 }
             },
+            Some("owner") => match self.on_owner(from, conn, req).await {
+                Ok(v) => json!({ "ok": true, "result": v }),
+                Err(e) => refusal(&e),
+            },
+            // It logged out: forget it here too. Only a computer that joined can.
+            Some("leave") => {
+                let host = self.store().host(from).ok().flatten();
+                if !self.proven(from, conn)
+                    || host.and_then(|h| h.link).as_deref() != Some(super::owner::COMPUTER)
+                {
+                    return json!({ "ok": false, "reason": "unknown_host", "message": "not joined" });
+                }
+                match self.forget_host(from, false) {
+                    Ok(_) => json!({ "ok": true }),
+                    Err(e) => refusal(&e),
+                }
+            }
             Some("deliver") => match serde_json::from_value::<Envelope>(req["envelope"].clone()) {
                 Ok(env) => match self.receive(from, env) {
                     Ok(v) => v,
@@ -526,6 +578,11 @@ impl Daemon {
         }
     }
 
+    /// Whether `conn` was made with the certificate paired as `from`.
+    pub(super) fn proven(&self, from: &str, conn: &Connection) -> bool {
+        self.mesh.net.label_of(conn).is_some_and(|l| l == from)
+    }
+
     /// A control call from the paired host `from`, allowed only if it was paired with
     /// `--control`. It runs as a local call would, for the caller `<endpoint>@<from>`: the host
     /// is the one the connection proved, never one the params claim. That host sees only the
@@ -538,7 +595,14 @@ impl Daemon {
     ) -> RpcResult {
         // Checked on every call: the label's right must not reach a connection made with a
         // certificate the label no longer has.
-        let proven = self.mesh.net.label_of(conn).is_some_and(|l| l == from);
+        if self.page.standalone() {
+            return Err(RpcError::app(
+                "control_not_allowed",
+                "control_not_allowed: this computer is standalone, so no other one controls it \
+                 (`fleetos standalone --off` there allows it again)",
+            ));
+        }
+        let proven = self.proven(from, conn);
         let host = self.store().host(from).map_err(store_err)?;
         if !proven || !host.is_some_and(|h| h.control) {
             return Err(RpcError::app(
@@ -695,7 +759,7 @@ impl Daemon {
     }
 
     /// Send `host` one request now and return its answer; a refusal becomes an error.
-    async fn ask_host(&self, host: &str, req: &Value, timeout: Duration) -> RpcResult {
+    pub(super) async fn ask_host(&self, host: &str, req: &Value, timeout: Duration) -> RpcResult {
         let conn = self
             .mesh
             .connection(host)
@@ -793,6 +857,12 @@ impl Daemon {
                 OffsetDateTime::now_utc(),
             )
             .map_err(|e| RpcError::app("pair_failed", e.to_string()))?;
+        if let Some(link) = &p.link {
+            if ![super::owner::OWNER, super::owner::COMPUTER].contains(&link.as_str()) {
+                return Err(RpcError::invalid_params("link is owner or computer"));
+            }
+            self.store().link_host(&p.label, link).map_err(store_err)?;
+        }
         {
             let mut t = self.mesh.trust.write().unwrap_or_else(|p| p.into_inner());
             t.retain(|_, l| *l != p.label);
@@ -817,13 +887,27 @@ impl Daemon {
 
     pub(super) fn unpair(&self, p: Value) -> RpcResult {
         let p: LabelParams = params(p)?;
-        let removed = self.store().unpair_host(&p.label).map_err(store_err)?;
+        self.forget_host(&p.label, true)
+    }
+
+    fn host_event(self: &Arc<Self>, label: &str, kind: &str) {
+        if let Err(e) = self.store().host_seen(label, OffsetDateTime::now_utc()) {
+            eprintln!("fleetosd: could not keep when {label} was seen: {e}");
+        }
+        self.event(None, label, kind, json!({}));
+    }
+
+    /// Unpair `label`; with `close`, end its connection now rather than when it does.
+    fn forget_host(&self, label: &str, close: bool) -> RpcResult {
+        let removed = self.store().unpair_host(label).map_err(store_err)?;
         self.mesh
             .trust
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|_, l| *l != p.label);
-        if let Some(c) = lock(&self.mesh.conns).remove(&p.label) {
+            .retain(|_, l| l != label);
+        if close
+            && let Some(c) = lock(&self.mesh.conns).remove(label)
+        {
             c.close(0u32.into(), b"unpaired");
         }
         Ok(json!({ "unpaired": removed }))
@@ -838,7 +922,7 @@ impl Daemon {
                 let queued = self.store().outbox(&h.label).map(|q| q.len()).unwrap_or(0);
                 json!({
                     "label": h.label, "fingerprint": h.fingerprint, "addr": h.addr,
-                    "control": h.control,
+                    "control": h.control, "link": h.link, "seen_at": h.seen_at,
                     "paired_at": h.paired_at.unix_timestamp(), "connected": connected, "queued": queued,
                 })
             })
@@ -851,6 +935,8 @@ impl Daemon {
         Ok(json!({
             "fingerprint": self.mesh.net.fingerprint(),
             "listen": listen,
+            // It starts to listen when the first host is paired.
+            "listens": self.mesh.listen.is_some(),
             "hosts": list,
         }))
     }

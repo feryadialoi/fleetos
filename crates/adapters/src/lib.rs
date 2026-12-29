@@ -5,7 +5,8 @@
 //! daemon owns process spawning, timeouts and concurrency.
 //!
 //! Every flag here was checked against the CLI's `--help` on 2026-11-27 and every output shape
-//! against a real run (fixtures in `tests/fixtures`): claude 2.x, codex-cli 0.172.0, agy, opencode, pi.
+//! against a real run (fixtures in `tests/fixtures`): claude 2.x, codex-cli 0.172.0, agy, opencode, pi,
+//! agentos 0.1.43.
 
 use std::path::Path;
 
@@ -222,6 +223,18 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             }
             args.push(s(req.prompt));
         }
+        // Its tools ask, and nobody is there to answer in a woken turn, so what is not allowed by
+        // its own configuration does not run.
+        AgentKind::Agentos => {
+            args.extend([s("run"), s("--output-format"), s("json")]);
+            if let Some(m) = req.model {
+                args.extend([s("--model"), s(m)]);
+            }
+            if let Some(id) = req.resume {
+                args.extend([s("--session"), s(id)]);
+            }
+            args.extend([s("--"), s(req.prompt)]);
+        }
         AgentKind::Pi => {
             args.extend([s("-p"), s("--mode"), s("json")]);
             if let Some(m) = req.model {
@@ -327,6 +340,20 @@ pub fn parse(kind: AgentKind, stdout: &str) -> Result<Outcome, String> {
             Ok(Outcome {
                 text: nonempty(str_at(&v, "/response").unwrap_or("").to_owned(), "agy")?,
                 session: str_at(&v, "/conversation_id").map(str::to_owned),
+            })
+        }
+        // One event per line; the last is the result.
+        AgentKind::Agentos => {
+            let v = json_lines(stdout)
+                .filter(|v| str_at(v, "/type") == Some("result"))
+                .last()
+                .ok_or("agentos: no result in output")?;
+            if let Some(e) = str_at(&v, "/error") {
+                return Err(format!("agentos: {e}"));
+            }
+            Ok(Outcome {
+                text: nonempty(str_at(&v, "/text").unwrap_or("").to_owned(), "agentos")?,
+                session: str_at(&v, "/session_id").map(str::to_owned),
             })
         }
         AgentKind::Opencode => {
@@ -465,6 +492,19 @@ pub fn usage(kind: AgentKind, stdout: &str) -> Option<Usage> {
                 model: None,
             });
         }
+        // `input_tokens` counts what came from the cache too.
+        AgentKind::Agentos => {
+            let v = json_lines(stdout).filter(|v| str_at(v, "/type") == Some("result")).last()?;
+            let u = v.get("usage")?;
+            let cached = count(u, "/cached_input_tokens");
+            add(Usage {
+                input_tokens: count(u, "/input_tokens").saturating_sub(cached),
+                output_tokens: count(u, "/output_tokens"),
+                cached_tokens: cached,
+                cost_usd: None,
+                model: None,
+            });
+        }
         // One `step_finish` per model call, reasoning apart from output.
         AgentKind::Opencode => {
             for ev in json_lines(stdout) {
@@ -526,6 +566,7 @@ mod tests {
         std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
     }
 
+    // spec: agentos.AC-005
     #[test]
     fn parses_real_output_of_every_kind() {
         for kind in AgentKind::ALL {
@@ -553,6 +594,7 @@ mod tests {
             (AgentKind::Codex, u(5_526, 5, 10_752, None, None)),
             (AgentKind::Agy, u(12_334, 24, 0, None, None)),
             (AgentKind::Opencode, u(4, 4, 14_920, Some(0.0), None)),
+            (AgentKind::Agentos, u(659, 4, 7558, None, None)),
             (
                 AgentKind::Pi,
                 u(
@@ -599,6 +641,13 @@ mod tests {
         )
         .expect_err("claude error");
         assert_eq!(e, "claude: boom");
+        // spec: agentos.AC-005
+        let e = parse(
+            AgentKind::Agentos,
+            r#"{"type":"result","error":"no model is set","error_kind":"run","usage":{"input_tokens":0,"output_tokens":0}}"#,
+        )
+        .expect_err("agentos error");
+        assert_eq!(e, "agentos: no model is set");
         let e = parse(AgentKind::Agy, r#"{"status":"ERROR","response":"nope"}"#).expect_err("agy");
         assert!(e.contains("ERROR"), "{e}");
         assert!(

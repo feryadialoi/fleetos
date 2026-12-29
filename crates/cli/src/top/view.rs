@@ -157,7 +157,7 @@ pub struct WorkerRow {
     pub schedule: bool,
 }
 
-fn text(v: &Value, key: &str) -> String {
+pub(crate) fn text(v: &Value, key: &str) -> String {
     match &v[key] {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
@@ -228,7 +228,7 @@ fn gist(tool: &str, detail: &str) -> String {
     format!("{tool} {what}").trim().to_owned()
 }
 
-fn first_line(s: &str) -> String {
+pub(crate) fn first_line(s: &str) -> String {
     s.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())

@@ -88,8 +88,8 @@ pub(super) fn plan(
                 .collect();
             return Ok((plan, missing));
         }
-        // `agy acp` has no way to leave a configured server out for one run.
-        AgentKind::Agy => return Ok((plan, Vec::new())),
+        // `agy acp` and `agentos acp` have no way to leave a configured server out for one run.
+        AgentKind::Agy | AgentKind::Agentos => return Ok((plan, Vec::new())),
     };
     if kind != AgentKind::Claude {
         plan.off = found
