@@ -21,6 +21,12 @@ to it, read it or give it a follow-up task, before it exits.
     the worker list is read just after, then the worker is still up; and once the task ends and
     another keep passes idle, it has exited.
 
+- R-004: A run that ended is never shown as running again.
+  Why: an agent that ended at once was recorded as done before its run was marked running, so the run
+  looked stuck.
+  - AC-005: Given a run whose work ended before its start was recorded, when the start is recorded, then
+    the run keeps how it ended, and its worker and task.
+
 ## Assumptions
 
 - AS-001: A kept worker counts as a live worker, so fleetosd does not idle-exit while one is up.

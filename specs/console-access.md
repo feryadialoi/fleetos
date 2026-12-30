@@ -75,6 +75,9 @@ stateDiagram-v2
   pin each other's certificate. No fingerprint is copied by hand.
   - AC-009: Given an approved code, when it is used twice, after 2 minutes, or with another secret,
     then no computer is joined.
+  - AC-014: Given `fleetos login` run inside an agent's session, when it starts, then it says to use a
+    terminal of one's own and asks nothing of the server.
+    Why: the last step is only the person's, and it was refused after they had pressed Allow.
 - R-010: A joined computer dials out. It opens no port.
 - R-011: The signed-in owner may see and act on all work of a joined computer, as `human` does there.
   Another paired host keeps today's limits (DESIGN.md 9.6).
