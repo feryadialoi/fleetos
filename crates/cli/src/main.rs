@@ -678,7 +678,7 @@ fn main() -> ExitCode {
     };
     match cmd {
         Cmd::Kinds => {
-            for k in AgentKind::ALL {
+            for k in AgentKind::all() {
                 println!("{k}");
             }
             ExitCode::SUCCESS

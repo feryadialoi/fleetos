@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fleetos_daemon::{Client, Subject, subject};
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -61,14 +62,12 @@ const MODEL_WIDTH: usize = 18;
 
 /// Each agent kind's mark and color (256-color palette), so a busy feed reads at a glance.
 pub(crate) fn agent(worker: &str) -> (&'static str, Color) {
-    match worker.split('.').next().unwrap_or("") {
-        "claude" => ("✻", Color::Kind(209)),
-        "codex" => ("◆", Color::Kind(114)),
-        "agy" => ("▲", Color::Kind(75)),
-        "opencode" => ("◇", Color::Kind(141)),
-        "pi" => ("π", Color::Kind(220)),
-        "agentos" => ("■", Color::Kind(63)),
-        _ => ("•", Color::Plain),
+    match worker.split('.').next().unwrap_or("").parse::<AgentKind>() {
+        Ok(kind) => {
+            let agent = kind.agent();
+            (&agent.mark, agent.color.map_or(Color::Plain, Color::Kind))
+        }
+        Err(_) => ("•", Color::Plain),
     }
 }
 
@@ -171,16 +170,17 @@ pub async fn run(
 /// The card a terminal sees above a followed feed: what is shown, and each kind's mark.
 fn header(style: &Style) -> String {
     let title = " FleetOS events · following ";
-    let marks: Vec<String> = ["claude", "codex", "agy", "opencode", "pi", "agentos"]
+    let kinds = AgentKind::all();
+    let marks: Vec<String> = kinds
         .iter()
         .map(|kind| {
-            let (mark, color) = agent(kind);
+            let (mark, color) = agent(kind.as_str());
             format!("{} {kind}", color.paint(mark, true))
         })
         .collect();
     let legend = marks.join("  ");
     // Each mark is one column wide, so the legend is as wide as its plain text.
-    let legend_width = "✻ claude  ◆ codex  ▲ agy  ◇ opencode  π pi  ■ agentos".chars().count();
+    let legend_width = kinds.iter().map(|k| k.as_str().len() + 2).sum::<usize>() + 2 * (kinds.len() - 1);
     let width = style.width.unwrap_or(80).min(80);
     let dim = |t: &str| Color::Dim.paint(t, true);
     if width < legend_width + 4 {

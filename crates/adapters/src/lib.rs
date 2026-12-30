@@ -11,6 +11,7 @@
 use std::path::Path;
 
 use fleetos_proto::AgentKind;
+use fleetos_proto::agent::Tools;
 use serde_json::{Value, json};
 
 /// Attach the fleetos MCP server to the woken turn, so it can ask other agents mid-turn.
@@ -83,16 +84,13 @@ impl Usage {
 /// agy and pi read MCP servers only from their user config (`agy mcp add`, `pi mcp add`); see
 /// [`mcp_from_user_config`].
 pub fn supports_mcp_attach(kind: AgentKind) -> bool {
-    matches!(
-        kind,
-        AgentKind::Claude | AgentKind::Codex | AgentKind::Opencode
-    )
+    kind.agent().tools == Tools::Session
 }
 
 /// Kinds whose fleetos tools come from the user's own MCP config. For these, `McpAttach` only
 /// switches on what that config needs: pi's MCP extension, which pi settings may disable.
 pub fn mcp_from_user_config(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Agy | AgentKind::Pi)
+    kind.agent().tools == Tools::Own
 }
 
 /// Whether a fresh session can be given an id up front.
@@ -255,6 +253,8 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             }
             args.push(s(req.prompt));
         }
+        // An agent without a command for one turn is woken through its driver instead.
+        _ => args.push(s(req.prompt)),
     }
     Invocation { program, args, env }
 }
@@ -427,7 +427,7 @@ pub fn parse(kind: AgentKind, stdout: &str) -> Result<Outcome, String> {
                 text: nonempty(text, "pi")?,
                 session,
             })
-        }
+        }        _ => Err(format!("{kind}: it has no command for one turn")),
     }
 }
 
@@ -551,6 +551,7 @@ pub fn usage(kind: AgentKind, stdout: &str) -> Option<Usage> {
                 });
             }
         }
+        _ => {}
     }
     sum
 }

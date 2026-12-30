@@ -1537,7 +1537,7 @@ impl Daemon {
             )));
         }
         let named = p.name.as_deref().map(name_part).transpose()?;
-        if p.interactive == Some(true) && !matches!(p.kind, AgentKind::Claude | AgentKind::Agy) {
+        if p.interactive == Some(true) && !p.kind.agent().terminal {
             return Err(RpcError::invalid_params(format!(
                 "interactive: only claude and agy run their real TUI as a worker, not {}",
                 p.kind
@@ -1555,10 +1555,8 @@ impl Daemon {
         };
         let effort = p.effort.filter(|e| !e.trim().is_empty());
         if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
-            let instead = match p.kind {
-                AgentKind::Opencode => "; put the variant in the model id (provider/model#variant)",
-                _ => "",
-            };
+            let form = p.kind.agent().variant_id.as_deref();
+            let instead = form.map(|f| format!("; put the variant in the model id ({f})")).unwrap_or_default();
             return Err(RpcError::invalid_params(format!(
                 "effort: {} takes no effort of its own{instead}",
                 p.kind
@@ -1576,8 +1574,8 @@ impl Daemon {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
         let kind = p.kind;
-        // AgentOS runs one model of the person's choice, named in its configuration.
-        if unmapped && kind != AgentKind::Agentos && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
+        // One with a model of the person's choice, named in its own configuration, needs none.
+        if unmapped && !kind.agent().own_model && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
             return Err(RpcError::app(
                 "no_model_for_tier",
                 format!(
@@ -2024,7 +2022,7 @@ impl Daemon {
                 ],
             }),
         };
-        let in_terminal = matches!(row.kind, AgentKind::Claude | AgentKind::Agy)
+        let in_terminal = row.kind.agent().terminal
             && row
                 .terminal
                 .unwrap_or_else(|| self.cfg.workers.terminal.contains(&row.kind));

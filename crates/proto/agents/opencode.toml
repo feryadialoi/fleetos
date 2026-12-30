@@ -1,0 +1,22 @@
+name = "OpenCode"
+run = "opencode"
+driver = "acp"
+mark = "◇"
+color = 141
+models = ["models"]
+tools = "session"
+variant_id = "provider/model#variant"
+
+# Seen on 2026-11-27: it announces a shell call before its command is whole, and cancels the turn
+# after a denied request. It has no `session/set_model`.
+[acp]
+args = ["acp"]
+
+# It runs every tool unasked unless its config says "ask" (seen with 2.4.3), so outside bypass it is
+# told to ask for commands and edits, which then reach the policy like any other agent's requests.
+[acp.config]
+env = "OPENCODE_CONFIG_CONTENT"
+ask = { permission = { bash = "ask", edit = "ask" } }
+# It takes only a whole entry, which replaces the real one, so a stand-in that is switched off:
+# nothing of the real one is copied.
+server_off = { type = "local", command = ["true"], enabled = false }

@@ -1,0 +1,16 @@
+name = "AgentOS"
+run = "agentos"
+driver = "acp"
+mark = "■"
+color = 63
+models = ["models", "list"]
+# One model of the person's choice, named in its own configuration.
+own_model = true
+
+# Checked on 2026-12-29 with 0.1.43. It always asks before changes and commands.
+[acp]
+args = ["acp"]
+# Its titles hold text the model wrote; the name of the tool is beside them.
+tool_names = true
+# It has no flag for bypass, so its requests are allowed here then.
+bypass_here = true

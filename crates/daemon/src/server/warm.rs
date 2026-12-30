@@ -42,7 +42,7 @@ use crate::config::TierModel;
 /// - pi: `pi --mode rpc` gets no endpoint name or hops for its fleetos server (the headless turn
 ///   passes them in the process env), so `answered_by_wake` and the hop limit would not hold.
 pub(super) fn warm_kind(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Claude | AgentKind::Agy)
+    kind.agent().warm
 }
 
 /// Cancel the running turn and wait (10 s at most) for it to end. Returns whether it ended, so

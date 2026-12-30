@@ -414,22 +414,11 @@ pub struct Config {
     pub defaults: Defaults,
 }
 
-/// The tier mappings FleetOS ships: Claude and agy model ids are known.
-/// Other kinds have none unless config.toml maps the tier.
+/// The tiers an agent's own definition names; one without them has none unless config.toml maps
+/// the tier.
 fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
-    let m = |model: &str, effort: Option<&str>| TierModel {
-        model: Some(model.to_owned()),
-        effort: effort.map(str::to_owned),
-    };
-    match (kind, tier) {
-        (AgentKind::Claude, Tier::Deep) => m("claude-opus-5-5", Some("high")),
-        (AgentKind::Claude, Tier::Standard) => m("claude-sonnet-5-5", None),
-        (AgentKind::Claude, Tier::Fast) => m("claude-haiku-5-5", Some("low")),
-        (AgentKind::Agy, Tier::Fast) => m("gemini-4-hydrogen-low", None),
-        (AgentKind::Agy, Tier::Standard) => m("gemini-4-carbon-medium", None),
-        (AgentKind::Agy, Tier::Deep) => m("gemini-4-neon-high", None),
-        _ => TierModel::default(),
-    }
+    let own = kind.agent().tiers.get(&tier).cloned().unwrap_or_default();
+    TierModel { model: own.model, effort: own.effort }
 }
 
 impl Config {
@@ -461,7 +450,7 @@ impl Config {
         self.programs
             .get(&kind)
             .cloned()
-            .unwrap_or_else(|| kind.as_str().to_owned())
+            .unwrap_or_else(|| kind.agent().run.clone())
     }
 }
 

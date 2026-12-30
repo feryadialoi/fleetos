@@ -1,0 +1,10 @@
+name = "Codex"
+run = "codex"
+driver = "codex"
+provider = "OpenAI"
+mark = "◆"
+color = 114
+efforts = ["low", "medium", "high", "xhigh", "max"]
+models = ["debug", "models"]
+tools = "session"
+steers = true

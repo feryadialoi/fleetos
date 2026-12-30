@@ -524,7 +524,7 @@ fn tools() -> Value {
     let flag = |d: &str| json!({ "type": "boolean", "description": d });
     let text = |d: &str| json!({ "type": "string", "description": d });
     let refs = |d: &str| json!({ "type": "array", "maxItems": 10, "items": { "type": "object" }, "description": d });
-    let kind = || json!({ "type": "string", "enum": ["claude", "codex", "agy", "opencode", "pi", "agentos"] });
+    let kind = || json!({ "type": "string", "enum": fleetos_proto::AgentKind::all() });
     let tier = |d: &str| json!({ "type": "string", "enum": ["deep", "standard", "fast"], "description": d });
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         let mut schema = json!({ "type": "object", "properties": properties });

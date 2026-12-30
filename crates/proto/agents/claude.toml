@@ -1,0 +1,20 @@
+name = "Claude"
+run = "claude"
+driver = "claude"
+provider = "Anthropic"
+mark = "✻"
+color = 209
+efforts = ["low", "medium", "high", "xhigh", "max"]
+tools = "session"
+terminal = true
+warm = true
+streams = false
+
+[tiers.deep]
+model = "claude-opus-5-5"
+effort = "high"
+[tiers.standard]
+model = "claude-sonnet-5-5"
+[tiers.fast]
+model = "claude-haiku-5-5"
+effort = "low"

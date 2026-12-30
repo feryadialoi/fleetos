@@ -24,33 +24,20 @@ pub struct Model {
 
 /// The efforts a kind's CLI takes beside its model, as its own help lists them. opencode takes
 /// none: its variant is part of the model id (`provider/model#variant`). AgentOS has none.
-pub fn efforts(kind: AgentKind) -> &'static [&'static str] {
-    match kind {
-        AgentKind::Claude => &["low", "medium", "high", "xhigh", "max"],
-        AgentKind::Codex => &["low", "medium", "high", "xhigh", "max"],
-        AgentKind::Agy => &["none", "low", "medium", "high", "xhigh", "max"],
-        AgentKind::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-        AgentKind::Opencode | AgentKind::Agentos => &[],
-    }
+pub fn efforts(kind: AgentKind) -> &'static [String] {
+    &kind.agent().efforts
 }
 
 /// The arguments that make `kind`'s CLI print its models; None when it has no such command.
-pub fn list_args(kind: AgentKind) -> Option<&'static [&'static str]> {
-    match kind {
-        AgentKind::Claude => None,
-        AgentKind::Agy => Some(&["models"]),
-        AgentKind::Codex => Some(&["debug", "models"]),
-        AgentKind::Opencode => Some(&["models"]),
-        AgentKind::Pi => Some(&["--list-models"]),
-        AgentKind::Agentos => Some(&["models", "list"]),
-    }
+pub fn list_args(kind: AgentKind) -> Option<&'static [String]> {
+    kind.agent().models.as_deref()
 }
 
 fn own(kind: AgentKind, id: &str, name: &str) -> Model {
     Model {
         id: id.to_owned(),
         name: name.to_owned(),
-        efforts: efforts(kind).iter().map(|e| (*e).to_owned()).collect(),
+        efforts: efforts(kind).to_vec(),
     }
 }
 
@@ -137,7 +124,8 @@ pub fn parse(kind: AgentKind, out: &str) -> Result<Vec<Model>, String> {
                 }
                 Some(m)
             })
-            .collect()),
+            .collect()),        // No list of a form known here: one id per line is the simplest there is.
+        _ => Ok(out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(|id| own(kind, id, id)).collect()),
     }
 }
 

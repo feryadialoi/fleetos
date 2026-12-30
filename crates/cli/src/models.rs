@@ -26,12 +26,11 @@ pub fn lines(v: &Value) -> Vec<String> {
     let efforts: Vec<&str> = v["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     out.push(format!(
         "  effort  {}",
-        if kind == "agentos" {
-            "none".to_owned()
-        } else if efforts.is_empty() {
-            "none: the variant is part of the model id (provider/model#variant)".to_owned()
-        } else {
+        if !efforts.is_empty() {
             efforts.join(" ")
+        } else {
+            let form = kind.parse::<AgentKind>().ok().and_then(|k| k.agent().variant_id.as_deref());
+            form.map_or_else(|| "none".to_owned(), |f| format!("none: the variant is part of the model id ({f})"))
         }
     ));
     let models: Vec<&Value> = v["models"].as_array().into_iter().flatten().collect();
@@ -56,7 +55,7 @@ pub fn lines(v: &Value) -> Vec<String> {
 }
 
 pub async fn run(client: Client, kind: Option<AgentKind>, json_out: bool) -> ExitCode {
-    let kinds = kind.map_or_else(|| AgentKind::ALL.to_vec(), |k| vec![k]);
+    let kinds = kind.map_or_else(AgentKind::all, |k| vec![k]);
     // Asked all at once: `agy models` alone takes seconds, as it fetches its list.
     let asks: Vec<_> = kinds
         .into_iter()

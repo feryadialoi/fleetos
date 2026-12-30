@@ -1,20 +1,17 @@
-//! ACP (Agent Client Protocol) client for `agy acp`, `opencode acp` and `agentos acp`.
+//! ACP (Agent Client Protocol) client, for every agent that speaks it. Where agents differ is in
+//! their definitions (`fleetos_proto::agent::Acp`), with what was seen of each; none is named here.
 //!
-//! Checked against both on 2026-11-27: `initialize`, `session/new` (with `mcpServers`),
-//! `session/prompt` returning `stopReason`, `session/update` notifications, the
-//! `session/request_permission` request, and the `session/cancel` notification.
-//! Model: agy takes `session/set_model`; opencode has no such method and takes
-//! `session/set_config_option` with `configId: "model"`.
-//! Checked on 2026-11-29: agy names the running model in `models.currentModelId` of
-//! `session/new` and `session/load`, and answers `session/set_model` with `{}`. opencode has no
-//! `models` there; it and its `session/set_config_option` answer carry `configOptions`.
-//! Checked on 2026-12-29 with agentos 0.1.43: as opencode, with `configOptions` everywhere. It
-//! always asks before changes and commands and has no flag for bypass, so its requests are
-//! answered here then.
+//! Used: `initialize`, `session/new` and `session/load` (with `mcpServers`), `session/prompt`
+//! returning `stopReason`, `session/update` notifications, the `session/request_permission`
+//! request, and the `session/cancel` notification.
+//! A model is set by `session/set_model`, where the session names the running one in
+//! `models.currentModelId`, or by `session/set_config_option` with `configId: "model"`, where the
+//! session and the answer carry `configOptions`.
 
 use std::collections::{HashMap, VecDeque};
 
 use fleetos_proto::AgentKind;
+use fleetos_proto::agent::{self, SetModel};
 use serde_json::{Value, json};
 
 use crate::{
@@ -32,12 +29,14 @@ enum Pending {
 
 pub struct Acp {
     kind: AgentKind,
+    /// How this agent speaks the protocol.
+    how: &'static agent::Acp,
     bypass: bool,
     cwd: String,
     model: Option<String>,
     /// The model the agent says it runs.
     running: Option<String>,
-    /// The model ids the session offers (agy's `models.availableModels`), when it lists them.
+    /// The model ids the session offers (`models.availableModels`), when it lists them.
     offered: Option<Vec<String>>,
     resume: Option<String>,
     can_load: bool,
@@ -69,6 +68,7 @@ impl Acp {
     pub fn new(spec: &Spec) -> Self {
         Acp {
             kind: spec.kind,
+            how: &spec.kind.agent().acp,
             bypass: spec.bypass,
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
@@ -96,11 +96,11 @@ impl Acp {
 
     /// Whether the model is one of the session's options rather than set by `session/set_model`.
     fn by_option(&self) -> bool {
-        matches!(self.kind, AgentKind::Opencode | AgentKind::Agentos)
+        self.how.set_model == SetModel::Option
     }
 
-    /// A `tool_call`. opencode announces a call `pending` before its input is whole (a shell
-    /// call with only `{"cwd": ...}`) and sends the command in a later `tool_call_update`, so
+    /// A `tool_call`. An agent may announce a call `pending` before its input is whole (a shell
+    /// call with only `{"cwd": ...}`) and send the command in a later `tool_call_update`, so
     /// such a call waits for that update.
     fn tool_call(&mut self, u: &Value, out: &mut Out) {
         self.flush_said(out);
@@ -332,8 +332,8 @@ impl Acp {
                     Some(e) => out.event(Event::Note {
                         text: format!("model not set, using the default: {e}"),
                     }),
-                    // agy answers `{}` even for a model it does not have and keeps running its
-                    // default, so an empty answer means the model asked for runs only when the
+                    // An agent may answer `{}` even for a model it does not have and keep running
+                    // its default, so an empty answer means the model asked for runs only when the
                     // session offered it.
                     None => match (&self.model, &self.offered) {
                         (Some(m), Some(offered)) if !offered.contains(m) => {
@@ -366,7 +366,7 @@ impl Acp {
                 };
                 let usage = self.turn_usage(msg);
                 self.flush_calls(out);
-                // After a denial agy ends the turn at once with no text, and opencode cancels the
+                // After a denial some agents end the turn at once with no text and some cancel the
                 // turn, so the task would end with no report. Once per task the worker is told
                 // what was denied and asked to go on without it.
                 let stopped_by_denial = (outcome == Outcome::Done && text.trim().is_empty())
@@ -406,9 +406,9 @@ fn answer(options: &[Value], allow: bool) -> Value {
     }
 }
 
-/// The name the policy knows an AgentOS tool by. Its titles hold text the model wrote, so they
-/// decide nothing. A tool of an MCP server is `server.tool` there.
-fn agentos_tool(name: &str) -> String {
+/// The name the policy knows a tool by, from an agent that names it. A tool of an MCP server is
+/// `server.tool` there.
+fn tool_named(name: &str) -> String {
     match name.split_once('.') {
         Some((server, tool)) => format!("mcp__{server}__{tool}"),
         None => name.to_owned(),
@@ -445,27 +445,19 @@ fn session_model(response: &Value) -> Option<String> {
 
 impl Protocol for Acp {
     fn args(&self) -> Vec<String> {
-        let mut a = vec!["acp".to_owned()];
-        // agy only: opencode has no such flag.
-        if self.bypass && self.kind == AgentKind::Agy {
-            a.push("--dangerously-skip-permissions".into());
+        let mut a = self.how.args.clone();
+        if self.bypass {
+            a.extend(self.how.bypass_args.iter().cloned());
         }
         a
     }
 
     fn env(&self) -> Vec<(String, String)> {
-        // opencode runs every tool unasked unless its config says "ask" (seen with 2.4.3), so
-        // outside bypass it is told to ask for shell commands and edits, which then reach the
-        // policy and its hold rules like any other agent's requests.
-        let ask = self.kind == AgentKind::Opencode && !self.bypass;
-        if self.mcp_off.is_empty() && !ask {
+        let Some(how) = &self.how.config else {
             return Vec::new();
-        }
+        };
         let mut config = serde_json::Map::new();
-        if !self.mcp_off.is_empty() {
-            // opencode lays this over its configs. It takes only a whole entry, which replaces
-            // the real one, so a stand-in that is switched off: nothing of the real one is copied.
-            let off = json!({ "type": "local", "command": ["true"], "enabled": false });
+        if let Some(off) = how.server_off.as_ref().filter(|_| !self.mcp_off.is_empty()) {
             let servers: serde_json::Map<String, Value> = self
                 .mcp_off
                 .iter()
@@ -473,13 +465,13 @@ impl Protocol for Acp {
                 .collect();
             config.insert("mcp".into(), Value::Object(servers));
         }
-        if ask {
-            config.insert("permission".into(), json!({ "bash": "ask", "edit": "ask" }));
+        if let Some(ask) = how.ask.as_ref().filter(|_| !self.bypass) {
+            config.extend(ask.clone());
         }
-        vec![(
-            "OPENCODE_CONFIG_CONTENT".to_owned(),
-            Value::Object(config).to_string(),
-        )]
+        if config.is_empty() {
+            return Vec::new();
+        }
+        vec![(how.env.clone(), Value::Object(config).to_string())]
     }
 
     fn is_busy(&self) -> bool {
@@ -514,9 +506,9 @@ impl Protocol for Acp {
                     .pointer("/params/toolCall")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let named = str_at(&call, "/name").filter(|_| self.kind == AgentKind::Agentos);
+                let named = str_at(&call, "/name").filter(|_| self.how.tool_names);
                 let tool = match named {
-                    Some(name) => agentos_tool(name),
+                    Some(name) => tool_named(name),
                     None => str_at(&call, "/title")
                         .or_else(|| str_at(&call, "/name"))
                         .or_else(|| str_at(&call, "/kind"))
@@ -531,7 +523,7 @@ impl Protocol for Acp {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                if self.bypass && self.kind == AgentKind::Agentos {
+                if self.bypass && self.how.bypass_here {
                     let result = answer(&options, true);
                     out.write(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
                     return;
@@ -625,6 +617,20 @@ mod tests {
     use super::*;
     use crate::tests::{Step, captured, run, spec, usage, usages};
 
+    // spec: own-agents.AC-006
+    #[test]
+    fn the_driver_names_no_agent() {
+        let source = include_str!("acp.rs");
+        let driver = source.split("mod tests {").next().unwrap_or_default().to_lowercase();
+        let words: Vec<&str> = driver.split(|c: char| !c.is_alphanumeric()).collect();
+        for kind in AgentKind::ALL {
+            let name = kind.agent().name.to_lowercase();
+            for said in [kind.as_str(), name.as_str()] {
+                assert!(!words.contains(&said), "the driver names {said}");
+            }
+        }
+    }
+
     #[test]
     fn bypass_flag_is_for_agy_only() {
         let bypass = |kind| {
@@ -710,7 +716,7 @@ mod tests {
             detail: full.clone(),
             full,
         }), "{events:?}");
-        assert_eq!(agentos_tool("fleetos.fleetos_ask"), "mcp__fleetos__fleetos_ask");
+        assert_eq!(tool_named("fleetos.fleetos_ask"), "mcp__fleetos__fleetos_ask");
     }
 
     // spec: agentos.AC-004

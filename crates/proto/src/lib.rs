@@ -9,56 +9,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The coding agents FleetOS can talk to and control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentKind {
-    Claude,
-    Codex,
-    Agy,
-    Opencode,
-    Pi,
-    Agentos,
-}
-
-impl AgentKind {
-    pub const ALL: [AgentKind; 6] = [
-        AgentKind::Claude,
-        AgentKind::Codex,
-        AgentKind::Agy,
-        AgentKind::Opencode,
-        AgentKind::Pi,
-        AgentKind::Agentos,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Agy => "agy",
-            AgentKind::Opencode => "opencode",
-            AgentKind::Pi => "pi",
-            AgentKind::Agentos => "agentos",
-        }
-    }
-}
-
-impl fmt::Display for AgentKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for AgentKind {
-    type Err = ProtoError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        AgentKind::ALL
-            .into_iter()
-            .find(|k| k.as_str() == s)
-            .ok_or_else(|| ProtoError::UnknownKind(s.to_owned()))
-    }
-}
+pub mod agent;
+pub use agent::AgentKind;
 
 /// What kind of thinking a task needs. The daemon maps it to a model per agent kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

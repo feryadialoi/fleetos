@@ -140,7 +140,7 @@ impl Pane {
 /// Agents whose hooks cannot start a turn while the session is idle, so an ask needs a pane
 /// nudge. Claude (`asyncRewake`), pi and opencode (their extensions) wake themselves.
 pub(super) fn needs_pane_nudge(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Agy)
+    kind.agent().pane_nudge
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

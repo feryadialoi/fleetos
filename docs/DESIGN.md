@@ -2219,3 +2219,13 @@ what to do (`specs/web-console.md`).
 - Measured on 兴来大人's Mac, release build: a key 62 against 26 microseconds (99 of 100), start 18 against 3 ms with a
   holder and 84 ms without one, 20 full sessions 17 MB, 100 MB of output 1.00 against 0.92 s in Rex. Run again with
   `cargo test --release -p fleetos --test held_speed -- --ignored --test-threads 1 --nocapture`.
+
+### 16.48 Agents are definitions (built 2026-12-30)
+
+- What FleetOS knows of an agent is a file, `crates/proto/agents/<id>.toml`, read into `Agent` (`proto/src/agent.rs`,
+  specs/own-agents.md, step 1): its name, mark, driver, tiers, efforts, and what it can do. `AgentKind` is its id, no
+  longer an enum, and `AgentKind::all` lists them. An agent of a person's own comes in step 2.
+- `workers/src/acp.rs` runs every ACP agent and names none; what differs is in `[acp]` of the definition.
+- Code of its own is left where a CLI has a form of its own: the claude, codex and pi drivers, one-shot turns and their
+  usage (`adapters`), model lists (`models.rs`), the person's MCP servers (`user_mcp.rs`) and hooks (`hook.rs`). The
+  page's names and logos are still in `web/lists.js` and `web.rs`.

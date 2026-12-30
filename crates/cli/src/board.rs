@@ -71,15 +71,7 @@ fn folder(cwd: &str) -> String {
 
 /// Who it is, in words: `Claude Opus 5.6`, `Codex`.
 fn who(kind: &str, model: &str) -> String {
-    let kind = match kind {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "agy" => "Antigravity",
-        "opencode" => "OpenCode",
-        "pi" => "Pi",
-        "agentos" => "AgentOS",
-        other => other,
-    };
+    let kind = kind.parse::<fleetos_proto::AgentKind>().map_or(kind, |k| k.agent().name.as_str());
     let model = model.rsplit('/').next().unwrap_or("");
     let Some(rest) = model.strip_prefix("claude-") else {
         return if model.is_empty() {
