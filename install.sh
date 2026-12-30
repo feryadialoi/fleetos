@@ -8,7 +8,7 @@
 #   ./install.sh --no-agents         # only the binary
 #   ./install.sh --agents "claude pi"
 #
-# For each agent it finds (claude, codex, agy, opencode, pi) it registers the fleetos MCP server,
+# For each agent it finds (claude, codex, agy, opencode, pi, agentos) it registers the fleetos MCP server,
 # adds the live-nudge hooks (DESIGN.md section 8) and the fleetos skill and, for claude, codex and agy,
 # allows the fleetos tools without a prompt. Every config file it edits is copied to <file>.bak-fleetos first.
 # Running it again changes nothing that is already in place.
@@ -28,7 +28,7 @@ Install FleetOS and connect it to the coding agents on this machine.
   ./install.sh                                         from a checkout: builds this source
   ./install.sh --agents "claude pi"                    only these agents
 
-For each agent it finds (claude, codex, agy, opencode, pi) it registers the fleetos MCP server,
+For each agent it finds (claude, codex, agy, opencode, pi, agentos) it registers the fleetos MCP server,
 adds the live-nudge hooks and the fleetos skill and, for claude, codex and agy, allows the fleetos tools
 without a prompt. Every config file it edits is copied to <file>.bak-fleetos first. Running it again changes
 nothing that is already in place.
@@ -37,7 +37,7 @@ USAGE
 
 REPO="${FLEETOS_REPO:-https://github.com/feryadialoi/fleetos}"
 RAW="https://raw.githubusercontent.com/feryadialoi/fleetos/main"
-AGENTS="claude codex agy opencode pi"
+AGENTS="claude codex agy opencode pi agentos"
 SETUP_AGENTS=1
 BUILD=0
 
@@ -392,15 +392,33 @@ setup_pi() {
     fi
 }
 
+# An extension of AgentOS: the MCP server, and the channel that brings mail into an open `agentos code`.
+# FleetOS's own workers get the server from fleetosd, which wins over this one.
+setup_agentos() {
+    dir="$(dirname "${AGENTOS_USER_CONFIG:-$HOME/.config/agentos/agentos.jsonc}")/extensions"
+    for f in "$dir"/*.jsonc "$dir"/*.json; do
+        if [ -f "$f" ] && grep -q '"fleetos"' "$f"; then say "extension: already in $f"; return 0; fi
+    done
+    mkdir -p "$dir"
+    f="$dir/fleetos.jsonc"
+    jq -n --arg bin "$BIN" '{
+        name: "fleetos",
+        mcpServers: {fleetos: {command: $bin, args: ["mcp", "--kind", "agentos"]}},
+        channel: {server: "fleetos", env: {FLEETOS_CHANNEL: "1", FLEETOS_ENDPOINT: "${address}"}}}' > "$f.tmp-fleetos"
+    mv "$f.tmp-fleetos" "$f"
+    say "extension: $f (needs agentos 0.1.44 or later)"
+}
+
 for agent in $AGENTS; do
     case "$agent" in
-        claude|codex|agy|pi) found=$(has "$agent" && echo yes || echo no) ;;
+        claude|codex|agy|pi|agentos) found=$(has "$agent" && echo yes || echo no) ;;
         opencode) found=$( { has opencode || [ -x "$HOME/.opencode/bin/opencode" ]; } && echo yes || echo no) ;;
-        *) die "unknown agent $agent (claude, codex, agy, opencode, pi)" ;;
+        *) die "unknown agent $agent (claude, codex, agy, opencode, pi, agentos)" ;;
     esac
     step "$agent"
     if [ "$found" = no ]; then say "not installed, skipped"; continue; fi
-    "forget_$agent"
+    # AgentOS came after ComOS, so it has nothing of that name.
+    [ "$agent" = agentos ] || "forget_$agent"
     "setup_$agent"
     case "$agent" in
         claude) install_skill "$HOME/.claude/skills" ;;
@@ -408,7 +426,7 @@ for agent in $AGENTS; do
     esac
 done
 
-# Codex, agy, OpenCode and Pi all read the shared Agent Skills folder.
+# Codex, agy, OpenCode, Pi and AgentOS all read the shared Agent Skills folder.
 if [ "${shared_skill:-0}" = 1 ]; then
     rm -rf "$HOME/.agents/skills/comos"
     step "shared skill"

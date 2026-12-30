@@ -119,3 +119,46 @@ fn only_a_file_that_matches_its_sum_is_installed() {
     assert_eq!(String::from_utf8_lossy(&now), "new\n");
     assert!(!m.path("home/built").exists());
 }
+
+// spec: agentos.AC-007
+#[test]
+fn agentos_gets_an_extension_and_keeps_a_changed_one() {
+    let m = Machine::new();
+    // From a checkout, so the skill is copied and nothing is downloaded.
+    std::fs::create_dir_all(m.path("home/.cargo/bin")).expect("cargo");
+    write_script(&m.path("home/.cargo/bin/fleetos"), "#!/bin/sh\necho new\n");
+    write_script(&m.path("bin/agentos"), "#!/bin/sh\nexit 1\n");
+    if let Some(jq) = std::env::split_paths(&std::env::var_os("PATH").expect("PATH")).map(|d| d.join("jq")).find(|p| p.exists()) {
+        std::os::unix::fs::symlink(jq, m.path("bin/jq")).expect("jq");
+    }
+    let install = || {
+        let out = Command::new("sh")
+            .args([concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"), "--agents", "agentos"])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", m.path("bin").display()))
+            .env("HOME", m.path("home"))
+            .output()
+            .expect("run the installer");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    install();
+    let file = m.path("home/.config/agentos/extensions/fleetos.jsonc");
+    let made: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).expect("extension")).expect("JSON");
+    assert_eq!(
+        made,
+        serde_json::json!({
+            "name": "fleetos",
+            "mcpServers": { "fleetos": {
+                "command": m.path("home/.cargo/bin/fleetos"),
+                "args": ["mcp", "--kind", "agentos"],
+            } },
+            "channel": { "server": "fleetos", "env": { "FLEETOS_CHANNEL": "1", "FLEETOS_ENDPOINT": "${address}" } },
+        })
+    );
+    assert!(m.path("home/.agents/skills/fleetos/SKILL.md").exists());
+
+    let mine = "// mine\n{ \"mcpServers\": { \"fleetos\": { \"command\": \"fleetos\" } } }\n";
+    std::fs::write(&file, mine).expect("change it");
+    install();
+    assert_eq!(std::fs::read_to_string(&file).expect("extension"), mine);
+}

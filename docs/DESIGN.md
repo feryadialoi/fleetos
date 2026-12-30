@@ -2260,3 +2260,14 @@ what to do (`specs/web-console.md`).
   fleetosd loses nothing. `waiting` is under "Needs you" until the person types to it.
 - The page shows the screen in the size it has, smaller when it does not fit; typing fits it to the page.
 - A holder of a build before this one knows no `WATCH`: its sessions can be joined, but are not on the page.
+
+### 16.51 The installer connects AgentOS (built 2026-12-30)
+
+- `install.sh` writes AgentOS's extension `fleetos.jsonc` (`specs/agentos.md` R-007), as it sets up the
+  other agents. It is JSON made by `jq`; `${address}` in it is AgentOS's own variable, the name the
+  conversation had before.
+- A worker keeps the server fleetosd gives it: in AgentOS a server the client brings wins over one of
+  the same name in an extension.
+- Tried live with 0.1.52: a question came into an open `agentos code` and was answered; AgentOS asks the
+  person before `fleetos_reply` until they choose "always allow". The plain chat starts the server
+  without the variables of the channel, so nothing is pushed there.
