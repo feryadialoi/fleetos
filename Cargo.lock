@@ -959,6 +959,7 @@ dependencies = [
 name = "fleetos-daemon"
 version = "0.1.15"
 dependencies = [
+ "base64 0.23.1",
  "fleetos-adapters",
  "fleetos-mesh",
  "fleetos-proto",

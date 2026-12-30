@@ -1,5 +1,6 @@
 //! The `fleetos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod agent;
 mod attach;
 mod bench;
 mod events;
@@ -196,7 +197,8 @@ enum Cmd {
     /// its supervisor. Other kinds run headless and show only in `fleetos console`.
     #[command(display_order = 2)]
     Spawn {
-        #[arg(long)]
+        /// One of `fleetos agent list`. With --host, one of that computer.
+        #[arg(long, value_parser = AgentKind::stored)]
         kind: AgentKind,
         /// Working directory; defaults to the current one. Required with --host.
         #[arg(long)]
@@ -556,6 +558,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// The agents FleetOS can use here: add one, take it away, or check what works with it.
+    #[command(display_order = 12)]
+    Agent {
+        #[command(subcommand)]
+        cmd: agent::AgentCmd,
+    },
     /// Make the `claude` you type a session that can be joined from elsewhere.
     #[command(display_order = 13)]
     Shell {
@@ -653,6 +661,8 @@ fn main() -> ExitCode {
     {
         return hold::hold(program, args.collect());
     }
+    // The person's own agents, which an argument can name.
+    fleetos_daemon::agents::start();
     let mut cli = Cli::parse();
     // In the way of every `claude`, so before anything else is set up.
     match cli.cmd {
@@ -1043,6 +1053,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             events::run(Client::new(paths), follow, worker, kinds, json).await
         }
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Agent { cmd } => agent::run(cmd).await,
         Cmd::Models { kind, json } => {
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);

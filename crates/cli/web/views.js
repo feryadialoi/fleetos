@@ -150,6 +150,54 @@ function drawComputers() {
   }), { key: 'add-pc', make: () => ({ el: h('p', { class: 'list-note' }, 'To add one, run this on it:', h('code', {}, `fleetos login ${board.me ? location.origin : '<your server>'}`)) }) }], seen);
 }
 
+// What a check found missing (`fleetos agent check`), as a person says it.
+const LACKS = { starts: 'does not start', works: 'could not do a task', asks: 'does not ask before it runs a command', stops: 'cannot be stopped', resumes: 'forgets what was said when it is started again', tools: 'does not take the FleetOS tools' };
+/** The agents of the computer `host`: which can work, which can be turned on, and what is wrong. */
+function agentsThere(host) {
+  const box = h('div', { class: 'can-work' }), lines = new Map();
+  function line(a) {
+    const said = h('small', { role: 'status' }), act = h('span'), el = h('div', {}, mark(a.id), h('b', {}, a.name), said, act);
+    const c = { el, sig: JSON.stringify(a) };
+    const say = (text, tone = '') => { set(said, text); said.className = tone; };
+    const turn = (on) => async (b) => {
+      b.disabled = true;
+      try { await call('settings', { op: 'agent', id: a.id, on, ...(host ? { host } : {}) }); toast(on ? `${a.name} can be chosen now` : `${a.name} is off`); } catch (e) { say(cap(e.message), 't-fail'); b.disabled = false; }
+    };
+    const lacks = Object.keys(LACKS).filter((k) => a.checked?.[k] === false).map((k) => LACKS[k]);
+    // It is there, so it can be tried; that uses no model.
+    const look = async () => {
+      say('Looking');
+      try {
+        if (a.on) await api(`/api/models?${new URLSearchParams({ kind: a.id, host })}`);
+        else await call('settings', { op: 'try_agent', id: a.id, ...(host ? { host } : {}) });
+        if (a.on && lacks.length) say(`Ready, but it ${lacks.join(', and ')}`, 't-wait'); else say(a.on ? 'Ready' : 'Installed, not used yet', a.on ? 't-ready' : '');
+      } catch (e) { say(whyNot(e.message, a.name), 't-wait'); }
+    };
+    if (!a.found) say(`Not installed: no ${a.run} on that computer`);
+    else if (!a.works) say('Only opens in a terminal: its file names no way to give it work');
+    else look();
+    if (!a.on) act.append(btn('Turn on', (e) => turn(true)(e.currentTarget)));
+    else if (a.plain) act.append(sure('Turn off', 'Press again', turn(false), 'ds-btn-ghost'));
+    return c;
+  }
+  const problem = (p) => ({ el: h('div', { class: 'wrong' }, h('i', { class: 'mark letter', 'data-letter': '!', 'aria-hidden': 'true' }), h('b', {}, agentName(p.id)), h('small', { class: 't-fail' }, `This file cannot be used. ${cap(p.why)}`, h('code', {}, p.file))), sig: JSON.stringify(p) });
+  return {
+    el: box,
+    /** The computer told its agents: only a line that changed is made again. */
+    draw() {
+      const got = here.get(host);
+      if (!got) return;
+      const own = got.agents || DAILY.map((id) => ({ id, name: agentName(id), found: true, on: true, works: true }));
+      // One that comes with FleetOS and is not installed is nothing to know about.
+      const all = [...own.filter((a) => (a.found && (a.on_page !== false || !a.built_in)) || (a.on && !a.built_in)).map((a) => [a.id, a, line]), ...(got.problems || []).map((p) => [`!${p.id}`, p, problem])];
+      for (const id of lines.keys()) if (!all.some(([k]) => k === id)) lines.delete(id);
+      for (const [id, x, make] of all) if (lines.get(id)?.sig !== JSON.stringify(x)) lines.set(id, make(x));
+      const els = all.map(([id]) => lines.get(id).el);
+      if (els.length !== box.children.length || els.some((el, i) => box.children[i] !== el)) box.replaceChildren(...els);
+    },
+  };
+}
+
 const MAY = [['ask', 'Ask me first', 'Anything that is not plainly safe waits for you'], ['worktree', 'Work inside their folder', 'Anything else is refused'], ['auto', 'Most things without asking', 'Risky ones still ask']];
 const IDLE = [[0, 'Never'], [3600, 'After an hour'], [14400, 'After 4 hours'], [86400, 'After a day'], [604800, 'After a week']];
 function openComputer(id) {
@@ -194,14 +242,17 @@ function openComputer(id) {
     try { fill(await call('settings', { op: 'get', ...(host ? { host } : {}) })); limits.hidden = false; set(why, ''); loaded = true; }
     catch (e) { limits.hidden = true; set(why, /unknown method|not (?:allowed|open)|may not/i.test(e.message) ? `FleetOS on ${pc(id)} is older than this page. Run fleetos update there, then its limits show up here.` : `Its limits could not be read: ${e.message}`); }
   };
-  const ready = h('div', { class: 'can-work' }, KINDS.map(([k, n]) => { const said = h('small', {}, 'Looking'); const el = h('div', {}, mark(k), h('b', {}, n), said); api(`/api/models?${new URLSearchParams({ kind: k, host })}`).then(() => { set(said, 'Ready'); said.className = 't-ready'; }, (e) => { set(said, whyNot(e.message, n)); said.className = 't-wait'; }); return el; }));
+  const there = agentsThere(host);
   const reach = () => { const c = find(); return own || (c?.joined && !c.away && c.state !== 'offline'); };
-  const agentsReady = h('section', {}, h('h3', {}, 'Which agents can work there'), ready);
+  const agentsReady = h('section', {}, h('h3', {}, 'Agents there'), there.el,
+    h('p', { class: 'hint' }, 'To bring another one, run this on that computer: ', h('code', {}, 'fleetos agent add')));
   const limitBox = h('section', {}, h('h3', {}, 'Limits'), limits, why);
   // One that is only paired, and did not join this server, is not this page's to set.
   w.body.append(named.el, ...(own || c0.joined ? [starts.el, agentsReady, limitBox] : []),
     c0.joined ? h('div', { class: 'acts' }, sure('Remove this computer', 'Press again to remove it', (b) => act(b, () => call('unpair', { label: id }), `${pc(id)} is removed. It can join again with fleetos login.`))) : '');
-  w.closed = () => agent.gone();
+  addEventListener('agents', there.draw);
+  there.draw();
+  w.closed = () => { agent.gone(); removeEventListener('agents', there.draw); };
   let was = null;
   w.draw = () => {
     const c = find();
@@ -557,9 +608,9 @@ async function showForm(kind, folder = '', host = '', keep = null, agentKind = '
   try { got = await api(`/api/form?${new URLSearchParams({ kind, host, agent: agentKind })}`); } catch (e) { toast(e.message, true); return; }
   const box = $('form-fields'), error = h('p', { class: 'form-error' }, got.error || '');
   const values = () => Object.fromEntries([...box.querySelectorAll('[name]')].map((i) => [i.name, i.value]));
-  // AgentOS has no tiers unless its owner names models for them: then a tier chooses nothing.
+  // An agent without models for the tiers runs the one its own settings name: then a tier chooses nothing.
   const model = got.fields.find((f) => f.label === 'model');
-  const untiered = got.fields.some((f) => f.label === 'kind' && f.value === 'agentos') && model && own(model) === "The tier's own";
+  const untiered = got.fields.some((f) => f.label === 'kind' && (agentOn(host, f.value)?.own_model ?? f.value === 'agentos')) && model && own(model) === "The tier's own";
   const field = (f) => {
     const id = `field-${f.label}`;
     let input;
@@ -568,7 +619,8 @@ async function showForm(kind, folder = '', host = '', keep = null, agentKind = '
       suggest(input, f.choices.filter((c) => c !== TIERS_OWN));
       input.value = f.value === TIERS_OWN ? '' : f.value;
     } else if (f.choices.length) {
-      input = dropdown({ id, name: f.label }, f.choices.map((c) => ({ value: c, text: c === TIERS_OWN ? own(f) : f.label === 'kind' ? AGENTS[c][0] : cap(c), kind: f.label === 'kind' ? c : null })), f.value);
+      const those = f.label === 'kind' && here.get(host)?.agents ? here.get(host).agents.filter((a) => a.on && a.works && (a.found || a.id === f.value)).map((a) => a.id) : f.choices;
+      input = dropdown({ id, name: f.label }, those.map((c) => ({ value: c, text: c === TIERS_OWN ? own(f) : f.label === 'kind' ? agentName(c) : cap(c), kind: f.label === 'kind' ? c : null })), f.value);
       // The kind decides which models and efforts the form offers.
       if (f.label === 'kind') input.addEventListener('change', () => showForm(kind, folder, host, values(), input.value));
     } else {

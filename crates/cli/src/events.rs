@@ -4,7 +4,7 @@ use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use fleetos_daemon::{Client, Subject, subject};
+use fleetos_daemon::{Client, Subject, only_words, subject};
 use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -486,7 +486,10 @@ pub(crate) fn call_text(data: &Value) -> String {
             let shown: Vec<&str> = paths.iter().map(|p| relative(p, cwd)).collect();
             shown.join(", ")
         }
-        Subject::Other => format!("{tool} {detail}"),
+        Subject::Other => match only_words(detail) {
+            Some(words) => format!("{tool}, in its own words: {words}"),
+            None => format!("{tool} {detail}"),
+        },
     }
 }
 

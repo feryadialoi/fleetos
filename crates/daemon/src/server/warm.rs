@@ -140,7 +140,8 @@ impl Daemon {
     pub(super) fn keeps_warm(&self, kind: AgentKind) -> bool {
         // Without its fleetos server the process never holds the endpoint live, so the next ask
         // to the bare kind would not find it.
-        self.cfg.wake.warm_s > 0 && warm_kind(kind) && self.cfg.wake.attaches(kind)
+        // One without a command for one turn has no other way to answer.
+        !kind.agent().one_shot || (self.cfg.wake.warm_s > 0 && warm_kind(kind) && self.cfg.wake.attaches(kind))
     }
 
     /// The wake job for an endpoint a warm answerer already holds.
@@ -261,6 +262,7 @@ impl Daemon {
                 match failed {
                     Failed::Expired { .. } => Err(exchange::DEADLINE_PASSED.into()),
                     Failed::TimedOut(msg) => Err(msg),
+                    Failed::Warm(why) if !job.kind.agent().one_shot => Err(why),
                     Failed::Warm(why) => {
                         eprintln!(
                             "fleetosd: warm {} failed ({why}); answering with a one-shot turn",
@@ -312,6 +314,7 @@ impl Daemon {
                     model: model.model.clone(),
                     effort: model.effort.clone(),
                     resume: job.resume.clone(),
+                    env: self.env_for(job.kind),
                     bypass: false,
                     mcp: Some(fleetos_workers::Mcp {
                         exe: self.exe.clone(),

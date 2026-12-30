@@ -271,7 +271,7 @@ async fn unknown_caller_and_bad_address_are_rejected() {
         .client
         .call(
             "send",
-            json!({ "as": a.name, "to": "a@b@c", "kind": "tell", "text": "x" }),
+            json!({ "as": a.name, "to": "A@b@c", "kind": "tell", "text": "x" }),
         )
         .await
         .expect_err("bad address");

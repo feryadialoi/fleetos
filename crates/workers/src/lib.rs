@@ -18,6 +18,7 @@ mod codex;
 mod pi;
 #[cfg(unix)]
 pub mod terminal;
+pub mod probe;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -73,6 +74,8 @@ pub struct Spec {
     /// Existing agent session to continue after a daemon restart.
     pub resume: Option<String>,
     pub mcp: Option<Mcp>,
+    /// Variables the agent needs that fleetosd's own environment lacks.
+    pub env: Vec<(String, String)>,
     /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
@@ -281,7 +284,8 @@ impl Turn {
 
 pub fn protocol(spec: &Spec) -> Box<dyn Protocol> {
     match spec.kind.agent().driver {
-        Driver::Acp => Box::new(acp::Acp::new(spec)),
+        // One that is only held is refused before it gets here.
+        Driver::Acp | Driver::Held => Box::new(acp::Acp::new(spec)),
         Driver::Claude => Box::new(claude::Claude::new(spec)),
         Driver::Codex => Box::new(codex::Codex::new(spec)),
         Driver::Pi => Box::new(pi::Pi::new(spec)),
@@ -411,6 +415,7 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(proto.args())
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
@@ -823,6 +828,7 @@ mod tests {
             effort: None,
             resume: None,
             mcp: None,
+            env: Vec::new(),
             user_mcp: UserMcp::default(),
             bypass: false,
         }

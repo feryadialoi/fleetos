@@ -4,13 +4,18 @@ driver = "acp"
 mark = "◇"
 color = 141
 models = ["models"]
-tools = "session"
+own_model = false
+one_shot = true
+warm = false
+on_page = false
 variant_id = "provider/model#variant"
 
 # Seen on 2026-11-27: it announces a shell call before its command is whole, and cancels the turn
 # after a denied request. It has no `session/set_model`.
 [acp]
 args = ["acp"]
+set_model = "option"
+tool = "title"
 
 # It runs every tool unasked unless its config says "ask" (seen with 2.4.3), so outside bypass it is
 # told to ask for commands and edits, which then reach the policy like any other agent's requests.

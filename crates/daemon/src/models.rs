@@ -124,7 +124,8 @@ pub fn parse(kind: AgentKind, out: &str) -> Result<Vec<Model>, String> {
                 }
                 Some(m)
             })
-            .collect()),        // No list of a form known here: one id per line is the simplest there is.
+            .collect()),
+        // No list of a form known here: one id per line is the simplest there is.
         _ => Ok(out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(|id| own(kind, id, id)).collect()),
     }
 }
@@ -153,6 +154,11 @@ impl Lists {
     /// `kind`'s models, from `program`'s list command unless one read lately is kept.
     pub async fn get(&self, kind: AgentKind, program: &str) -> Result<Vec<Model>, String> {
         let Some(args) = list_args(kind) else {
+            // One that lists none by a command says them when it opens a session.
+            if kind != AgentKind::Claude {
+                let got = crate::agents::try_out(kind.as_str(), kind.agent(), program).await?;
+                return Ok(got.models.iter().map(|(id, name)| own(kind, id, name)).collect());
+            }
             return if signed_out(program).await {
                 Err("Claude Code is not logged in".into())
             } else {

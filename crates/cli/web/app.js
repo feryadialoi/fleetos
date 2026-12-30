@@ -154,6 +154,7 @@ async function read() {
     ahead = got.now - Date.now();
     board = got;
     trouble = '';
+    learnAll();
   } catch (e) {
     trouble = e.message;
   }
@@ -171,6 +172,8 @@ async function follow() {
       if (res.status === 401) { read(); return; }
       if (!res.ok) throw new Error(String(res.status));
       live = true; wait = 500;
+      // What changed while it was not connected is not told.
+      here.clear();
       read();
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       for (let rest = ''; ;) {
@@ -189,6 +192,7 @@ async function follow() {
   }
 }
 function heard(got) {
+  if (typeof got.agents === 'string') here.delete(got.agents);
   for (const w of windows.values()) if (w.task && (got.tasks || []).includes(w.task)) w.load();
   windows.get('history')?.heard?.(got.events);
   read();
@@ -241,6 +245,7 @@ function fillNeed(item, n) {
   if (n.type === 'approval') {
     const answer = (allow, more = {}) => (e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow, ...more }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`);
     said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text));
+    if (n.words) said.push(h('p', {}, `These are ${agentName(kindOf(n.agent))}'s own words. It did not send the command or file itself, so FleetOS cannot check them.`));
     if (!n.mine) said.push(h('p', {}, `${short(n.lead)}, its lead, can answer this too. It has waited ${time(now() - n.asked)}.`));
     const no = () => {
       item.writing = true;
@@ -252,7 +257,7 @@ function fillNeed(item, n) {
       why.focus();
     };
     acts = [btn(n.question ? 'Yes' : 'Allow', answer(true), 'ds-btn-primary'), btn(n.question ? 'No' : 'Deny', no),
-      !n.question && btn(`Allow every ${n.tool} call in this task`, answer(true, { for_task: true }), 'ds-btn-ghost')];
+      !n.question && !n.unnamed && btn(`Allow every ${['execute', 'Bash'].includes(n.tool) ? 'command' : `${n.tool} call`} in this task`, answer(true, { for_task: true }), 'ds-btn-ghost')];
   } else if (n.type === 'failing') {
     said.push(h('p', {}, `${n.count > 1 ? `The last ${n.count} runs failed` : 'The last run failed'}: ${n.text}`));
     if (/\/login|not logged in/i.test(n.text)) said.push(h('p', {}, 'Log in to that agent in a terminal first, then run it again.'));
@@ -264,7 +269,7 @@ function fillNeed(item, n) {
     said.push(h('p', {}, failed ? `It could not do it: ${n.text}` : 'It is finished. Look at what it reported and changed, then accept it or tell it what to do differently.'));
     acts = [btn(failed ? 'Dismiss' : 'Accept', (e) => act(e.currentTarget, done, 'Moved to History'), 'ds-btn-primary')];
   }
-  const title = n.type === 'approval' ? (n.question ? 'It asks you' : 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
+  const title = n.type === 'approval' ? (n.question ? 'It asks you' : n.words ? 'It asks to do this' : 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
   item.el.dataset.tone = NEED[n.type][1];
   item.el.replaceChildren(h('h3', {}, title), ...said, h('div', { class: 'acts' }, acts.filter(Boolean)));
 }

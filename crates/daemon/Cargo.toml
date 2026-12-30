@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23"
 fleetos-adapters.workspace = true
 fleetos-proto.workspace = true
 fleetos-store.workspace = true

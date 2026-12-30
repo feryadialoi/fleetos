@@ -8,3 +8,7 @@ models = ["--list-models"]
 tools = "own"
 asks = false
 steers = true
+own_model = false
+one_shot = true
+warm = false
+on_page = false

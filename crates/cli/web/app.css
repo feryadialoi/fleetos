@@ -119,7 +119,7 @@ body{display:flex;flex-direction:column;overflow:hidden}
 .set{display:grid;grid-template-columns:250px minmax(0,1fr);gap:8px 28px;align-items:center;padding:15px 0;border-top:1px solid var(--ds-line)}.window-body>.set:first-child{margin-top:20px}
 .set b{font-weight:500}.set small{display:block;font-size:13px;color:var(--ds-subtle)}.set>div:last-child{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
 .set :is(.ds-input,.pick){width:320px;max-width:100%;height:38px}.set .pick{border-radius:var(--ds-radius-field);border-color:var(--ds-line-strong);background-color:var(--ds-card);font-size:14px}.set .drop{padding-left:12px}.set .ds-input.few{width:100px}
-.can-work{display:grid;gap:8px}.can-work>div{display:grid;grid-template-columns:20px 110px minmax(0,1fr);align-items:baseline;gap:10px}.can-work .mark{align-self:center;margin:0}.can-work b{font-weight:500}.can-work small{font-size:13px;color:var(--ds-subtle);overflow-wrap:anywhere}
+.can-work{display:grid;gap:8px}.can-work>div{display:grid;grid-template-columns:20px 120px minmax(0,1fr) auto;align-items:center;gap:10px;min-height:32px}.can-work .mark{align-self:center;margin:0}.can-work b{font-weight:500}.can-work small{font-size:13px;color:var(--ds-subtle);overflow-wrap:anywhere}.can-work code{display:block;font:12px/1.5 var(--ds-mono);letter-spacing:0;user-select:all}
 
 /* What pages and sheets are made of */
 .prose{font-size:14px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -161,12 +161,12 @@ details{margin-top:16px;font-size:13px}summary{cursor:pointer;color:var(--ds-acc
 .drop{display:flex;align-items:center;gap:8px;padding-left:16px;padding-right:38px;color:var(--ds-fg);text-align:left;background-repeat:no-repeat;background-position:right 16px center;background-size:10px 6px;
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6' fill='none' stroke='%239a9fb8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m1 1 4 4 4-4'/%3E%3C/svg%3E")}
 .drop[hidden]{display:none}.drop[aria-expanded=true]{border-color:var(--ds-accent-text)}.field .drop{width:100%;max-width:none;height:38px;padding-left:12px;border-color:var(--ds-line-strong);border-radius:var(--ds-radius-field);background-color:var(--ds-card)}
-.agent-pick{padding-left:12px}.agent-pick img,.kinds img{flex:none;object-fit:contain}.picked{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-pick{padding-left:12px}.agent-pick .who{flex:none;display:grid}.agent-pick .mark{margin:0}.kinds .mark{flex:none;width:20px;height:20px;margin:0}.kinds .letter{line-height:20px}.picked{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pop{position:fixed;inset:auto;margin:0;padding:0;border:1px solid var(--ds-line-strong);border-radius:18px;background:var(--ds-panel);color:var(--ds-fg);box-shadow:var(--ds-shadow);overflow:hidden}
 .split:popover-open{display:flex}
 #list:popover-open{display:flex;flex-direction:column;gap:2px;padding:8px;overflow:auto}
-.kinds{flex:none;width:138px;display:flex;flex-direction:column;gap:4px;padding:10px;border-right:1px solid var(--ds-line)}
-.kinds button{display:flex;align-items:center;gap:9px;height:38px;padding:0 10px;border:0;border-radius:10px;background:none;color:var(--ds-muted);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+.kinds{flex:none;width:158px;display:flex;flex-direction:column;gap:4px;padding:10px;border-right:1px solid var(--ds-line)}
+.kinds button{display:flex;align-items:center;gap:9px;min-height:38px;text-align:left;padding:0 10px;border:0;border-radius:10px;background:none;color:var(--ds-muted);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
 .kinds [aria-selected=true]{background:var(--ds-raised);color:var(--ds-fg)}.kinds button:hover{color:var(--ds-fg)}
 .offer{flex:1;min-width:0;display:flex;flex-direction:column;max-height:inherit}.offer .ds-input{flex:none;margin:10px 10px 0;width:auto}
 .models{flex:1;min-height:0;max-height:360px;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:2px}

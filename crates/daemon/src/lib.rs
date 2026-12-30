@@ -4,6 +4,8 @@
 //! A connection that calls `register` holds that endpoint live until it closes.
 //! Every other call names its caller with the `as` param.
 
+pub mod agent_check;
+pub mod agents;
 mod changes;
 pub mod client;
 pub mod config;
@@ -23,4 +25,4 @@ pub use client::{Client, Presence, ensure_running};
 pub use config::Config;
 pub use paths::Paths;
 pub use rpc::RpcError;
-pub use server::{Subject, check_config, Page, PageHost, serve, serve_in, serve_with_page, subject};
+pub use server::{Subject, check_config, is_unnamed, only_words, Page, PageHost, serve, serve_in, serve_with_page, subject};

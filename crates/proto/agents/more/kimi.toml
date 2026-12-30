@@ -1,0 +1,7 @@
+name = "Kimi"
+run = "kimi"
+acp = "kimi acp"
+provider = "Moonshot AI"
+mark = "◐"
+color = 39
+sign_in = "run `kimi` once"

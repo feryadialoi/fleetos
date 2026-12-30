@@ -104,7 +104,16 @@ pub enum Address {
 impl FromStr for Address {
     type Err = ProtoError;
 
+    /// As a person or an agent gives it: an agent of this computer has to be one it knows.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Address::read(s, false)
+    }
+}
+
+impl Address {
+    /// `kept`: from a message sent before or by another computer, which may name an agent this
+    /// computer has no definition of.
+    fn read(s: &str, kept: bool) -> Result<Self, ProtoError> {
         let s = s.trim();
         if s.is_empty() {
             return Err(ProtoError::BadAddress(s.to_owned()));
@@ -126,7 +135,9 @@ impl FromStr for Address {
                 host: right.map(str::to_owned),
             });
         }
-        match left.parse::<AgentKind>() {
+        // Which agents another computer has is for that computer to say.
+        let kind = if host.is_some() || (kept && right.is_some()) { AgentKind::stored(left) } else { left.parse() };
+        match kind {
             Ok(kind) => Ok(Address::Kind {
                 kind,
                 project: right.map(str::to_owned),
@@ -196,7 +207,7 @@ impl Serialize for Address {
 impl<'de> Deserialize<'de> for Address {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        Address::read(&s, true).map_err(serde::de::Error::custom)
     }
 }
 
@@ -661,7 +672,7 @@ mod tests {
             "",
             "@x",
             "pi@",
-            "a@b@c",
+            "A@b@c",
             "reviewer@fleetos",
             "pi@x@",
             "a.b@c@d",
@@ -669,6 +680,9 @@ mod tests {
         ] {
             assert!(bad.parse::<Address>().is_err(), "{bad:?} should fail");
         }
+        // Which agents another computer has is not known here.
+        assert!("goose@app@vps".parse::<Address>().is_ok_and(|a| a.host() == Some("vps")));
+        assert!("goose@app".parse::<Address>().is_err());
     }
 
     #[test]

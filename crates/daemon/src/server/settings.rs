@@ -134,7 +134,9 @@ impl Daemon {
                     .collect::<Vec<_>>()))
             }
             Some("computer") => self.set_computer(p),
-            _ => Err(RpcError::invalid_params("op: use get, set, computers or computer")),
+            Some("agents") => Ok(self.agents_here()),
+            Some("agent") => self.turn_agent(p),
+            _ => Err(RpcError::invalid_params("op: use get, set, computers, computer, agents, agent or try_agent")),
         }
     }
 

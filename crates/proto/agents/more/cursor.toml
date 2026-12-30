@@ -1,0 +1,6 @@
+name = "Cursor"
+run = "cursor-agent"
+acp = "cursor-agent acp"
+mark = "▶"
+color = 250
+sign_in = "run `cursor-agent login`"

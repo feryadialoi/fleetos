@@ -1,0 +1,7 @@
+name = "Droid"
+run = "droid"
+acp = "droid exec --output-format acp"
+provider = "Factory"
+mark = "◍"
+color = 172
+sign_in = "run `droid` once"

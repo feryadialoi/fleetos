@@ -224,8 +224,8 @@ function editStep(p, s) {
   const needsThis = (o, seen = new Set()) => Boolean(s) && !seen.has(o.id) && (seen.add(o.id), o.after.some((a) => a === s.id || needsThis(p.steps.find((q) => q.id === a) || { after: [] }, seen)));
   const title = h('input', { id: 'step-title', class: 'ds-input', autocomplete: 'off' }), work = h('textarea', { id: 'step-work', class: 'ds-input', rows: '7' }), check = h('input', { id: 'step-check', class: 'ds-input', autocomplete: 'off', spellcheck: 'false', placeholder: 'Such as: npm test' });
   title.value = s?.title || ''; work.value = s?.prompt || ''; check.value = s?.check || '';
-  const kinds = [...new Set([...KINDS.map(([k]) => k), p.kind, s?.kind].filter(Boolean))];
-  const kind = dropdown({ 'aria-label': 'Agent' }, [{ value: '', text: `${AGENTS[p.kind][0]}, as the plan`, kind: p.kind }, ...kinds.filter((k) => k !== p.kind || s?.kind === k).map((k) => ({ value: k, text: AGENTS[k][0], kind: k }))], s?.kind || '');
+  const kinds = [...new Set([...offered(at(p.id)[1]), p.kind, s?.kind].filter(Boolean))];
+  const kind = dropdown({ 'aria-label': 'Agent' }, [{ value: '', text: `${agentName(p.kind)}, as the plan`, kind: p.kind }, ...kinds.filter((k) => k !== p.kind || s?.kind === k).map((k) => ({ value: k, text: agentName(k), kind: k }))], s?.kind || '');
   const tier = dropdown({ 'aria-label': 'Strength' }, [{ value: '', text: p.model ? `${p.model}, as the plan` : 'As the plan' }, ...TIERS.map(([v, t, d]) => ({ value: v, text: t, sub: d }))], s?.tier || '');
   const waits = others.map((o) => { const c = h('input', { type: 'checkbox', disabled: needsThis(o) }); c.checked = s?.after.includes(o.id) || false; return [o, c]; });
   const error = h('p', { class: 'form-error' });

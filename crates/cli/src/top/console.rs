@@ -203,7 +203,7 @@ pub struct Form {
 }
 
 fn kinds() -> Vec<&'static str> {
-    AgentKind::all().into_iter().map(AgentKind::as_str).collect()
+    AgentKind::workers().into_iter().map(AgentKind::as_str).collect()
 }
 
 const TIERS: &[&str] = &["standard", "fast", "deep"];
@@ -453,6 +453,15 @@ impl Form {
                 Some("command") if empty("run") => at("run"),
                 _ => None,
             })
+    }
+
+    /// An agent of another computer, which this one may not have.
+    pub fn offer_kind(&mut self, kind: &str) {
+        if let Some(f) = self.fields.iter_mut().find(|f| f.label == "kind")
+            && !f.choices.iter().any(|c| c == kind)
+        {
+            f.choices.push(kind.to_owned());
+        }
     }
 
     /// Fill the field `label`; a choice takes only one of its choices.

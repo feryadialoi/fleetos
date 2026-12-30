@@ -8,10 +8,10 @@
 //! `models.currentModelId`, or by `session/set_config_option` with `configId: "model"`, where the
 //! session and the answer carry `configOptions`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use fleetos_proto::AgentKind;
-use fleetos_proto::agent::{self, SetModel};
+use fleetos_proto::agent::{self, SetModel, ToolName};
 use serde_json::{Value, json};
 
 use crate::{
@@ -45,6 +45,8 @@ pub struct Acp {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
+    /// Why it will never have a session.
+    refused: Option<String>,
     ready: bool,
     backlog: VecDeque<Command>,
     turn: Turn,
@@ -60,6 +62,9 @@ pub struct Acp {
     billed: f64,
     /// Tool calls announced `pending`, whose input is not whole yet: (call id, name, input).
     calls: Vec<(String, String, String)>,
+    /// The calls announced in this turn, by id. One an agent asked about first may only be told of
+    /// when it has ended.
+    seen: HashSet<String>,
     /// Narration streamed since the last tool call, reported as one paragraph at the next.
     said: String,
 }
@@ -81,6 +86,7 @@ impl Acp {
             next_id: 0,
             pending: HashMap::new(),
             session: None,
+            refused: None,
             ready: false,
             backlog: VecDeque::new(),
             turn: Turn::default(),
@@ -90,13 +96,82 @@ impl Acp {
             session_cost: None,
             billed: 0.0,
             calls: Vec::new(),
+            seen: HashSet::new(),
             said: String::new(),
         }
     }
 
-    /// Whether the model is one of the session's options rather than set by `session/set_model`.
-    fn by_option(&self) -> bool {
-        self.how.set_model == SetModel::Option
+    /// Take what the answer that opened the session says of its model, and ask for the wanted one.
+    fn opened(&mut self, msg: &Value, out: &mut Out) {
+        self.running = session_model(msg);
+        self.offered = offered_models(msg);
+        let sid = self.session.clone().unwrap_or_default();
+        let Some(m) = self.model.clone() else {
+            return self.become_ready(out);
+        };
+        let by_option = match self.how.set_model {
+            SetModel::Option => true,
+            SetModel::Method => false,
+            SetModel::Asked if self.offered.is_some() => false,
+            SetModel::Asked if model_option(msg).is_some() => true,
+            SetModel::Asked => {
+                let text = format!("model {m} not set: {} lets nobody choose its model here; it runs its default", self.kind);
+                out.event(Event::Note { text });
+                return self.become_ready(out);
+            }
+        };
+        let (method, params) = if by_option {
+            ("session/set_config_option", json!({ "sessionId": sid, "configId": "model", "value": m }))
+        } else {
+            ("session/set_model", json!({ "sessionId": sid, "modelId": m }))
+        };
+        self.request(method, params, Pending::SetModel, out);
+    }
+
+    /// The tool of a call, for the policy to judge. A title is mostly text the model wrote, so it
+    /// names a tool only for an agent known to fill it itself.
+    fn tool_of(&self, call: &Value) -> String {
+        let kind = || str_at(call, "/kind").unwrap_or("other").to_owned();
+        match self.how.tool {
+            ToolName::Kind => kind(),
+            ToolName::Name => str_at(call, "/name").map_or_else(kind, tool_named),
+            ToolName::Title => str_at(call, "/title")
+                .or_else(|| str_at(call, "/name"))
+                .or_else(|| str_at(call, "/kind"))
+                .unwrap_or("tool")
+                .to_owned(),
+        }
+    }
+
+    /// What a call works on: its input, or without one the files it names, and its title as words
+    /// of the agent.
+    fn input_of(&self, call: &Value) -> Option<Value> {
+        if let Some(input) = raw_input(call) {
+            return Some(input.clone());
+        }
+        if self.how.tool != ToolName::Kind {
+            return None;
+        }
+        let paths = |list: &str| -> Vec<&str> {
+            let list = call.pointer(list).and_then(Value::as_array);
+            list.into_iter().flatten().filter_map(|l| str_at(l, "/path")).collect()
+        };
+        let mut files = paths("/locations");
+        for p in paths("/content") {
+            if !files.contains(&p) {
+                files.push(p);
+            }
+        }
+        let mut said = serde_json::Map::new();
+        match files[..] {
+            [] => {}
+            [one] => drop(said.insert("path".into(), json!(one))),
+            _ => drop(said.insert("files".into(), files.iter().map(|p| json!({ "path": p })).collect())),
+        }
+        if let Some(title) = str_at(call, "/title") {
+            said.insert("title".into(), json!(title));
+        }
+        (!said.is_empty()).then_some(Value::Object(said))
     }
 
     /// A `tool_call`. An agent may announce a call `pending` before its input is whole (a shell
@@ -104,17 +179,24 @@ impl Acp {
     /// such a call waits for that update.
     fn tool_call(&mut self, u: &Value, out: &mut Out) {
         self.flush_said(out);
-        let name = str_at(u, "/title")
-            .or_else(|| str_at(u, "/name"))
-            .unwrap_or("tool")
-            .to_owned();
-        let detail = tool_input(u).unwrap_or_default();
-        match str_at(u, "/toolCallId") {
+        let name = self.shown(u);
+        let detail = self.input_of(u).as_ref().map(compact).unwrap_or_default();
+        let id = str_at(u, "/toolCallId");
+        self.seen.insert(id.unwrap_or_default().to_owned());
+        match id {
             Some(id) if str_at(u, "/status") == Some("pending") => {
                 self.calls.push((id.to_owned(), name, detail));
             }
             _ => out.event(Event::Tool { name, detail }),
         }
+    }
+
+    /// The name of a call in the feed, where nothing is decided by it.
+    fn shown(&self, call: &Value) -> String {
+        if self.how.tool == ToolName::Kind {
+            return self.tool_of(call);
+        }
+        str_at(call, "/title").or_else(|| str_at(call, "/name")).unwrap_or("tool").to_owned()
     }
 
     /// Report the narration streamed since the last tool call, if any.
@@ -131,19 +213,22 @@ impl Acp {
     /// A `tool_call_update`: the first one with an input, or the one that ends the call,
     /// reports a call that waited.
     fn tool_call_update(&mut self, u: &Value, out: &mut Out) {
-        let Some(at) = str_at(u, "/toolCallId")
-            .and_then(|id| self.calls.iter().position(|(call, ..)| call == id))
-        else {
-            return;
-        };
-        let input = tool_input(u);
+        let Some(id) = str_at(u, "/toolCallId") else { return };
         let ended = matches!(str_at(u, "/status"), Some("completed" | "failed"));
-        if input.is_some() || ended {
+        if !ended && raw_input(u).is_none() {
+            return;
+        }
+        let input = self.input_of(u).as_ref().map(compact);
+        if let Some(at) = self.calls.iter().position(|(call, ..)| call == id) {
             let (_, name, announced) = self.calls.remove(at);
             out.event(Event::Tool {
                 name,
                 detail: input.unwrap_or(announced),
             });
+        } else if ended && self.seen.insert(id.to_owned()) {
+            self.flush_said(out);
+            let name = self.shown(u);
+            out.event(Event::Tool { name, detail: input.unwrap_or_default() });
         }
     }
 
@@ -162,6 +247,31 @@ impl Acp {
         );
     }
 
+    /// Where a session is opened and with which tools.
+    fn place(&self) -> Value {
+        let servers = match &self.mcp {
+            Some(m) => json!([{
+                "name": "fleetos",
+                "command": m.exe.display().to_string(),
+                "args": ["mcp", "--kind", self.kind.as_str()],
+                "env": m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(),
+            }]),
+            None => json!([]),
+        };
+        json!({ "cwd": self.cwd, "mcpServers": servers })
+    }
+
+    /// It has no session and will not get one: what it is given fails at once, with its reason.
+    fn cannot_start(&mut self, error: &str, out: &mut Out) {
+        let agent = self.kind.agent();
+        let hint = agent.sign_in.as_deref().map(|s| format!(" If it is not signed in, {s}.")).unwrap_or_default();
+        self.refused = Some(format!("{} could not open a session: {error}.{hint}", agent.name));
+        self.ready = true;
+        while let Some(c) = self.backlog.pop_front() {
+            self.on_command(c, out);
+        }
+    }
+
     fn become_ready(&mut self, out: &mut Out) {
         self.ready = true;
         out.event(Event::Ready {
@@ -176,6 +286,7 @@ impl Acp {
     fn prompt(&mut self, text: String, out: &mut Out) {
         let sid = self.session.clone().unwrap_or_default();
         self.turn.start();
+        self.seen.clear();
         self.request(
             "session/prompt",
             json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }),
@@ -216,57 +327,39 @@ impl Acp {
     }
 
     fn on_response(&mut self, kind: Pending, msg: &Value, out: &mut Out) {
-        let error = msg.get("error").filter(|e| !e.is_null()).map(compact);
+        let error = msg.get("error").filter(|e| !e.is_null());
+        // Its own sentence, with what it adds to it.
+        let error = error.map(|e| match (str_at(e, "/message"), e.get("data").filter(|d| !d.is_null())) {
+            (Some(said), None) => said.to_owned(),
+            _ => compact(e),
+        });
         match kind {
             Pending::Init => {
                 if let Some(e) = error {
                     out.event(Event::Note {
                         text: format!("initialize failed: {e}"),
                     });
+                    self.cannot_start(&e, out);
                     return;
                 }
-                let servers = match &self.mcp {
-                    Some(m) => json!([{
-                        "name": "fleetos",
-                        "command": m.exe.display().to_string(),
-                        "args": ["mcp", "--kind", self.kind.as_str()],
-                        "env": m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(),
-                    }]),
-                    None => json!([]),
-                };
-                let cwd = self.cwd.clone();
                 self.can_load = msg
                     .pointer("/result/agentCapabilities/loadSession")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if let Some(session) = self.resume.clone() {
-                    if self.can_load {
-                        self.request(
-                            "session/load",
-                            json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
-                            Pending::LoadSession,
-                            out,
-                        );
-                    } else {
-                        out.event(Event::Note {
-                            text:
-                                "ACP agent does not support loadSession; prior context was not kept"
-                                    .into(),
-                        });
-                        self.request(
-                            "session/new",
-                            json!({"cwd": cwd, "mcpServers": servers}),
-                            Pending::NewSession,
-                            out,
-                        );
+                match self.resume.clone() {
+                    Some(session) if self.can_load => {
+                        let mut params = self.place();
+                        params["sessionId"] = json!(session);
+                        self.request("session/load", params, Pending::LoadSession, out);
                     }
-                } else {
-                    self.request(
-                        "session/new",
-                        json!({"cwd": cwd, "mcpServers": servers}),
-                        Pending::NewSession,
-                        out,
-                    );
+                    resume => {
+                        if resume.is_some() {
+                            out.event(Event::Note {
+                                text: "ACP agent does not support loadSession; prior context was not kept".into(),
+                            });
+                        }
+                        self.request("session/new", self.place(), Pending::NewSession, out);
+                    }
                 }
             }
             Pending::NewSession => {
@@ -274,58 +367,23 @@ impl Acp {
                     out.event(Event::Note {
                         text: format!("session/new failed: {e}"),
                     });
+                    self.cannot_start(&e, out);
                     return;
                 }
                 self.session = str_at(msg, "/result/sessionId").map(str::to_owned);
-                self.running = session_model(msg);
-                self.offered = offered_models(msg);
-                let sid = self.session.clone().unwrap_or_default();
-                match self.model.clone() {
-                    Some(m) if self.by_option() => self.request(
-                        "session/set_config_option",
-                        json!({ "sessionId": sid, "configId": "model", "value": m }),
-                        Pending::SetModel,
-                        out,
-                    ),
-                    Some(m) => self.request(
-                        "session/set_model",
-                        json!({ "sessionId": sid, "modelId": m }),
-                        Pending::SetModel,
-                        out,
-                    ),
-                    None => self.become_ready(out),
-                }
+                self.opened(msg, out);
             }
             Pending::LoadSession => {
                 if let Some(e) = error {
+                    // A new session still does the work; without one nothing would.
                     out.event(Event::Note {
-                        text: format!("session/load failed: {e}"),
+                        text: format!("its earlier session could not be opened, so it starts anew without what was said there: {e}"),
                     });
+                    self.request("session/new", self.place(), Pending::NewSession, out);
                     return;
                 }
                 self.session = self.resume.clone();
-                self.running = session_model(msg);
-                self.offered = offered_models(msg);
-                let sid = self.session.clone().unwrap_or_default();
-                if let Some(m) = self.model.clone() {
-                    if self.by_option() {
-                        self.request(
-                            "session/set_config_option",
-                            json!({"sessionId": sid, "configId": "model", "value": m}),
-                            Pending::SetModel,
-                            out,
-                        );
-                    } else {
-                        self.request(
-                            "session/set_model",
-                            json!({"sessionId": sid, "modelId": m}),
-                            Pending::SetModel,
-                            out,
-                        );
-                    }
-                } else {
-                    self.become_ready(out);
-                }
+                self.opened(msg, out);
             }
             Pending::SetModel => {
                 match error {
@@ -385,6 +443,15 @@ impl Acp {
                     self.prompt(crate::go_on_after_denial(&why), out);
                     return;
                 }
+                // Some agents end a turn as gone well when it could not even start.
+                let nothing = text.trim().is_empty();
+                let said_so = self.how.failed.as_deref().is_some_and(|f| text.trim_start().starts_with(f));
+                let (outcome, text) = if outcome == Outcome::Done && self.seen.is_empty() && (nothing || said_so) {
+                    let why = format!("{} ended its turn without saying or doing anything; is it signed in, with a model it may use?", self.kind.agent().name);
+                    (Outcome::Failed, if nothing { why } else { text })
+                } else {
+                    (outcome, text)
+                };
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
@@ -415,9 +482,17 @@ fn tool_named(name: &str) -> String {
     }
 }
 
-/// The input of a tool call or of an update to one, shortened for display.
-fn tool_input(u: &Value) -> Option<String> {
-    u.get("rawInput").or_else(|| u.get("args")).map(compact)
+/// The input of a tool call or of an update to one, when it has one.
+fn raw_input(u: &Value) -> Option<&Value> {
+    let input = u.get("rawInput").or_else(|| u.get("args"))?;
+    let empty = input.is_null() || input.as_object().is_some_and(serde_json::Map::is_empty);
+    (!empty).then_some(input)
+}
+
+/// The session option that is its model, when it has one.
+fn model_option(response: &Value) -> Option<&Value> {
+    let options = response.pointer("/result/configOptions")?.as_array()?;
+    options.iter().find(|o| str_at(o, "/id") == Some("model"))
 }
 
 /// The model ids a response that describes the session offers, when it lists them.
@@ -432,14 +507,45 @@ fn offered_models(response: &Value) -> Option<Vec<String>> {
     )
 }
 
-/// The current model in a response that describes the session.
-fn session_model(response: &Value) -> Option<String> {
-    str_at(response, "/result/models/currentModelId")
-        .or_else(|| {
-            let options = response.pointer("/result/configOptions")?.as_array()?;
-            let model = options.iter().find(|o| str_at(o, "/id") == Some("model"))?;
-            str_at(model, "/currentValue")
+/// What `initialize` tells the agent of FleetOS.
+pub(crate) fn hello() -> Value {
+    json!({
+        "protocolVersion": 1,
+        // No fs or terminal: the agent uses its own tools, FleetOS only relays.
+        "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+        "clientInfo": { "name": "fleetos", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// The models a response that describes the session offers, as (id, name).
+pub(crate) fn models_of(response: &Value) -> Vec<(String, String)> {
+    let named = |list: &Value, id: &str| -> Vec<(String, String)> {
+        let list = list.as_array().into_iter().flatten();
+        list.filter_map(|m| {
+            let id = str_at(m, id)?;
+            Some((id.to_owned(), str_at(m, "/name").unwrap_or(id).to_owned()))
         })
+        .collect()
+    };
+    match response.pointer("/result/models/availableModels") {
+        Some(list) => named(list, "/modelId"),
+        // Its values, which an agent may also put in groups.
+        None => model_option(response).and_then(|o| o.get("options")).and_then(Value::as_array).map_or_else(Vec::new, |options| {
+            options
+                .iter()
+                .flat_map(|o| match o.get("options") {
+                    Some(group) => named(group, "/value"),
+                    None => named(&json!([o]), "/value"),
+                })
+                .collect()
+        }),
+    }
+}
+
+/// The current model in a response that describes the session.
+pub(crate) fn session_model(response: &Value) -> Option<String> {
+    str_at(response, "/result/models/currentModelId")
+        .or_else(|| str_at(model_option(response)?, "/currentValue"))
         .map(str::to_owned)
 }
 
@@ -481,12 +587,7 @@ impl Protocol for Acp {
     fn on_start(&mut self, out: &mut Out) {
         self.request(
             "initialize",
-            json!({
-                "protocolVersion": 1,
-                // No fs or terminal: the agent uses its own tools, FleetOS only relays.
-                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
-                "clientInfo": { "name": "fleetos", "version": env!("CARGO_PKG_VERSION") },
-            }),
+            hello(),
             Pending::Init,
             out,
         );
@@ -506,24 +607,17 @@ impl Protocol for Acp {
                     .pointer("/params/toolCall")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let named = str_at(&call, "/name").filter(|_| self.how.tool_names);
-                let tool = match named {
-                    Some(name) => tool_named(name),
-                    None => str_at(&call, "/title")
-                        .or_else(|| str_at(&call, "/name"))
-                        .or_else(|| str_at(&call, "/kind"))
-                        .unwrap_or("tool")
-                        .to_owned(),
-                };
-                let asked = call.get("rawInput").or_else(|| call.get("args"));
-                let detail = asked.map(compact).unwrap_or_default();
-                let full = asked.map(text_of).unwrap_or_default();
+                let tool = self.tool_of(&call);
+                let asked = self.input_of(&call);
+                let detail = asked.as_ref().map(compact).unwrap_or_default();
+                let full = asked.as_ref().map(text_of).unwrap_or_default();
                 let options = msg
                     .pointer("/params/options")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                if self.bypass && self.how.bypass_here {
+                // One without a flag of its own for bypass still asks: answered here then.
+                if self.bypass && self.how.bypass_args.is_empty() {
                     let result = answer(&options, true);
                     out.write(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
                     return;
@@ -573,6 +667,12 @@ impl Protocol for Acp {
     fn on_command(&mut self, cmd: Command, out: &mut Out) {
         if !self.ready {
             self.backlog.push_back(cmd);
+            return;
+        }
+        if let Some(why) = &self.refused {
+            if matches!(cmd, Command::Prompt(_) | Command::Steer(_)) {
+                out.event(Event::TurnEnded { outcome: Outcome::Failed, text: why.clone(), usage: None });
+            }
             return;
         }
         match cmd {

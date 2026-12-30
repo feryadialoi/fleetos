@@ -29,7 +29,7 @@ function item(key, { kind, title, word = '', tone = '', sub = '', open, chosen: 
     },
     draw: (c) => {
       c.open = open;
-      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(AGENTS[kind] ? [mark(kind)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
+      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(Object.hasOwn(AGENTS, kind || '') ? [mark(kind)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
       set(c.title, title);
       set(c.word, word);
       c.word.className = `state t-${tone}`;

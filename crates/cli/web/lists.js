@@ -15,13 +15,47 @@ function h(tag, attrs = {}, ...kids) {
 const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
 
 // Each kind of agent: its name and its mark. One without a mark of its own shows its first letter.
+// The agents a person brings are added to it as their computers tell of them (`learn`).
 const AGENTS = {
   claude: ['Claude', '/logo/claude.svg'], agy: ['Antigravity', '/logo/agy.png'], agentos: ['AgentOS', '/logo/agentos.svg'],
-  opencode: ['OpenCode', '/logo/opencode.svg'], codex: ['Codex'], pi: ['Pi'],
+  opencode: ['OpenCode', '/logo/opencode.svg'], codex: ['Codex', '/logo/codex.svg'], pi: ['Pi', '/logo/pi.svg'],
+  gemini: ['Gemini CLI', '/logo/gemini.svg'], copilot: ['GitHub Copilot', '/logo/copilot.svg'], mimo: ['MiMo'],
+  qwen: ['Qwen Code', '/logo/qwen.svg'], kimi: ['Kimi', '/logo/kimi.svg'], cursor: ['Cursor', '/logo/cursor.svg'], droid: ['Droid'],
 };
+const agentName = (kind) => (Object.hasOwn(AGENTS, kind) ? AGENTS[kind][0] : kind);
 function mark(kind) {
-  const [name, src] = AGENTS[kind];
-  return src ? h('img', { class: 'mark', src, alt: '' }) : h('i', { class: 'mark letter', 'data-letter': name[0], 'aria-hidden': 'true' });
+  const src = Object.hasOwn(AGENTS, kind) && AGENTS[kind][1];
+  return src ? h('img', { class: 'mark', src, alt: '' }) : h('i', { class: 'mark letter', 'data-letter': cap(agentName(kind))[0], 'aria-hidden': 'true' });
+}
+
+// The agents of each computer ('' is this one), as it told: `{ agents, problems }`. One with an
+// older FleetOS has an empty answer, and the agents in daily use.
+const here = new Map(), DAILY = ['claude', 'agy', 'agentos'];
+const agentOn = (host, kind) => here.get(host)?.agents?.find((a) => a.id === kind);
+/** The agents to choose from for work on the computer `host`. */
+function offered(host) {
+  const can = here.get(host)?.agents?.filter((a) => a.on && a.found && a.works && a.on_page).map((a) => a.id);
+  return can?.length ? can : DAILY;
+}
+async function learn(host) {
+  const asked = {};
+  here.set(host, asked);
+  try {
+    const got = await call('settings', { op: 'agents', ...(host ? { host } : {}) });
+    // Another question was asked meanwhile, or the computer went away.
+    if (here.get(host) !== asked) return;
+    for (const a of got.agents) if (a.on) AGENTS[a.id] = [a.name, a.picture || AGENTS[a.id]?.[1]];
+    here.set(host, got);
+  } catch { return; }
+  dispatchEvent(new Event('agents'));
+}
+/** Ask each computer that can be reached and was not asked yet; forget one that is away. */
+function learnAll() {
+  for (const c of board.computers) {
+    const host = c.id === board.host ? '' : c.id;
+    if (host && (!c.joined || c.away || c.state === 'offline')) here.delete(host);
+    else if (!here.has(host)) learn(host);
+  }
 }
 /** The kind of the agent `id`, such as claude.fix-login; nothing for a name that is no agent's. */
 const kindOf = (id) => { const [kind, rest] = id.split(/\.(.*)/s); return rest && Object.hasOwn(AGENTS, kind) ? kind : null; };

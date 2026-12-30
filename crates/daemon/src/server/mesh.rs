@@ -211,6 +211,12 @@ pub(super) fn supervised_from(supervisor: &str, host: &str) -> bool {
     supervisor.split_once('@').is_some_and(|(_, h)| h == host)
 }
 
+/// The answer for an agent only the asking computer knows (specs/own-agents.md R-013).
+fn unknown_agent(id: &str) -> Value {
+    let here = AgentKind::workers().iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ");
+    json!({ "ok": false, "reason": "unknown_agent", "message": format!("this computer has no agent called {id}; it has {here}") })
+}
+
 pub(super) fn refusal(e: &RpcError) -> Value {
     json!({ "ok": false, "reason": e.reason().unwrap_or("error"), "message": e.message })
 }
@@ -535,6 +541,7 @@ impl Daemon {
                 }
             }
             Some("deliver") => match serde_json::from_value::<Envelope>(req["envelope"].clone()) {
+                Ok(Envelope { to: Address::Kind { kind, .. }, .. }) if !kind.is_there() => unknown_agent(kind.as_str()),
                 Ok(env) => match self.receive(from, env) {
                     Ok(v) => v,
                     Err(e) => {
@@ -547,9 +554,10 @@ impl Daemon {
                 }
             },
             Some("peers") => {
-                let kind = req["kind"]
-                    .as_str()
-                    .and_then(|k| k.parse::<AgentKind>().ok());
+                let kind = match req["kind"].as_str().map(|k| k.parse::<AgentKind>()) {
+                    Some(Err(_)) => return unknown_agent(req["kind"].as_str().unwrap_or_default()),
+                    kind => kind.and_then(Result::ok),
+                };
                 match self.store().endpoints(kind, req["project"].as_str()) {
                     Ok(eps) => json!({ "ok": true, "peers": eps }),
                     Err(e) => refusal(&store_err(e)),

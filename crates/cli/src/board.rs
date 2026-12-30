@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fleetos_daemon::Client;
+use fleetos_daemon::{Client, is_unnamed, only_words};
 use fleetos_daemon::cron::Cron;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
@@ -500,8 +500,11 @@ impl Desk<'_> {
     }
 
     fn ask(&self, a: &Value) -> Value {
+        // All the agent sent is its own description: shown as that (specs/own-agents.md R-007).
+        let words = only_words(&text(a, "detail"));
         json!({
-            "request": a["request_id"], "tool": a["tool"], "text": call_text(a), "full": a["full"],
+            "words": words.is_some(), "unnamed": is_unnamed(&text(a, "tool")),
+            "request": a["request_id"], "tool": a["tool"], "text": words.unwrap_or_else(|| call_text(a)), "full": a["full"],
             // Raised with fleetos_request_approval: a question, not a tool call.
             "question": text(a, "tool") == "request_approval",
             "mine": text(a, "approvals") != "supervisor",

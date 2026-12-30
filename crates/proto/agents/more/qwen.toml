@@ -1,0 +1,7 @@
+name = "Qwen Code"
+run = "qwen"
+acp = "qwen --acp"
+provider = "Alibaba"
+mark = "◈"
+color = 99
+sign_in = "run `qwen` once"

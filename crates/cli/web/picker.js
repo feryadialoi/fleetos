@@ -2,8 +2,6 @@
 // Which agent, model and effort new work gets: a button that opens a list over the box. The
 // models are what the computer the work goes to offers (specs/web-console.md R-018).
 
-// The agents in daily use; every other kind is under More choices.
-const KINDS = ['claude', 'agy', 'agentos'].map((k) => [k, ...AGENTS[k]]);
 const TIERS = [['standard', 'Standard', 'Everyday work'], ['deep', 'Deep', 'Hard problems'], ['fast', 'Fast', 'Small, quick jobs']];
 const EFFORTS = { none: 'None', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 // A list this long gets a search field.
@@ -34,6 +32,8 @@ function families(models) {
 const SIGNED_OUT = /sign in|log ?in|not logged in|auth/i, NO_MODELS = /listed no models/;
 /** Why an agent cannot work on a computer: what its CLI said, without the command and the exit status. */
 function whyNot(why, kindName) {
+  const how = why.match(/may need its sign-in: (.+?)\.?$/s);
+  if (how) return `It may need its sign-in: on that computer, ${how[1].replaceAll('`', '')}.`;
   if (SIGNED_OUT.test(why)) return `Sign in to ${kindName} in a terminal on that computer first.`;
   if (NO_MODELS.test(why)) return `It has no model to run there. Give it one in ${kindName}'s own settings on that computer.`;
   return cap(why.replace(/^.*? failed \(exit status: \d+\):\s*/s, '').replace(/^Error:\s*/, '')).replace(/([^.!?])$/, '$1.');
@@ -46,15 +46,14 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
   let chosen = { kind: 'claude', tier: 'standard', model: null, effort: null };
   if (keeps) try {
     const kept = JSON.parse(localStorage.getItem('fleetos-agent'));
-    if (KINDS.some(([k]) => k === kept?.kind) && (kept.model || TIERS.some(([t]) => t === kept.tier))) chosen = { ...chosen, ...kept };
+    if (typeof kept?.kind === 'string' && (kept.model || TIERS.some(([t]) => t === kept.tier))) chosen = { ...chosen, ...kept };
   } catch { /* nothing kept that can be read */ }
   const lists = new Map();
   let shown = chosen.kind, wasOpen = false;
 
-  const logo = h('img', { alt: '', width: 16, height: 16 }), name = h('span', { class: 'picked' });
+  const logo = h('span', { class: 'who' }), name = h('span', { class: 'picked' });
   const button = h('button', { type: 'button', class: 'pick drop agent-pick', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onpointerdown: () => { wasOpen = panel.matches(':popover-open'); }, onclick: () => { if (!wasOpen) open(); wasOpen = false; } }, logo, name);
-  const kinds = h('div', { class: 'kinds', role: 'tablist', 'aria-label': 'Agent' }, KINDS.map(([k, label, src]) =>
-    h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, h('img', { src, alt: '', width: 20, height: 20 }), label)));
+  const kinds = h('div', { class: 'kinds', role: 'tablist', 'aria-label': 'Agent' });
   const search = h('input', { class: 'ds-input', type: 'search', placeholder: 'Search models', 'aria-label': 'Search models', autocomplete: 'off', spellcheck: 'false', oninput: () => draw() });
   const list = h('div', { class: 'models', role: 'listbox', 'aria-label': 'Model' }), effort = h('div', { class: 'efforts', role: 'group', 'aria-label': 'Effort' });
   const panel = h('div', { class: 'pop split', popover: 'auto', role: 'dialog', 'aria-label': 'Which agent and model' }, kinds, h('div', { class: 'offer' }, search, list, effort));
@@ -72,6 +71,9 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
   // A model the computer does not offer gives way to the standard tier, and stays chosen.
   function current() {
     const got = listOf(chosen.kind)?.got;
+    // So does an agent it does not have.
+    const can = offered(computer());
+    if (!can.includes(chosen.kind)) return { kind: can[0], tier: 'standard', model: null, effort: null };
     const gone = chosen.model && got && !got.models.some((m) => m.id === chosen.model);
     return gone ? { kind: chosen.kind, tier: 'standard', model: null, effort: null } : chosen;
   }
@@ -119,20 +121,27 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
 
   function draw() {
     const c = current(), its = listOf(c.kind)?.got;
-    const [, label, src] = KINDS.find(([k]) => k === c.kind);
-    if (logo.getAttribute('src') !== src) logo.src = src;
+    const label = agentName(c.kind), sig = `${c.kind} ${AGENTS[c.kind]?.[1]}`;
+    if (logo.dataset.sig !== sig) { logo.dataset.sig = sig; logo.replaceChildren(mark(c.kind)); }
     const model = c.model || its?.tiers?.[c.tier]?.model;
-    const text = listOf(c.kind)?.error ? `${label} is not ready` : (model ? nameOf(its, model) : its ? label : `${label}, ${c.tier}`) + (c.effort ? `, ${(EFFORTS[c.effort] || c.effort).toLowerCase()}` : '');
+    const text = listOf(c.kind)?.error ? `${label} is not ready` : (model ? nameOf(its, model) : its ? 'Its own model' : `${label}, ${c.tier}`) + (c.effort ? `, ${(EFFORTS[c.effort] || c.effort).toLowerCase()}` : '');
     set(name, text);
     button.setAttribute('aria-label', `Agent: ${label}, ${text}`);
     button.title = text;
     if (!panel.matches(':popover-open')) return;
 
+    const can = offered(computer()), names = can.map((k) => AGENTS[k]).join();
+    if (kinds.dataset.sig !== names) {
+      const on = kinds.contains(document.activeElement);
+      kinds.dataset.sig = names;
+      kinds.replaceChildren(...can.map((k) => h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, mark(k), agentName(k))));
+      if (on) kinds.querySelector(`[data-kind="${shown}"]`)?.focus();
+    }
     for (const b of kinds.children) b.setAttribute('aria-selected', String(b.dataset.kind === shown));
     const at = listOf(shown) || {}, got = at.got;
     search.hidden = !(got?.families.length > MANY);
     const focus = list.contains(document.activeElement) ? [...list.querySelectorAll('button')].indexOf(document.activeElement) : -1;
-    const kindName = KINDS.find(([k]) => k === shown)[1];
+    const kindName = agentName(shown);
     if (at.error) {
       list.replaceChildren(h('p', { class: 'said' }, h('b', {}, `${kindName} is not ready on ${pc(computer())}`), whyNot(at.error, kindName), board?.computers.some((x) => x.joined) ? ' Or do the work on another computer.' : null), btn('Try again', () => load(shown)));
     } else if (!got) {
@@ -150,13 +159,13 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
     }
     if (focus >= 0) list.querySelectorAll('button')[focus]?.focus();
     // Only for the agent that is chosen: another one's comes with choosing it.
-    const can = shown === c.kind ? effortsOf(got, c) : [];
-    effort.hidden = !can.length;
+    const levels = shown === c.kind ? effortsOf(got, c) : [];
+    effort.hidden = !levels.length;
     const usual = c.tier && got?.tiers?.[c.tier]?.effort;
     // Where the effort is part of the model, choosing one chooses that model.
     const id = c.model || got?.tiers?.[c.tier]?.model, f = familyOf(got, id), own = Boolean(f?.each.length);
     const has = own ? within(f, id) : c.effort || null;
-    effort.replaceChildren(h('span', {}, 'Effort'), ...(own ? can : [null, ...can]).map((e) =>
+    effort.replaceChildren(h('span', {}, 'Effort'), ...(own ? levels : [null, ...levels]).map((e) =>
       h('button', { type: 'button', 'aria-pressed': String(has === e), onclick: (ev) => { const i = [...effort.children].indexOf(ev.currentTarget); chosen = own ? { kind: c.kind, tier: null, model: f.ids[e], effort: null } : { ...c, effort: e }; keep(); effort.children[i].focus(); } },
         e ? EFFORTS[e] || e : usual ? `Usual, ${(EFFORTS[usual] || usual).toLowerCase()}` : 'Usual')));
   }
@@ -188,15 +197,19 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
   addEventListener('resize', fit);
 
   let at = null;
+  function follow() {
+    const { kind } = current(), key = `${computer()}|${kind}`;
+    if (key === at) return;
+    at = key;
+    if (!lists.has(key)) load(kind); else draw();
+  }
+  // A computer told which agents it has: what was read of one that changed is old.
+  const told = () => { for (const [key, l] of lists) if (l.error) lists.delete(key); at = null; follow(); draw(); };
+  addEventListener('agents', told);
   return {
     button,
     /** The work goes to another computer, or the page just opened: read what is offered there. */
-    follow() {
-      const key = `${computer()}|${chosen.kind}`;
-      if (key === at) return;
-      at = key;
-      if (!lists.has(key)) load(chosen.kind); else draw();
-    },
+    follow,
     /** True, and the reason shown, when the chosen agent surely cannot work there. */
     refuses() {
       const { kind } = current(), why = listOf(kind)?.error;
@@ -212,14 +225,13 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
     },
     /** Take `agent` as it was kept somewhere else; no choice of the person here. */
     put(agent) {
-      if (!KINDS.some(([k]) => k === agent.kind)) return;
       chosen = { kind: agent.kind, tier: agent.tier || (agent.model ? null : 'standard'), model: agent.model || null, effort: agent.effort || null };
-      this.follow();
+      follow();
       draw();
     },
-    name: () => AGENTS[current().kind][0],
+    name: () => agentName(current().kind),
     /** Its page is closed. */
-    gone() { panel.remove(); removeEventListener('resize', fit); },
+    gone() { panel.remove(); removeEventListener('resize', fit); removeEventListener('agents', told); },
     /** What to start: its kind, and a tier or a model, and an effort. */
     value: () => { const { kind, tier, model, effort: e } = current(); return { kind, tier, model, effort: e }; },
   };

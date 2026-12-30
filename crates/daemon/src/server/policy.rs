@@ -205,6 +205,9 @@ fn decide_with(
     if tool_allowed(allow_tools, tool) {
         return Decision::Allow("allowed_tool".into());
     }
+    if is_unnamed(tool) {
+        return Decision::Ask(UNNAMED.into());
+    }
     if is_file_call(tool, detail) {
         if is_read(tool, detail) {
             return decide_read(cwd, detail, home, extra);
@@ -318,6 +321,13 @@ pub fn subject(tool: &str, detail: &str) -> Subject {
     Subject::Other
 }
 
+/// What an agent wrote of a call whose data it did not send, when that is all there is: text of the
+/// model, which decides nothing (specs/own-agents.md R-007).
+pub fn only_words(detail: &str) -> Option<String> {
+    let data = serde_json::from_str::<serde_json::Map<String, Value>>(detail).ok()?;
+    if data.len() == 1 { data.get("title")?.as_str().map(str::to_owned) } else { None }
+}
+
 /// The string value of `"key"` in a JSON text that was cut off inside that value.
 fn cut_json_string_field(raw: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
@@ -395,9 +405,19 @@ fn is_shell_call(tool: &str, detail: &str) -> bool {
     is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS)
 }
 
+/// Whether the agent gave no name of the tool, only the kind ACP has for what fits no other
+/// (specs/own-agents.md R-007): any tool of any server can be behind it.
+pub fn is_unnamed(tool: &str) -> bool {
+    matches!(tool, "other" | "fetch" | "think" | "switch_mode")
+}
+
+const UNNAMED: &str = "the agent does not say which tool this is";
+
 fn is_edit_tool(tool: &str) -> bool {
     matches!(
         tool,
+        // ACP's kinds beside `edit`: they change files though their input is only a path.
+        "delete" | "move" |
         "Edit"
             | "Write"
             | "MultiEdit"
@@ -832,6 +852,10 @@ fn held_with(
 ) -> Option<String> {
     if let Some(why) = &hold.all {
         return Some(why.clone());
+    }
+    // A rule for an MCP tool may be about this one, and nothing here can tell.
+    if is_unnamed(tool) && !hold.mcps.is_empty() {
+        return Some(UNNAMED.into());
     }
     let rule = |src: &str| Some(format!("matched hold rule: {src}"));
     match parse(tool, detail) {

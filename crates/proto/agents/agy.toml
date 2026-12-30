@@ -6,9 +6,10 @@ mark = "▲"
 color = 75
 efforts = ["none", "low", "medium", "high", "xhigh", "max"]
 models = ["models"]
+own_model = false
 tools = "own"
 terminal = true
-warm = true
+one_shot = true
 streams = false
 # Its hooks cannot start a turn while the session is idle.
 pane_nudge = true
@@ -22,6 +23,7 @@ bypass_args = ["--dangerously-skip-permissions"]
 # Seen on 2026-11-29: it answers `{}` even for a model it does not have. After a denied request it
 # ends the turn at once with no text.
 set_model = "method"
+tool = "title"
 
 [tiers.deep]
 model = "gemini-4-neon-high"

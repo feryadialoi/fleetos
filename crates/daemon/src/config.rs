@@ -80,12 +80,25 @@ use std::path::Path;
 use fleetos_proto::{AgentKind, Limits, ModelChoice, Permissions, Tier};
 use serde::Deserialize;
 
+/// A table by agent. A person's own agent whose file is broken does not make the config wrong.
+fn by_agent<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(d: D) -> Result<HashMap<AgentKind, V>, D::Error> {
+    let by_id = HashMap::<String, V>::deserialize(d)?;
+    let named = |(id, v): (String, V)| Ok((AgentKind::configured(&id).map_err(serde::de::Error::custom)?, v));
+    by_id.into_iter().map(named).collect()
+}
+
+fn agents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AgentKind>, D::Error> {
+    let ids = Vec::<String>::deserialize(d)?;
+    ids.iter().map(|id| AgentKind::configured(id).map_err(serde::de::Error::custom)).collect()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct WakeConfig {
     pub enabled: bool,
     pub attach_mcp: bool,
     /// Kinds the user registered `fleetos mcp` for in their own MCP config.
+    #[serde(deserialize_with = "agents")]
     pub registered: Vec<AgentKind>,
     /// Seconds a woken agent's process is kept after its last turn, so the next ask to it
     /// skips the cold start (DESIGN.md section 16.9). 0 turns it off.
@@ -366,6 +379,7 @@ pub struct WorkersConfig {
     pub close_idle_s: u64,
     /// Kinds whose workers run their real TUI in a terminal fleetosd holds, which a person can
     /// join with `fleetos attach`, rather than headless: `claude` and `agy` can.
+    #[serde(deserialize_with = "agents")]
     pub terminal: Vec<AgentKind>,
 }
 
@@ -392,7 +406,7 @@ pub struct Tiers {
     /// own `allow_default_model` does. Off: such a spawn is refused.
     #[serde(default)]
     pub allow_default_model: bool,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "by_agent")]
     pub kinds: HashMap<AgentKind, HashMap<Tier, TierModel>>,
 }
 
@@ -408,6 +422,7 @@ pub struct Config {
     pub policy: PolicyConfig,
     pub wake: WakeConfig,
     pub limits: Limits,
+    #[serde(deserialize_with = "by_agent")]
     pub programs: HashMap<AgentKind, String>,
     /// kind -> tier -> model. Merged over the built-in tiers.
     pub tiers: Tiers,
@@ -450,7 +465,7 @@ impl Config {
         self.programs
             .get(&kind)
             .cloned()
-            .unwrap_or_else(|| kind.agent().run.clone())
+            .unwrap_or_else(|| kind.agent().worker_program().to_owned())
     }
 }
 

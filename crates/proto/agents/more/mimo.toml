@@ -1,0 +1,14 @@
+# Tried on 2026-12-30 with 0.1.15, which is made from OpenCode and says so of itself.
+name = "MiMo"
+run = "mimo"
+mark = "◉"
+color = 208
+sign_in = "run `mimo auth login`"
+
+[acp]
+args = ["acp"]
+
+# As OpenCode, it runs every tool unasked unless its config says "ask".
+[acp.config]
+env = "MIMOCODE_CONFIG_CONTENT"
+ask = { permission = { bash = "ask", edit = "ask" } }

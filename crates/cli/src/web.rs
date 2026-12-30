@@ -67,13 +67,21 @@ const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
-/// The marks of Claude (Simple Icons, CC0) and Antigravity.
-const CLAUDE_LOGO: &str = include_str!("../web/logo/claude.svg");
-const AGY_LOGO: &[u8] = include_bytes!("../web/logo/agy.png");
-const OPENCODE_LOGO: &str = include_str!("../web/logo/opencode.svg");
-/// FleetOS's own: the tab icon, the console's header and the pages before it.
-const FLEETOS_LOGO: &str = include_str!("../web/logo/fleetos.svg");
-const AGENTOS_LOGO: &str = include_str!("../web/logo/agentos.svg");
+/// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.47), and its own.
+const LOGOS: [(&str, &[u8]); 12] = [
+    ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
+    ("agy.png", include_bytes!("../web/logo/agy.png")),
+    ("claude.svg", include_bytes!("../web/logo/claude.svg")),
+    ("codex.svg", include_bytes!("../web/logo/codex.svg")),
+    ("copilot.svg", include_bytes!("../web/logo/copilot.svg")),
+    ("cursor.svg", include_bytes!("../web/logo/cursor.svg")),
+    ("fleetos.svg", include_bytes!("../web/logo/fleetos.svg")),
+    ("gemini.svg", include_bytes!("../web/logo/gemini.svg")),
+    ("kimi.svg", include_bytes!("../web/logo/kimi.svg")),
+    ("opencode.svg", include_bytes!("../web/logo/opencode.svg")),
+    ("pi.svg", include_bytes!("../web/logo/pi.svg")),
+    ("qwen.svg", include_bytes!("../web/logo/qwen.svg")),
+];
 const DS_CSS: &str = include_str!("../web/ds.css");
 const APP_CSS: &str = include_str!("../web/app.css");
 const XTERM_JS: &str = include_str!("../web/vendor/xterm.js");
@@ -359,6 +367,10 @@ impl Web {
                 self.follow_joined(e["worker"].as_str().unwrap_or(""));
             }
         }
+        // Not for the feed: a page asks that computer for its agents again.
+        let before = got.len();
+        got.retain(|e| e["kind"] != json!("agents_changed"));
+        let agents = (got.len() < before).then(|| label.unwrap_or(""));
         // The tasks these events are of: an open work view of one reads it again.
         let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(Value::is_string).collect();
         let mut shown = Vec::new();
@@ -375,7 +387,7 @@ impl Web {
             }
         }
         // No page open is no error.
-        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks }));
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "agents": agents }));
     }
 
     /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
@@ -463,11 +475,6 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
-        "claude.svg" => asset("image/svg+xml", CLAUDE_LOGO),
-        "agy.png" => asset("image/png", AGY_LOGO),
-        "opencode.svg" => asset("image/svg+xml", OPENCODE_LOGO),
-        "fleetos.svg" => asset("image/svg+xml", FLEETOS_LOGO),
-        "agentos.svg" => asset("image/svg+xml", AGENTOS_LOGO),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
         "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
@@ -476,6 +483,16 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "addon-fit.js" => asset("text/javascript; charset=utf-8", FIT_JS),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn logo(State(web): Shared, headers: HeaderMap, axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    if let Err(code) = web.own_host(&headers) {
+        return code.into_response();
+    }
+    let Some((name, picture)) = LOGOS.iter().find(|(n, _)| *n == name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    asset(if name.ends_with(".png") { "image/png" } else { "image/svg+xml" }, *picture)
 }
 
 /// Why it did not work, for the page to show. Never a 502: Cloudflare puts its own page in place
@@ -940,6 +957,9 @@ impl Web {
         };
         let agent = r.values.get("kind").and_then(Value::as_str).unwrap_or(&r.agent);
         if !agent.is_empty() {
+            if !r.host.is_empty() {
+                form.offer_kind(agent);
+            }
             form.set("kind", agent)?;
         }
         if let Some(kind) = form.wants_models() {
@@ -1307,6 +1327,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     // Sessions that open, close, or get a title or a turn.
     kinds.extend(events::SESSIONS);
     kinds.push("session_changed");
+    kinds.push("agents_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,
@@ -1346,11 +1367,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
-        .route("/logo/claude.svg", get(|s, h| static_file(s, h, "claude.svg")))
-        .route("/logo/agy.png", get(|s, h| static_file(s, h, "agy.png")))
-        .route("/logo/opencode.svg", get(|s, h| static_file(s, h, "opencode.svg")))
-        .route("/logo/fleetos.svg", get(|s, h| static_file(s, h, "fleetos.svg")))
-        .route("/logo/agentos.svg", get(|s, h| static_file(s, h, "agentos.svg")))
+        .route("/logo/{name}", get(logo))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
         .route("/ds.css", get(|s, h| static_file(s, h, "ds.css")))
