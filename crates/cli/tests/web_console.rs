@@ -6,7 +6,7 @@ mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fleetos_daemon::{Client, Paths};
@@ -52,6 +52,8 @@ struct Fleet {
 
 struct Page {
     _web: Stopped,
+    // Kept open: the page ends when it cannot print.
+    _out: BufReader<ChildStdout>,
     host: String,
     token: String,
 }
@@ -103,13 +105,14 @@ impl Fleet {
             .spawn()
             .expect("web");
         let mut line = String::new();
-        BufReader::new(web.stdout.take().expect("stdout")).read_line(&mut line).expect("its address");
+        let mut out = BufReader::new(web.stdout.take().expect("stdout"));
+        out.read_line(&mut line).expect("its address");
         let (host, token) = line
             .trim()
             .split_once("http://")
             .and_then(|(_, at)| at.split_once("/#t="))
             .unwrap_or_else(|| panic!("no address in {line:?}"));
-        Page { host: host.to_owned(), token: token.to_owned(), _web: Stopped(web) }
+        Page { host: host.to_owned(), token: token.to_owned(), _web: Stopped(web), _out: out }
     }
 
     fn cwd(&self) -> &Path {
@@ -258,12 +261,17 @@ fn moving_a_run_changes_only_the_time() {
     assert_eq!(status, 200, "{got}");
     let name = got["schedule"].as_str().expect("a schedule").to_owned();
     let call = |params: Value| page.ask("/api/call", Some(json!({ "method": "schedule", "params": params })));
-    call(json!({ "op": "run", "name": name }));
+    let (status, got) = call(json!({ "op": "run", "name": name }));
+    assert_eq!(status, 200, "{got}");
     let ran = || {
         let a = page.board()["automations"][0].clone();
         (a["runs"][0]["state"] == json!("ready")).then_some(a)
     };
-    wait_for("the run", || ran().is_some());
+    let started = Instant::now();
+    while ran().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the run did not end: {}", page.board()["automations"]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let before = ran().expect("a run");
     assert_eq!((&before["at"], &before["days"]), (&json!(540), &json!("* * 1-5")));
 

@@ -704,7 +704,7 @@ impl Daemon {
             let permissions = self.run_permissions(&s.spec);
             return match self.start_scheduled_script(&s.name, id, code, permissions) {
                 Ok(run) => {
-                    let _ = self.store().set_run(id, "running", None, Some(&run), None);
+                    let _ = self.store().run_began(id, None, &run);
                     json!({ "id": id, "outcome": "running", "script": run, "note": note })
                 }
                 Err(e) => {
@@ -776,10 +776,7 @@ impl Daemon {
                 );
             }
         };
-        if let Err(e) = self
-            .store()
-            .set_run(id, "running", Some(&worker), Some(&task), None)
-        {
+        if let Err(e) = self.store().run_began(id, Some(&worker), &task) {
             eprintln!("fleetosd: could not record run {id} of {}: {e}", s.name);
         }
         let task_id = task.parse().ok();

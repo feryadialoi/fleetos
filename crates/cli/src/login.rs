@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fleetos_daemon::Client;
+use fleetos_daemon::client::ClientError;
 use fleetos_daemon::config::LoginConfig;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
@@ -371,6 +372,20 @@ pub async fn login(client: &Client, url: &str, open: bool) -> Result<String, Str
     let call = |method: &'static str, params: Value| async move {
         client.call(method, params).await.map_err(|e| e.to_string())
     };
+    // Before the person is asked to allow it: the last step is refused to an agent. A worker is
+    // refused already here.
+    let me = client.call("standalone", json!({ "as": "human" })).await;
+    let agent = match me {
+        Ok(v) => v["human"] == json!(false),
+        Err(ClientError::Rpc(e)) if e.reason() == Some("not_this_caller") => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    if agent {
+        return Err(format!(
+            "only you may join this computer to a server, and this runs inside an agent's session.\n\
+             Open a terminal of your own and run there: fleetos login {url}"
+        ));
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(45))

@@ -89,20 +89,35 @@ sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 
-# Download the latest release's binary for this machine into $BIN, checked against its sum.
-# Fails, changing nothing, when there is none or it does not match.
+# Get $1 into the file $2, or stop with why there is none (specs/update.md).
+fetch() {
+    got=$(curl -sSL -o "$2" -w '%{http_code} %{url_effective}' "$1") || got="000 $1"
+    case "$got" in
+        200\ *) return 0 ;;
+        404\ */releases/download/*)
+            tag=${got#*/releases/download/}
+            why="FleetOS ${tag%%/*} has no file for this machine yet ($t).
+Mac files come some minutes after the others, sometimes much later. Try again later." ;;
+        000\ *) why="could not reach $1" ;;
+        *) why="the download failed with status ${got%% *}: $1" ;;
+    esac
+    rm -rf "$tmp"
+    die "$why
+Nothing was changed."
+}
+
+# Download the latest release's binary for the target $1 into $BIN, checked against its sum.
+# Stops, changing nothing, when there is none yet or it does not match.
 download() {
-    t=$(target)
-    [ -n "$t" ] || { say "no prebuilt binary for $(uname -s) $(uname -m)"; return 1; }
-    command -v curl >/dev/null 2>&1 || { say "curl is needed to download fleetos"; return 1; }
+    t=$1
+    command -v curl >/dev/null 2>&1 || die "curl is needed to download fleetos"
     tmp=$(mktemp -d)
     url="$REPO/releases/latest/download/fleetos-$t.tar.gz"
     say "downloading $url"
-    if ! curl -fsSL "$url" -o "$tmp/fleetos.tar.gz" || ! curl -fsSL "$url.sha256" -o "$tmp/sum"; then
-        rm -rf "$tmp"; say "download failed"; return 1
-    fi
+    fetch "$url" "$tmp/fleetos.tar.gz"
+    fetch "$url.sha256" "$tmp/sum"
     if [ "$(sha256 "$tmp/fleetos.tar.gz")" != "$(cut -d' ' -f1 < "$tmp/sum")" ]; then
-        rm -rf "$tmp"; say "checksum mismatch, not installing it"; return 1
+        rm -rf "$tmp"; die "the download does not match its checksum, so it was not installed. Nothing was changed."
     fi
     tar -xzf "$tmp/fleetos.tar.gz" -C "$tmp"
     mkdir -p "$(dirname "$BIN")"
@@ -125,8 +140,10 @@ build() {
 step "Installing the fleetos binary"
 if [ -n "$SRC" ] || [ "$BUILD" = 1 ]; then
     build
-elif ! download; then
-    say "building from source instead"
+elif [ -n "$(target)" ]; then
+    download "$(target)"
+else
+    say "no prebuilt binary for $(uname -s) $(uname -m), building from source instead"
     BIN="$CARGO_BIN/fleetos"
     build
 fi

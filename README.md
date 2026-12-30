@@ -73,7 +73,7 @@ checks its SHA-256, and puts it in `~/.cargo/bin` when an earlier install is the
 running agent sessions afterwards; Codex asks you once to trust the new hooks.
 
 From a checkout, `./install.sh` builds that source instead, and `--build` builds main; both need
-`cargo` ([rustup.rs](https://rustup.rs)). A machine with no prebuilt binary builds too.
+`cargo` ([rustup.rs](https://rustup.rs)). A machine FleetOS publishes no binary for builds too.
 
 ### What each agent gets
 
@@ -116,7 +116,8 @@ seconds and without Rust (pass `--from <checkout>` to build a local checkout, or
 the binary alone). If the
 daemon is running and no worker is busy, it restarts `fleetosd` so the new binary takes over; idle
 workers resume and live sessions reconnect by themselves. When a task is in flight, it leaves the
-daemon running and tells you which workers are busy; pass `--force` to restart anyway.
+daemon running and tells you which workers are busy; pass `--force` to restart anyway. Right after a
+release the Mac binary may not be there yet: the update then says so and changes nothing.
 
 ## Talk to other agents
 

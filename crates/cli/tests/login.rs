@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use fleetos_daemon::client::Presence;
 use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
@@ -379,6 +380,26 @@ fn join(w: &World, laptop: &Computer, session: &str) {
     let mut said = String::new();
     out.read_to_string(&mut said).expect("what it says");
     assert!(ended.success(), "{said}");
+}
+
+// spec: console-access.AC-014
+#[test]
+fn an_agent_is_told_at_once_that_only_the_person_joins_a_server() {
+    let w = World::new();
+    let laptop = w.computer("laptop", ASKS, "");
+    // This process is now an agent's, and so is the login it starts.
+    let me = std::process::id();
+    let agent = json!({ "kind": "claude", "project": "site", "pids": [me, me] });
+    let _session = w.rt.block_on(Presence::register(&Paths::new(&laptop.home), agent)).expect("register");
+    // No server is there: it must not get as far as asking one.
+    let out = World::command(&laptop.home)
+        .args(["login", &w.url, "--no-open"])
+        .stderr(Stdio::piped())
+        .output()
+        .expect("fleetos login");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(said.contains(&format!("run there: fleetos login {}", w.url)), "{said}");
 }
 
 // spec: console-access.AC-004

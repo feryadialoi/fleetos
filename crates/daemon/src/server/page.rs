@@ -128,13 +128,16 @@ impl Daemon {
         Ok(port)
     }
 
-    /// `fleetos standalone`.
+    /// `fleetos standalone`. Its answer says whether the caller is the human, who alone may turn
+    /// it on or off: `fleetos login` asks that before anything else.
     pub(super) fn standalone(self: &Arc<Self>, p: StandaloneParams) -> RpcResult {
+        let human = p.caller.as_deref() == Some(HUMAN);
         if let Some(on) = p.on {
-            if p.caller.as_deref() != Some(HUMAN) {
+            if !human {
                 return Err(RpcError::app(
                     "human_only",
-                    "only the human turns standalone on or off",
+                    "only you turn standalone on or off, and this runs inside an agent's session: \
+                     run it in a terminal of your own",
                 ));
             }
             let kept = self.paths().standalone();
@@ -161,6 +164,7 @@ impl Daemon {
         let open = self.page.open.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(json!({
             "on": self.page.standalone(),
+            "human": human,
             "url": open.as_ref().map(|o| format!("http://localhost:{}", o.port)),
         }))
     }

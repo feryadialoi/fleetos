@@ -2098,6 +2098,17 @@ impl Store {
         Ok(())
     }
 
+    /// A run's work began, on `worker` as `task`. Work given out can end before this is called:
+    /// a run that ended keeps how it ended.
+    pub fn run_began(&self, id: i64, worker: Option<&str>, task: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_runs SET worker = COALESCE(?2, worker), task = ?3,
+             outcome = CASE outcome WHEN 'starting' THEN 'running' ELSE outcome END WHERE id = ?1",
+            params![id, worker, task],
+        )?;
+        Ok(())
+    }
+
     /// The last `limit` runs of a schedule, newest first.
     pub fn runs(&self, schedule: &str, limit: u32) -> Result<Vec<ScheduleRun>> {
         let mut st = self.conn.prepare(&format!(
@@ -2231,6 +2242,26 @@ mod tests {
         assert!(s.running_scripts().expect("ok").is_empty());
         assert_eq!(s.scripts(Some("claude.home.1"), 10).expect("ok").len(), 1);
         assert!(s.scripts(Some("other"), 10).expect("ok").is_empty());
+    }
+
+    // spec: schedule-keep.AC-005
+    #[test]
+    fn a_run_that_ended_at_once_keeps_its_end() {
+        let s = Store::open_in_memory().expect("open");
+        let now = OffsetDateTime::now_utc();
+        let run = |ended: Option<&str>| {
+            let id = s.add_run("check", now, Some(now), "starting", None).expect("ok");
+            if let Some(end) = ended {
+                s.set_run(id, end, None, None, None).expect("ok");
+            }
+            s.run_began(id, Some("claude.check"), "t1").expect("ok");
+            let r = s.runs("check", 1).expect("ok").remove(0);
+            (r.outcome, r.worker, r.task)
+        };
+        let as_run = |outcome: &str| (outcome.to_owned(), Some("claude.check".to_owned()), Some("t1".to_owned()));
+        assert_eq!(run(Some("done")), as_run("done"));
+        assert_eq!(run(Some("failed")), as_run("failed"));
+        assert_eq!(run(None), as_run("running"));
     }
 
     #[test]
