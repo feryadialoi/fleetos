@@ -74,6 +74,13 @@ message said it came from a peer, even one 兴来大人 sent.
     then ends, then the follower prints one `session_opened` and one `session_closed` event with
     the agent's name, and `fleetos events` prints neither.
 
+- R-013: Mail is never handed to a session's connection that is closed. The next connection with
+  that name gets it.
+  Why: a session that connected again (AgentOS's `/reload`) lost a message, marked read, because
+  the old connection still waited for mail in fleetosd.
+  - AC-015: Given a channel session whose `fleetos mcp` was stopped and started again with the
+    same name, when an agent sends it two tells, then both are pushed into the new one.
+
 ## Assumptions
 
 - AS-001: Every worker kind accepts a steer (in place, or by interrupt), as `fleetos_steer` does.

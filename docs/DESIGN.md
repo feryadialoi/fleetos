@@ -2271,3 +2271,12 @@ what to do (`specs/web-console.md`).
 - Tried live with 0.1.52: a question came into an open `agentos code` and was answered; AgentOS asks the
   person before `fleetos_reply` until they choose "always allow". The plain chat starts the server
   without the variables of the channel, so nothing is pushed there.
+
+### 16.52 Mail is not handed to a closed connection (built 2026-12-30)
+
+- `push` waits up to an hour for mail, and fleetosd did not read the connection meanwhile. A session that
+  connected again under its name (AgentOS's `/reload`) raced its own old connection for the next message:
+  the old one took it, marked it read and failed to write it ("Broken pipe" in the log). A test that stops
+  and restarts `fleetos mcp` lost a message in 11 of 12 runs.
+- The connection now watches for its end while a `push` waits, and drops the wait (`closed` in `server.rs`,
+  `specs/messaging.md` R-013). Other calls end soon and are answered as before.
