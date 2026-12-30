@@ -55,6 +55,7 @@
 //! # Workers start none of the MCP servers in the CLI's own config but these (and fleetos).
 //! mcp = ["memoryos"]
 //! mcp_allow = false     # true: claude may call every tool of those servers without asking
+//! close_idle_s = 86400          # close a worker that had nothing to do for a day (0: never)
 //! terminal = ["claude", "agy"] # these kinds run their real TUI, joinable with `fleetos attach`
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
@@ -360,6 +361,9 @@ pub struct WorkersConfig {
     /// still attach, read or give it a follow-up, then exits; one busy then gets another full
     /// keep. `0` ends it at once (specs/schedule-keep.md).
     pub schedule_keep_s: u64,
+    /// A worker that had nothing to do for this many seconds is closed; `0` never closes one
+    /// (specs/web-console.md R-028). Read again when the file changes.
+    pub close_idle_s: u64,
     /// Kinds whose workers run their real TUI in a terminal fleetosd holds, which a person can
     /// join with `fleetos attach`, rather than headless: `claude` and `agy` can.
     pub terminal: Vec<AgentKind>,
@@ -375,6 +379,7 @@ impl Default for WorkersConfig {
             max_steps_without_change: 0,
             background_wait_s: 300,
             schedule_keep_s: 3600,
+            close_idle_s: 0,
             terminal: Vec::new(),
         }
     }

@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use tokio::sync::Notify;
 
 use super::control::{HUMAN, KillParams, name_part};
+use super::trigger::{self, TriggerParams};
 use super::{Daemon, RpcResult, params, store_err, to_value};
 use crate::cron::Cron;
 use crate::rpc::RpcError;
@@ -56,11 +57,34 @@ pub(super) struct SchedState {
     /// Runs whose command failed and whose agent works on it: they end failed, whatever the
     /// agent's task does, since the command failed.
     fixing: Mutex<std::collections::HashSet<i64>>,
+    /// When the last run of each schedule ended.
+    ended: Mutex<HashMap<String, std::time::Instant>>,
+    /// Held while an event's run is started, so that two ends at once do not start two.
+    starting: Mutex<()>,
 }
 
 impl SchedState {
     fn running(&self) -> MutexGuard<'_, HashMap<String, (String, i64)>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What does the run of `schedule` that goes now, if one does.
+    pub(super) fn goes(&self, schedule: &str) -> Option<String> {
+        self.running().iter().find(|(_, (name, _))| name == schedule).map(|(worker, _)| worker.clone())
+    }
+
+    /// The run that `worker` did is over.
+    fn over(&self, worker: &str) -> Option<(String, i64)> {
+        let got = self.running().remove(worker)?;
+        self.ended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(got.0.clone(), std::time::Instant::now());
+        Some(got)
+    }
+
+    pub(super) fn ended_at(&self, schedule: &str) -> Option<std::time::Instant> {
+        self.ended.lock().unwrap_or_else(|p| p.into_inner()).get(schedule).copied()
     }
 
     /// The schedule whose run `worker` is doing, if it is doing one.
@@ -87,6 +111,8 @@ pub(super) struct ScheduleParams {
     op: String,
     name: Option<String>,
     cron: Option<String>,
+    /// What starts a run, instead of a time (specs/triggers.md).
+    on: Option<TriggerParams>,
     why: Option<String>,
     kind: Option<AgentKind>,
     cwd: Option<String>,
@@ -128,14 +154,14 @@ fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, RpcError> {
 }
 
 impl Daemon {
-    fn now(&self) -> OffsetDateTime {
+    pub(super) fn now(&self) -> OffsetDateTime {
         (self.clock)()
     }
 
     /// The permissions a run of `spec` gets: its own, else `[policy] default`, else worktree.
     /// A default of ask is no default for a run: nobody is there to answer, so every request
     /// would be denied (DESIGN.md section 16.30).
-    fn run_permissions(&self, spec: &Value) -> String {
+    pub(super) fn run_permissions(&self, spec: &Value) -> String {
         if let Some(own) = spec["permissions"].as_str().filter(|p| !p.is_empty()) {
             return own.to_owned();
         }
@@ -186,16 +212,25 @@ impl Daemon {
 
     fn schedule_add(self: &Arc<Self>, p: ScheduleParams) -> RpcResult {
         let name = name_part(need(&p.name, "name")?)?;
-        // Plain words are kept as the cron they stand for.
-        let line = crate::cron::to_cron(need(&p.cron, "cron")?).map_err(RpcError::invalid_params)?;
-        let text = line.as_str();
-        let cron = Cron::parse(text).map_err(RpcError::invalid_params)?;
         let now = self.now();
-        if cron.next_after(now).is_none() {
-            return Err(RpcError::invalid_params(format!(
-                "cron {text:?} never comes due"
-            )));
-        }
+        let line = if p.on.is_some() {
+            if p.cron.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                return Err(RpcError::invalid_params("cron or on, not both"));
+            }
+            // It never comes due.
+            String::new()
+        } else {
+            // Plain words are kept as the cron they stand for.
+            let line = crate::cron::to_cron(need(&p.cron, "cron")?).map_err(RpcError::invalid_params)?;
+            let cron = Cron::parse(&line).map_err(RpcError::invalid_params)?;
+            if cron.next_after(now).is_none() {
+                return Err(RpcError::invalid_params(format!(
+                    "cron {line:?} never comes due"
+                )));
+            }
+            line
+        };
+        let text = line.as_str();
         let why = need(&p.why, "why")?;
         let clean = |v: &Option<String>| {
             v.as_deref()
@@ -248,6 +283,15 @@ impl Daemon {
                 "{cwd} is not a directory"
             )));
         }
+        if script.is_some() && p.on.is_some() {
+            return Err(RpcError::invalid_params("a script runs at a time: give an agent's prompt or a command with on"));
+        }
+        let on = p.on.as_ref().map(|t| trigger::trigger_for(t, cwd)).transpose()?;
+        if run.is_some() && on.as_ref().is_some_and(|on| trigger::in_copy(&json!({ "on": on }))) {
+            return Err(RpcError::invalid_params(
+                "a command runs in the folder itself, and what GitHub tells of is on another branch: give an agent's prompt",
+            ));
+        }
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model.clone(),
@@ -271,7 +315,7 @@ impl Daemon {
         }
         let spec = json!({
             "kind": kind, "cwd": cwd, "tier": p.tier, "model": p.model, "prompt": prompt,
-            "run": run, "on_fail": on_fail, "script": script,
+            "run": run, "on_fail": on_fail, "script": script, "on": on,
             "check": p.check.as_deref().map(str::trim).filter(|c| !c.is_empty()),
             "permissions": p.permissions,
             "mcp": mcp_choice(p.mcp.as_deref())?,
@@ -299,7 +343,8 @@ impl Daemon {
             } else {
                 "schedule_added"
             },
-            json!({ "by": p.caller, "cron": s.cron, "why": s.why }),
+            json!({ "by": p.caller, "cron": s.cron, "why": s.why,
+                    "words": s.spec["on"].is_object().then(|| trigger::words(&s.spec["on"])) }),
         );
         self.schedules.wake.notify_one();
         self.view(&s, RUNS_SHOWN)
@@ -325,6 +370,9 @@ impl Daemon {
 
     /// Run `s` at other times from now on: plain words or cron (specs/web-console.md R-008).
     fn schedule_cron(self: &Arc<Self>, s: Schedule, cron: &str) -> RpcResult {
+        if s.spec["on"].is_object() {
+            return Err(RpcError::invalid_params(format!("{} starts {}, not at a time", s.name, trigger::words(&s.spec["on"]))));
+        }
         let now = self.now();
         let line = crate::cron::to_cron(cron).map_err(RpcError::invalid_params)?;
         let parsed = Cron::parse(&line).map_err(RpcError::invalid_params)?;
@@ -477,6 +525,11 @@ impl Daemon {
             }
         }
         let spec = &s.spec;
+        let mut on = spec["on"].clone();
+        if let Some(repo) = spec["on"]["repo"].as_str() {
+            // Whether GitHub tells anybody about it yet.
+            on["connected"] = json!(self.store().hook(&repo.to_lowercase()).map_err(store_err)?.is_some());
+        }
         // Its own statement: the store's lock ends here, and run_view takes it again.
         let runs = self.store().runs(&s.name, runs).map_err(store_err)?;
         let runs: Vec<Value> = runs
@@ -532,7 +585,8 @@ impl Daemon {
             },
             "when": {
                 "cron": s.cron,
-                "words": cron.as_ref().map(Cron::describe),
+                "words": if spec["on"].is_object() { Some(trigger::words(&spec["on"])) } else { cron.as_ref().map(Cron::describe) },
+                "on": on,
                 "zone": zone,
                 "next": next.iter().map(|t| fmt(*t)).collect::<Vec<_>>(),
             },
@@ -558,6 +612,10 @@ impl Daemon {
             if let Some(worker) = r.worker {
                 let _ = self.kill_worker(KillParams::by_human(&worker));
             }
+        }
+        let all = self.store().schedules().unwrap_or_default();
+        for s in all {
+            self.start_waiting(&s.name);
         }
         let d = self.clone();
         tokio::spawn(async move { d.schedule_loop().await });
@@ -591,6 +649,7 @@ impl Daemon {
                 return None;
             }
         };
+        self.watch_triggers(&schedules);
         let on = schedules.iter().any(|s| s.state == "on");
         if self.schedules.any_on.swap(on, Ordering::SeqCst) != on {
             // The idle timer counts schedules: let it look again.
@@ -660,13 +719,7 @@ impl Daemon {
     /// Spawn and dispatch one run. Returns the run as recorded.
     fn start_run(self: &Arc<Self>, s: &Schedule, due: OffsetDateTime, note: Option<&str>) -> Value {
         let now = self.now();
-        let going = self
-            .schedules
-            .running()
-            .iter()
-            .find(|(_, (name, _))| *name == s.name)
-            .map(|(worker, _)| worker.clone());
-        if let Some(worker) = going {
+        if let Some(worker) = self.schedules.goes(&s.name) {
             let why = if worker.starts_with("command:") {
                 "the last run's command was still going".to_owned()
             } else if worker.starts_with("script:") {
@@ -686,6 +739,59 @@ impl Daemon {
             Ok(id) => id,
             Err(e) => return json!({ "outcome": "error", "note": e.to_string() }),
         };
+        self.go_run(s, id, due, note, None)
+    }
+
+    /// Start the oldest event of `name` that waits, unless a run goes (specs/triggers.md R-005).
+    /// Called whenever a run ended. Off the caller's thread: git may fetch the branch.
+    pub(super) fn start_waiting(self: &Arc<Self>, name: &str) {
+        let (d, name) = (self.clone(), name.to_owned());
+        tokio::task::spawn_blocking(move || d.start_waiting_now(&name));
+    }
+
+    fn start_waiting_now(self: &Arc<Self>, name: &str) {
+        let _one = self.schedules.starting.lock().unwrap_or_else(|p| p.into_inner());
+        let mut told = false;
+        loop {
+            if self.schedules.goes(name).is_some() {
+                return;
+            }
+            let waiting = self.store().waiting_run(name).unwrap_or_default();
+            let schedule = self.store().schedule(name).unwrap_or_default();
+            let Some(run) = waiting else { return };
+            let skip = |why: &str| self.store().set_run(run.id, "skipped", None, None, Some(why));
+            let Some(s) = schedule.filter(|s| s.state == "on") else {
+                let _ = skip("it was turned off before this ran");
+                continue;
+            };
+            let now = self.now();
+            let lately = self.store().runs_since(name, now - time::Duration::hours(1)).unwrap_or(0);
+            if lately >= trigger::MOST_AN_HOUR {
+                let why = format!("{lately} runs started within the hour, the most one trigger may start");
+                let _ = skip(&why);
+                if !told {
+                    self.tell_human(name, "skipped", &why);
+                    told = true;
+                }
+                continue;
+            }
+            if self.store().start_waiting_run(run.id, now).is_err() {
+                return;
+            }
+            // One that could not start leaves room for the next.
+            self.go_run(&s, run.id, run.due_at, None, run.event.as_ref());
+        }
+    }
+
+    /// Do run `id`: its command, script or agent, told what started it.
+    fn go_run(
+        self: &Arc<Self>,
+        s: &Schedule,
+        id: i64,
+        due: OffsetDateTime,
+        note: Option<&str>,
+        event: Option<&Value>,
+    ) -> Value {
         if let Some(command) = s.spec["run"].as_str().filter(|c| !c.trim().is_empty()) {
             self.schedules
                 .running()
@@ -693,8 +799,8 @@ impl Daemon {
             let _ = self.store().set_run(id, "running", None, None, None);
             let shown = json!({ "id": id, "outcome": "running", "command": command, "note": note });
             let d = self.clone();
-            let (s, command) = (s.clone(), command.to_owned());
-            tokio::spawn(async move { d.command_run(s, id, due, command).await });
+            let (s, command, event) = (s.clone(), command.to_owned(), event.cloned());
+            tokio::spawn(async move { d.command_run(s, id, due, command, event).await });
             return shown;
         }
         if let Some(code) = s.spec["script"].as_str().filter(|c| !c.trim().is_empty()) {
@@ -714,13 +820,13 @@ impl Daemon {
             };
         }
         let prompt = s.spec["prompt"].as_str().unwrap_or_default().to_owned();
-        self.start_agent(s, id, due, &prompt, note)
+        self.start_agent(s, id, due, &prompt, note, event)
     }
 
     /// A scheduled script ended (DESIGN.md 16.34): record how, keep what it returned or why
     /// it failed, and tell the human when it did not end done.
     pub(super) fn scheduled_script_ended(&self, schedule: &str, id: i64, state: &str, said: &str) {
-        self.schedules.running().remove(&script_key(schedule));
+        self.schedules.over(&script_key(schedule));
         let outcome = match state {
             "done" | "cancelled" => state,
             _ => "failed",
@@ -744,14 +850,24 @@ impl Daemon {
         due: OffsetDateTime,
         prompt: &str,
         note: Option<&str>,
+        event: Option<&Value>,
     ) -> Value {
         let spec = &s.spec;
+        let prompt = &match event {
+            Some(e) => format!("{prompt}\n\n{}", trigger::told(e)),
+            None => prompt.to_owned(),
+        };
+        let base = match self.base_for(spec, event) {
+            Ok(b) => b,
+            Err(e) => return self.run_failed(id, None, &e),
+        };
         let spawn = json!({
             "as": HUMAN, "kind": spec["kind"], "cwd": spec["cwd"], "tier": spec["tier"],
             "model": spec["model"], "permissions": self.run_permissions(spec), "name": s.name,
             // Headless: a run's own TUI could wait on a dialog nobody sees.
             "interactive": false,
             "mcp": spec["mcp"],
+            "worktree": trigger::in_copy(spec), "base": base,
         });
         let worker = match params(spawn).and_then(|p| self.spawn_worker(p)) {
             Ok(v) => v["name"].as_str().unwrap_or_default().to_owned(),
@@ -792,7 +908,14 @@ impl Daemon {
     /// Run a command schedule's command in its cwd: no model, no tokens. Its summary is kept on
     /// the run; when it fails and the schedule has `on_fail`, an agent gets that prompt with
     /// the summary (DESIGN.md section 16.30).
-    async fn command_run(self: Arc<Self>, s: Schedule, id: i64, due: OffsetDateTime, command: String) {
+    async fn command_run(
+        self: Arc<Self>,
+        s: Schedule,
+        id: i64,
+        due: OffsetDateTime,
+        command: String,
+        event: Option<Value>,
+    ) {
         let cwd = s.spec["cwd"].as_str().unwrap_or(".").to_owned();
         self.event(
             None,
@@ -804,6 +927,8 @@ impl Daemon {
         let run = tokio::process::Command::new("sh")
             .args(["-c", &format!("{command} 2>&1")])
             .current_dir(&cwd)
+            // What started it, for a command that needs to know.
+            .env("FLEETOS_EVENT", event.as_ref().map(Value::to_string).unwrap_or_default())
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
@@ -831,7 +956,7 @@ impl Daemon {
         if let Err(e) = self.store().set_run_output(id, &summary) {
             eprintln!("fleetosd: could not keep the output of run {id}: {e}");
         }
-        self.schedules.running().remove(&command_key(&s.name));
+        self.schedules.over(&command_key(&s.name));
         let passed = code == Some(0) && !limit;
         let on_fail = s.spec["on_fail"].as_str().filter(|p| !p.trim().is_empty());
         match (passed, on_fail) {
@@ -849,13 +974,14 @@ impl Daemon {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(id);
-                self.start_agent(&s, id, due, &prompt, Some(note));
+                self.start_agent(&s, id, due, &prompt, Some(note), event.as_ref());
             }
             (false, None) => {
                 let _ = self.store().set_run(id, "failed", None, None, None);
                 self.tell_human(&s.name, "failed", summary.lines().next().unwrap_or_default());
             }
         }
+        self.start_waiting(&s.name);
     }
 
     /// Tell the human a run went wrong: the `[notify]` command when there is one, else a
@@ -890,7 +1016,7 @@ impl Daemon {
 
     /// A task ended on `worker`: when it was a scheduled run, record how and end the worker.
     pub(super) fn scheduled_task_ended(self: &Arc<Self>, worker: &str, state: &str) {
-        let Some((schedule, id)) = self.schedules.running().remove(worker) else {
+        let Some((schedule, id)) = self.schedules.over(worker) else {
             return;
         };
         let fixing = self
@@ -919,6 +1045,9 @@ impl Daemon {
         let keep = std::time::Duration::from_secs(self.cfg.workers.schedule_keep_s);
         let d = self.clone();
         let worker = worker.to_owned();
+        self.start_waiting(&schedule);
+        let its = self.store().schedule(&schedule).ok().flatten();
+        let copy = its.filter(|s| trigger::in_copy(&s.spec)).and_then(|_| self.copy_of(&worker));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(keep).await;
@@ -930,14 +1059,17 @@ impl Daemon {
                     }
                     None => {}
                 }
+                if let Some(copy) = copy {
+                    let _ = tokio::task::spawn_blocking(move || trigger::tidy_copy(&copy)).await;
+                }
                 return;
             }
         });
     }
 
     /// A scheduled worker is killed before its task ended.
-    pub(super) fn scheduled_worker_killed(&self, worker: &str, by: &str) {
-        let Some((_, id)) = self.schedules.running().remove(worker) else {
+    pub(super) fn scheduled_worker_killed(self: &Arc<Self>, worker: &str, by: &str) {
+        let Some((schedule, id)) = self.schedules.over(worker) else {
             return;
         };
         self.schedules.blocked().remove(worker);
@@ -948,6 +1080,7 @@ impl Daemon {
             .remove(&id);
         let note = format!("killed by {by} before its task ended");
         let _ = self.store().set_run(id, "killed", None, None, Some(&note));
+        self.start_waiting(&schedule);
     }
 
     fn actor_of(&self, caller: &str) -> Result<(), RpcError> {

@@ -40,7 +40,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::attach;
 use crate::events::{self, Color};
 use crate::top::console::Form;
-use crate::top::view::{self, Activity};
+use crate::top::view::Activity;
 
 /// The port asked for first; another is taken when it is in use.
 const PORT: u16 = 7480;
@@ -52,7 +52,7 @@ const FEED_KEPT: usize = 500;
 const FEED_WAIT_S: u64 = 30;
 
 /// The daemon methods the page may call by name, besides reading.
-const CALLS: [&str; 6] = ["approve", "cancel", "handle", "kill", "schedule", "unpair"];
+const CALLS: [&str; 8] = ["approve", "cancel", "handle", "kill", "plan", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -63,7 +63,10 @@ const DOOR_JS: &str = include_str!("../web/door.js");
 const VIEWS_JS: &str = include_str!("../web/views.js");
 const LISTS_JS: &str = include_str!("../web/lists.js");
 const PICKER_JS: &str = include_str!("../web/picker.js");
+const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
+const NEW_JS: &str = include_str!("../web/new.js");
+const TEAM_JS: &str = include_str!("../web/team.js");
 /// The marks of Claude (Simple Icons, CC0) and Antigravity.
 const CLAUDE_LOGO: &str = include_str!("../web/logo/claude.svg");
 const AGY_LOGO: &[u8] = include_bytes!("../web/logo/agy.png");
@@ -456,7 +459,10 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "views.js" => asset("text/javascript; charset=utf-8", VIEWS_JS),
         "lists.js" => asset("text/javascript; charset=utf-8", LISTS_JS),
         "picker.js" => asset("text/javascript; charset=utf-8", PICKER_JS),
+        "plans.js" => asset("text/javascript; charset=utf-8", PLANS_JS),
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
+        "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
+        "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
         "claude.svg" => asset("image/svg+xml", CLAUDE_LOGO),
         "agy.png" => asset("image/png", AGY_LOGO),
         "opencode.svg" => asset("image/svg+xml", OPENCODE_LOGO),
@@ -476,7 +482,7 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
 /// of one, and the reason is lost on the way.
 fn error(code: StatusCode, message: impl Into<String>) -> Response {
     let code = if code == StatusCode::BAD_GATEWAY { StatusCode::FAILED_DEPENDENCY } else { code };
-    (code,Json(json!({ "error": message.into() }))).into_response()
+    (code, Json(json!({ "error": plainly(message.into()) }))).into_response()
 }
 
 /// The board: everything the page's main views show (specs/web-console.md).
@@ -488,65 +494,16 @@ async fn board(State(web): Shared, headers: HeaderMap) -> Response {
     let zone = web.zone_of(&headers);
     match crate::board::read(&web.client, web.zone).await {
         Ok(read) => {
+            let server = matches!(web.access, Access::Login(_));
             let mut board = match web.live.lock() {
-                Ok(live) => read.board(&live.act, &web.host, zone),
-                Err(_) => read.board(&Activity::default(), &web.host, zone),
+                Ok(live) => read.board(&live.act, &web.host, zone, server),
+                Err(_) => read.board(&Activity::default(), &web.host, zone, server),
             };
             board["me"] = json!(session.map(|s| s.email));
             Json(board).into_response()
         }
         Err(e) => error(StatusCode::BAD_GATEWAY, e),
     }
-}
-
-/// What each worker did in the last hour (R-007), from the events of the tasks it had then.
-async fn hour(State(web): Shared, headers: HeaderMap) -> Response {
-    if let Err(code) = web.check(&headers, None, true).await {
-        return code.into_response();
-    }
-    let read = match crate::board::read(&web.client, web.zone).await {
-        Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_GATEWAY, e),
-    };
-    let now = view_now();
-    let from = now - 60 * 60 * 1000;
-    // Side by side: a joined computer answers in network time.
-    let mut loads = tokio::task::JoinSet::new();
-    for t in &read.fleet.tasks {
-        let ended = matches!(t["state"].as_str(), Some("done" | "failed" | "cancelled"));
-        if ended && view::ms(t["updated_at"].as_str()) < from {
-            continue;
-        }
-        let (Some(id), Some(worker)) = (t["id"].as_str(), t["worker"].as_str()) else {
-            continue;
-        };
-        let (client, id, worker) = read.at(&web.client, id, worker);
-        // One cut off by a restart has no event of its end.
-        let end = ended.then(|| view::ms(t["updated_at"].as_str()));
-        let failed = t["state"] == json!("failed");
-        loads.spawn(async move { (worker, end, failed, crate::work::load(&client, &id).await) });
-    }
-    let mut by: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
-    while let Some(done) = loads.join_next().await {
-        match done {
-            Ok((worker, end, failed, Ok((_, events)))) => {
-                let spans = by.entry(worker).or_default();
-                spans.extend(crate::board::spans(&events, from, end.unwrap_or(now)));
-                if let Some(end) = end.filter(|_| failed)
-                    && !spans.iter().any(|s| s["state"] == json!("fail") && s["to"] == json!(end))
-                    && !events.iter().any(|e| e["kind"] == json!("turn_ended"))
-                {
-                    spans.push(json!({ "state": "fail", "from": end, "to": end }));
-                }
-            }
-            Ok((.., Err(e))) => return error(StatusCode::BAD_GATEWAY, e),
-            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
-    }
-    for spans in by.values_mut() {
-        spans.sort_by_key(|s| s["from"].as_i64());
-    }
-    Json(json!({ "from": from, "to": now, "workers": by })).into_response()
 }
 
 /// What a task changed in its files, from git (the window's Changes tab).
@@ -603,6 +560,44 @@ struct StartRequest {
     /// Plain words for a schedule; none starts it now.
     #[serde(default)]
     when: Option<String>,
+    /// What starts it instead of a time: `{"event": "files", "files": "*.md"}`.
+    #[serde(default)]
+    on: Option<Value>,
+    /// Split it into steps first, and start nothing.
+    #[serde(default)]
+    plan: bool,
+}
+
+/// What GitHub sends (specs/triggers.md R-008). No session: its signature says whose it is, and
+/// fleetosd checks it. Every refusal looks the same.
+async fn github(State(web): Shared, headers: HeaderMap, body: String) -> Response {
+    if web.own_host(&headers).is_err() || !matches!(web.access, Access::Login(_)) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let params = json!({ "as": "human", "event": text_of(&headers, "x-github-event"),
+        "signature": text_of(&headers, "x-hub-signature-256"), "body": body });
+    match web.client.call("github", params).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(fleetos_daemon::client::ClientError::Rpc(_)) => StatusCode::FORBIDDEN.into_response(),
+        // GitHub shows it as failed, and the person can send it again there.
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConnectRequest {
+    name: String,
+}
+
+/// Have GitHub tell this server about the repository an automation waits for (R-013).
+async fn connect(State(web): Shared, headers: HeaderMap, Json(r): Json<ConnectRequest>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    match web.connect(&r.name).await {
+        Ok(repo) => Json(json!({ "message": format!("GitHub tells FleetOS about {repo} now") })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -654,6 +649,41 @@ fn name_of(goal: &str) -> String {
 }
 
 impl Web {
+    async fn connect(&self, name: &str) -> Result<String, String> {
+        let Access::Login(login) = &self.access else {
+            return Err("GitHub can only reach a server. Connect it on your server's page.".into());
+        };
+        let said = |e: fleetos_daemon::client::ClientError| match e {
+            fleetos_daemon::client::ClientError::Rpc(e) => e.message,
+            e => e.to_string(),
+        };
+        let (client, there, _) = self.at(name).await;
+        let list = client.call("schedule", json!({ "as": "human", "op": "list", "runs": 1 })).await.map_err(said)?;
+        let repo = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["name"] == json!(there))
+            .and_then(|s| s["when"]["on"]["repo"].as_str())
+            .ok_or("This automation waits for nothing on GitHub.")?;
+        let got = self.client.call("hook", json!({ "as": "human", "op": "get", "repo": repo })).await.map_err(said)?;
+        let known = got["secret"].as_str().filter(|s| !s.is_empty());
+        let secret = known.map_or_else(new_token, |s| Ok(s.to_owned()))?;
+        let keep = |secret: String| {
+            self.client.call("hook", json!({ "as": "human", "op": "set", "repo": repo, "secret": secret }))
+        };
+        // Kept first: GitHub sends its first event at once.
+        keep(secret.clone()).await.map_err(said)?;
+        let asked = json!({ "as": "human", "name": there, "secret": secret, "url": format!("{}/hook/github", login.cfg.url) });
+        if let Err(e) = client.call("github_connect", asked).await {
+            if known.is_none() {
+                let _ = keep(String::new()).await;
+            }
+            return Err(said(e));
+        }
+        Ok(repo.to_owned())
+    }
+
     async fn tell(&self, agent: &str, said: &str) -> Result<String, String> {
         if said.is_empty() {
             return Err("say something first".into());
@@ -705,17 +735,23 @@ impl Web {
         let call = |method: &'static str, params: Value| async move {
             client.call(method, params).await.map_err(|e| e.to_string())
         };
-        if let Some(when) = &r.when {
+        if r.plan {
+            let p = call("plan", json!({ "as": "human", "op": "add", "goal": goal, "kind": r.kind, "tier": r.tier,
+                "model": r.model, "effort": r.effort, "cwd": r.cwd })).await?;
+            return Ok(json!({ "plan": format!("{}{on}", p["id"].as_str().unwrap_or("")),
+                "message": "An agent makes the plan. Nothing starts before you say so." }));
+        }
+        if r.when.is_some() || r.on.is_some() {
             let taken = call("schedule", json!({ "as": "human", "op": "list", "runs": 1 })).await?;
             let taken: Vec<&str> =
                 taken.as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
             let name = free(&name, |n| taken.contains(&n));
-            let s = call("schedule", json!({ "as": "human", "op": "add", "name": name, "cron": when,
+            let s = call("schedule", json!({ "as": "human", "op": "add", "name": name, "cron": r.when, "on": r.on,
                 "why": "You asked for it in the console", "kind": r.kind, "tier": r.tier,
                 "model": r.model, "effort": r.effort, "cwd": r.cwd, "prompt": goal })).await?;
             return Ok(json!({ "schedule": format!("{}{on}", s["name"].as_str().unwrap_or(&name)),
                 "message": format!("{} is on: {}", s["name"].as_str().unwrap_or(&name),
-                    s["when"]["words"].as_str().unwrap_or(when)) }));
+                    s["when"]["words"].as_str().unwrap_or("when it is time")) }));
         }
         let live = call("status", json!({})).await?;
         let names: Vec<&str> =
@@ -723,8 +759,7 @@ impl Web {
         let name = free(&name, |n| names.contains(&format!("{}.{n}", r.kind).as_str()));
         let w = call("spawn", json!({ "as": "human", "kind": r.kind, "tier": r.tier, "name": name,
             "model": r.model, "effort": r.effort, "cwd": r.cwd }))
-        .await
-        .map_err(|e| if e.contains("supervisor_limit") { full(&live) } else { e })?;
+        .await?;
         let worker = w["name"].as_str().ok_or("fleetosd named no worker")?.to_owned();
         if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal })).await {
             // A worker nobody gave work would stay up for nothing.
@@ -767,21 +802,14 @@ impl Web {
     }
 }
 
-/// What to do when no more agents may be open, from the workers there are.
-fn full(live: &Value) -> String {
-    let mine: Vec<&Value> =
-        live.as_array().into_iter().flatten().filter(|w| w["supervisor"] == json!("human")).collect();
-    let idle: Vec<&str> = mine
-        .iter()
-        .filter(|w| w["state"] == json!("idle"))
-        .filter_map(|w| w["name"].as_str())
-        .take(3)
-        .collect();
-    let open = format!("You have {} agents open, the most at once.", mine.len());
-    if idle.is_empty() {
-        format!("{open} All of them are at work: wait for one, or stop one.")
+/// `why` in words that say what to do on the page, where there are some.
+fn plainly(why: String) -> String {
+    if why.contains("supervisor_limit") {
+        "You have as many agents open as one may have. Close one that waits for work, or allow more on the page Computers.".into()
+    } else if why.contains("machine_limit") {
+        "That computer has as many agents open as it may. Close one that waits for work, or allow more on the page Computers.".into()
     } else {
-        format!("{open} Give this to one that is idle, or end it: {}.", idle.join(", "))
+        why
     }
 }
 
@@ -794,10 +822,6 @@ pub(crate) fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
         n += 1;
     }
     out
-}
-
-fn view_now() -> i64 {
-    i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }
 
 /// The events kept so far, as the feed draws them.
@@ -1007,7 +1031,14 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
         }
     }
     let mut client = web.client.clone();
-    let about = ["request_id", "task", "worker", "schedule", "name"].into_iter().find(|k| params.contains_key(*k));
+    // The settings of a joined computer are its own daemon's.
+    if r.method == "settings" && let Some(host) = params.remove("host") {
+        client = match web.on(host.as_str()).await {
+            Ok((there, _)) => there,
+            Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        };
+    }
+    let about = if r.method == "settings" { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
     if let Some(key) = about {
         let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
         if joined.is_some() {
@@ -1308,7 +1339,10 @@ fn router(web: Arc<Web>) -> Router {
         .route("/views.js", get(|s, h| static_file(s, h, "views.js")))
         .route("/lists.js", get(|s, h| static_file(s, h, "lists.js")))
         .route("/picker.js", get(|s, h| static_file(s, h, "picker.js")))
+        .route("/plans.js", get(|s, h| static_file(s, h, "plans.js")))
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
+        .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
+        .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
         .route("/logo/claude.svg", get(|s, h| static_file(s, h, "claude.svg")))
         .route("/logo/agy.png", get(|s, h| static_file(s, h, "agy.png")))
         .route("/logo/opencode.svg", get(|s, h| static_file(s, h, "opencode.svg")))
@@ -1330,10 +1364,11 @@ fn router(web: Arc<Web>) -> Router {
             get(|s, h| static_file(s, h, "addon-fit.js")),
         )
         .route("/api/board", get(board))
-        .route("/api/hour", get(hour))
         .route("/api/changes", get(changes))
         .route("/api/tell", post(tell))
         .route("/api/start", post(start))
+        .route("/api/connect", post(connect))
+        .route("/hook/github", post(github))
         .route("/api/models", get(models))
         .route("/api/events", get(feed))
         .route("/api/stream", get(stream))
@@ -1352,11 +1387,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_fleet_names_the_agents_to_end() {
-        let w = |name: &str, state: &str, by: &str| json!({ "name": name, "state": state, "supervisor": by });
-        let live = json!([w("claude.a", "idle", "human"), w("claude.b", "busy", "human"), w("claude.c", "idle", "claude.x.1")]);
-        assert_eq!(full(&live), "You have 2 agents open, the most at once. Give this to one that is idle, or end it: claude.a.");
-        assert!(full(&json!([w("claude.b", "busy", "human")])).ends_with("wait for one, or stop one."));
+    fn a_full_fleet_says_what_to_do() {
+        let said = plainly("supervisor_limit: human has 6 live workers, and max_workers_per_supervisor is 6".into());
+        assert!(said.contains("Close one") && !said.contains('_'), "{said}");
+        assert_eq!(plainly("no folder".into()), "no folder");
     }
 
     #[test]

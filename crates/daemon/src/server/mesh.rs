@@ -249,6 +249,7 @@ impl Daemon {
     fn attach(self: &Arc<Self>, label: String, conn: Connection) {
         lock(&self.mesh.conns).insert(label.clone(), conn.clone());
         self.host_event(&label, "computer_online");
+        self.give_events(&label);
         let d = self.clone();
         let from = label.clone();
         let served = conn.clone();

@@ -432,10 +432,18 @@ nothing. It acts as `human`. The whole stream is `fleetos events --follow`, and 
 ### fleetos console --web
 
 `fleetos console --web` opens the console in a browser. It shows what needs you (approvals, work
-to review, automations that fail), your agents under the one that gave them work, the last hour, a
-week of automations and your computers, with one box to start work or tell an agent something. It
+to review, automations that fail), your agents under the one that gave them work, and beside that list
+the page of what you chose, or New work. A week of automations and your computers have pages of their
+own; a computer's page sets its name, the agent new work starts with, how many agents it may have open,
+what they may do, and when idle ones are closed (`[workers] close_idle_s`, 0 is never). It
 starts a small server on `127.0.0.1` (port 7480, or a free one when 7480 is taken; `--port` picks
 one), prints its URL and opens the browser (`--no-open` only prints). Ctrl-C stops it.
+
+**Plans.** For work with several parts, choose "Several agents" in New work. One reads the project
+and proposes steps; you change them, in words or one by one, and press Start. Steps that do not need
+each other run at the same time, up to 3, each in its own copy of the repository, and FleetOS merges
+them into one branch, `fleetos/plan.<name>`. Your own checkout and branches stay as they are: you take
+the branch with `git merge` when you like it (`specs/plans.md`).
 
 ### fleetos standalone
 
@@ -487,7 +495,7 @@ terminal opens only from the console's own page. The page loads nothing from the
 With a sign-in, a browser holds a random session in a cookie no script can read; FleetOS keeps
 only its hash, for 30 days. Signing out everywhere closes every open page and terminal at once.
 
-It shows changes as fleetosd records them, not by polling, and acts as `human`. "More choices" is
+It shows changes as fleetosd records them, not by polling, and acts as `human`. "All choices" is
 the terminal console's own form. Stopping and removing ask for a second press.
 
 ### fleetos stats
@@ -597,6 +605,20 @@ fleetos schedule add "shop tests" --cron "every day 14:00" --why "See a break th
 `every day 07:30`, `1st of the month 08:00`, `every hour`, `every 15 minutes`. A schedule keeps
 the cron they stand for; full cron (`0 2 * * 1-5`) still works. The console's form picks the
 repeat from a list and takes the time.
+
+Instead of a time, `--on` starts a run when something happens (`specs/triggers.md`):
+
+| `--on` | Starts when |
+|---|---|
+| `commit` | a commit is made on the branch checked out in the folder |
+| `files` | files in the folder change; `--files "*.md, docs/**"` names which |
+| `ci_failed` | a GitHub Actions run of the repository fails |
+| `pr_opened` | a pull request opens or is ready for review |
+
+The last two need a server that GitHub can reach (see "One page for all your computers"). Press
+Connect on its page once for each repository: FleetOS then makes a webhook with your own `gh`. The
+run works in its own copy of the branch, never in your checkout. Pull requests from forks and from
+people who are not members start nothing, and one trigger starts at most 6 runs in an hour.
 
 Under each run `fleetos schedules` shows the start of its result, whether the check passed,
 how long it took, its tool calls and tokens, and the task to read in full with

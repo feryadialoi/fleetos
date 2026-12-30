@@ -2152,3 +2152,41 @@ laptops, reached from any browser.
 - AgentOS is a kind (`specs/agentos.md`): `agentos acp` for workers, `agentos run` for an ask. The
   policy knows its tools by name and not by title. Run live with 0.1.43: an edit and a command
   went through the `worktree` policy, a `git push` was held and denied, FleetOS's tools answered.
+
+### 16.44 Plans and triggers (built 2026-12-30)
+
+Plans (`specs/plans.md`, `server/plan.rs`):
+
+- A plan is kept whole as JSON in `plans` and saved after each change. What an end means is recorded
+  at once in `plan_task_ended`; git and spawns run after it in `plan_advance`, under one lock.
+- Steps start from the head of the plan's branch and are merged with `--no-ff`, without hooks or
+  signing. The merge commit is kept on the step: its changes are that commit against its first parent.
+- A conflict goes back to the step's own agent, at most twice, so the branch never holds half a merge.
+- The tasks of a plan are marked as handled when given: the plan asks for the person, not its steps.
+- `.fleetos/.gitignore` (`*`) keeps the copies out of the person's `git status`.
+
+Triggers (`specs/triggers.md`, `server/trigger.rs`):
+
+- An automation with `spec.on` has an empty cron, so the clock never starts it. An event is a run with
+  the outcome `waiting`; `start_waiting` starts the oldest one whenever no run goes.
+- `files` and `commit` use the system's file events (`notify`); for a commit, those of git's `logs`.
+- GitHub calls `POST /hook/github` on the server's page. fleetosd checks the signature, keeps the event
+  for each joined computer (`hook_events`) and hands it over with the mesh method `trigger`.
+- A run for GitHub fetches the branch first: the laptop may not have the commit that failed.
+- A worker that crashes now ends its scheduled run as failed. It stayed "running" before.
+
+### 16.45 A list with one page, and computers that can be set (built 2026-12-30)
+
+The map of agents, the box at the bottom and the last hour are gone: they showed that much went on, not
+what to do (`specs/web-console.md`).
+
+- `web/team.js` is the list (needs you, teams, on their own, your sessions, waiting for work) and
+  `web/new.js` New work. A row is kept by its key and changed in place; so is the open page.
+- States are words. A question a lead may answer says "Asks its lead" for a minute, then "Asks you".
+- `settings` (`server/settings.rs`) writes `config.toml` with `toml_edit`, so comments and order stay. Only
+  the person may call it, never `bypass`, and a file that cannot be read is left alone. The limits apply
+  without a restart (`server/live.rs`).
+- A computer's name on the page and the agent it starts with are in the store of the daemon that serves
+  the page (`computers`), not on that computer.
+- `[workers] close_idle_s` closes an idle worker, never one whose work was not looked at or whose terminal
+  is open. It sleeps until the next one is due, and wakes on a change.

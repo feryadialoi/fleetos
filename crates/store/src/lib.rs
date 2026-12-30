@@ -356,6 +356,9 @@ pub struct ScheduleRun {
     /// How a command schedule's command went: its pass or fail summary (DESIGN.md 16.30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// What started it, for an automation with a trigger (specs/triggers.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<serde_json::Value>,
 }
 
 /// One run of a script (DESIGN.md 16.34).
@@ -558,6 +561,27 @@ CREATE TABLE IF NOT EXISTS script_steps (
     at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS script_steps_of ON script_steps (run, seq);
+CREATE TABLE IF NOT EXISTS plans (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hooks (
+    repo   TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,
+    at     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS computers (
+    label TEXT PRIMARY KEY,
+    name  TEXT,
+    agent TEXT
+);
+CREATE TABLE IF NOT EXISTS hook_events (
+    seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+    host  TEXT NOT NULL,
+    event TEXT NOT NULL,
+    at    INTEGER NOT NULL
+);
 ";
 
 /// What the person accepted or dismissed (specs/web-console.md R-002): `task:<id>`, `run:<id>`.
@@ -608,6 +632,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     add("tasks", "max_steps", "INTEGER")?;
     add("schedule_runs", "output", "TEXT")?;
+    add("schedule_runs", "event", "TEXT")?;
     for column in ["repo", "branch", "pr", "role"] {
         add("tasks", column, "TEXT")?;
     }
@@ -1593,6 +1618,8 @@ impl Store {
     pub fn unpair_host(&self, label: &str) -> Result<bool> {
         self.conn
             .execute("DELETE FROM outbox WHERE host = ?1", params![label])?;
+        self.conn
+            .execute("DELETE FROM computers WHERE label = ?1", params![label])?;
         Ok(self
             .conn
             .execute("DELETE FROM hosts WHERE label = ?1", params![label])?
@@ -1902,7 +1929,7 @@ fn schedule_from_row(r: &Row<'_>) -> rusqlite::Result<Schedule> {
     })
 }
 
-const RUN_COLUMNS: &str = "id, schedule, due_at, ran_at, outcome, worker, task, note, output";
+const RUN_COLUMNS: &str = "id, schedule, due_at, ran_at, outcome, worker, task, note, output, event";
 
 fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
     Ok(ScheduleRun {
@@ -1918,6 +1945,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         task: r.get(6)?,
         note: r.get(7)?,
         output: r.get(8)?,
+        event: r.get::<_, Option<String>>(9)?.and_then(|e| serde_json::from_str(&e).ok()),
     })
 }
 
@@ -2109,6 +2137,16 @@ impl Store {
         Ok(())
     }
 
+    /// How many runs of a schedule started at `since` or later.
+    pub fn runs_since(&self, schedule: &str, since: OffsetDateTime) -> Result<u32> {
+        let mut n = 0;
+        // Compared as times: stored ones carry the zone they were made in.
+        for r in self.runs(schedule, 50)? {
+            n += u32::from(r.ran_at.is_some_and(|at| at >= since));
+        }
+        Ok(n)
+    }
+
     /// The last `limit` runs of a schedule, newest first.
     pub fn runs(&self, schedule: &str, limit: u32) -> Result<Vec<ScheduleRun>> {
         let mut st = self.conn.prepare(&format!(
@@ -2125,6 +2163,159 @@ impl Store {
         ))?;
         let rows = st.query_map([], run_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Runs an event starts (specs/triggers.md), and what GitHub sent for whom.
+impl Store {
+    /// Record an event a run has to start for. One about the same thing (`key`) that still
+    /// waits is replaced.
+    pub fn add_waiting_run(
+        &self,
+        schedule: &str,
+        at: OffsetDateTime,
+        event: &serde_json::Value,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "DELETE FROM schedule_runs WHERE schedule = ?1 AND outcome = 'waiting'
+             AND json_extract(event, '$.key') = json_extract(?2, '$.key')",
+            params![schedule, event.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT INTO schedule_runs (schedule, due_at, outcome, event) VALUES (?1, ?2, 'waiting', ?3)",
+            params![schedule, ts(at)?, event.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The oldest event of a schedule that still waits for its run.
+    pub fn waiting_run(&self, schedule: &str) -> Result<Option<ScheduleRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM schedule_runs
+                     WHERE schedule = ?1 AND outcome = 'waiting' ORDER BY id LIMIT 1"
+                ),
+                params![schedule],
+                run_from_row,
+            )
+            .optional()?)
+    }
+
+    /// A waiting run starts now.
+    pub fn start_waiting_run(&self, id: i64, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_runs SET outcome = 'starting', ran_at = ?2 WHERE id = ?1",
+            params![id, ts(now)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_hook(&self, repo: &str, secret: &str, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO hooks (repo, secret, at) VALUES (?1, ?2, ?3)",
+            params![repo, secret, ts(now)?],
+        )?;
+        Ok(())
+    }
+
+    /// The secret GitHub signs a repository's events with.
+    pub fn hook(&self, repo: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT secret FROM hooks WHERE repo = ?1", params![repo], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The repositories whose events this computer can check.
+    pub fn hooks(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT repo FROM hooks WHERE secret <> '' ORDER BY repo")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What the page calls the computer `label`; none takes the name away.
+    pub fn set_computer_name(&self, label: &str, name: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO computers (label, name) VALUES (?1, ?2) ON CONFLICT (label) DO UPDATE SET name = ?2",
+            params![label, name],
+        )?;
+        Ok(())
+    }
+
+    /// The agent new work starts with on `label`, as JSON.
+    pub fn set_computer_agent(&self, label: &str, agent: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO computers (label, agent) VALUES (?1, ?2) ON CONFLICT (label) DO UPDATE SET agent = ?2",
+            params![label, agent],
+        )?;
+        Ok(())
+    }
+
+    /// Each computer's label with its name and agent.
+    #[allow(clippy::type_complexity)]
+    pub fn computers(&self) -> Result<Vec<(String, Option<String>, Option<String>)>> {
+        let mut st = self.conn.prepare("SELECT label, name, agent FROM computers ORDER BY label")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep an event for a computer that is not connected.
+    pub fn keep_event(&self, host: &str, event: &serde_json::Value, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hook_events (host, event, at) VALUES (?1, ?2, ?3)",
+            params![host, event.to_string(), unix_ms(now)],
+        )?;
+        Ok(())
+    }
+
+    /// The events kept for `host` since `since`, oldest first, each with its number. Older ones,
+    /// of any computer, are dropped.
+    pub fn kept_events(&self, host: &str, since: OffsetDateTime) -> Result<Vec<(i64, serde_json::Value)>> {
+        self.conn.execute("DELETE FROM hook_events WHERE at < ?1", params![unix_ms(since)])?;
+        let mut st = self
+            .conn
+            .prepare("SELECT seq, event FROM hook_events WHERE host = ?1 ORDER BY seq")?;
+        let rows = st.query_map(params![host], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, event) = row?;
+            out.push((seq, serde_json::from_str(&event)?));
+        }
+        Ok(out)
+    }
+
+    pub fn drop_kept_event(&self, seq: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM hook_events WHERE seq = ?1", params![seq])?;
+        Ok(())
+    }
+}
+
+/// Plans (specs/plans.md), each kept whole as fleetosd has it.
+impl Store {
+    pub fn put_plan(&self, id: &str, data: &serde_json::Value, created_at: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO plans (id, data, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET data = ?2",
+            params![id, data.to_string(), ts(created_at)?],
+        )?;
+        Ok(())
+    }
+
+    /// Every plan, oldest first.
+    pub fn plans(&self) -> Result<Vec<serde_json::Value>> {
+        let mut st = self.conn.prepare("SELECT data FROM plans ORDER BY created_at, id")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_plan(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM plans WHERE id = ?1", params![id])? == 1)
     }
 }
 

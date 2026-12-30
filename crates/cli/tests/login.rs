@@ -553,3 +553,51 @@ fn the_terminal_of_an_agent_on_a_joined_computer_opens_on_the_page() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(kept(), "one");
 }
+
+// spec: triggers.AC-012
+// spec: triggers.AC-008
+#[test]
+fn an_event_of_github_waits_for_a_computer_that_is_away_and_comes_once() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let config = "[workers]\nterminal = []\n";
+    let laptop = w.computer("laptop", ASKS, config);
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let repo = w.dir.path().join("shop");
+    std::fs::create_dir_all(&repo).expect("repo");
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", "/nowhere/github.com/me/shop.git"]] {
+        assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().expect("git").success());
+    }
+    let add = json!({ "as": "human", "op": "add", "name": "mend", "on": { "event": "ci_failed" }, "kind": "claude",
+        "cwd": repo, "prompt": "Mend it", "why": "so it is mended" });
+    w.call(&laptop, "schedule", add).expect("add");
+    let need = || {
+        let b = w.get("/api/board", &session).json();
+        b["needs"].as_array().into_iter().flatten().find(|n| n["type"] == json!("connect")).cloned()
+    };
+    wait_for("the page saying that GitHub does not tell it yet", || need().is_some());
+    w.call(&server, "hook", json!({ "as": "human", "op": "set", "repo": "me/shop", "secret": "s3cret" })).expect("hook");
+    assert_eq!(need(), None);
+    drop(laptop);
+
+    let body = json!({ "action": "completed", "repository": { "full_name": "me/shop" }, "workflow_run": {
+        "id": 5, "workflow_id": 9, "name": "tests", "head_branch": "main", "head_sha": "abc", "conclusion": "failure",
+        "html_url": "https://github.com/me/shop/actions/runs/5", "head_repository": { "full_name": "me/shop" } } })
+    .to_string();
+    let send = |secret: &str| {
+        let req = w.http.post(format!("{}/hook/github", w.url)).header("x-github-event", "workflow_run");
+        w.send(req.header("x-hub-signature-256", common::sign(secret, &body)).body(body.clone())).status
+    };
+    assert_eq!(send("guess"), 403);
+    assert_eq!(send("s3cret"), 204);
+    let laptop = w.computer("laptop", ASKS, config);
+    let runs = || {
+        let v = w.call(&laptop, "schedule", json!({ "as": "human", "op": "list", "runs": 9 })).expect("list");
+        v[0]["runs"].as_array().map_or(0, Vec::len)
+    };
+    wait_for("the kept event", || runs() == 1);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(runs(), 1, "it came twice");
+}

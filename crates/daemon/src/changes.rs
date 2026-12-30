@@ -67,6 +67,36 @@ pub fn of(cwd: &str, since: &str, paths: &[String]) -> Result<Vec<Value>, String
     Ok(out)
 }
 
+/// What `to` has that `from` has not, by file (specs/plans.md R-018).
+pub fn between(root: &str, from: &str, to: &str) -> Result<Vec<Value>, String> {
+    if !Path::new(root).is_dir() {
+        return Err("The folder it worked in is gone.".into());
+    }
+    let names = match git(root, &["diff", "--name-only", "--no-renames", "-z", from, to]) {
+        Some((true, names)) => names,
+        Some((false, _)) => return Err("Its branch is gone.".into()),
+        None => return Err("git is not installed.".into()),
+    };
+    let names: Vec<&str> = names.split('\0').filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Err("It changed no files.".into());
+    }
+    let mut out = Vec::new();
+    for path in names.iter().take(FILES) {
+        let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", from, to, "--", path];
+        let Some((true, text)) = git(root, &args) else { continue };
+        let lines: Vec<&str> = body(&text);
+        // A file git has no lines for, such as a picture, still counts as changed.
+        let shown: Vec<&str> =
+            if lines.is_empty() { vec!["(no text to show)"] } else { lines.iter().take(LINES).copied().collect() };
+        out.push(json!({ "path": path, "lines": shown, "more": lines.len().saturating_sub(LINES) }));
+    }
+    if names.len() > FILES {
+        out.push(json!({ "path": format!("and {} more files", names.len() - FILES), "lines": [], "more": 0 }));
+    }
+    Ok(out)
+}
+
 fn relative<'a>(cwd: &str, path: &'a str) -> &'a str {
     path.strip_prefix(cwd)
         .map(|p| p.trim_start_matches('/'))

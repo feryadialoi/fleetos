@@ -705,6 +705,9 @@ fn tools() -> Value {
                 "op": { "type": "string", "enum": ["add", "list", "remove"] },
                 "name": text("Max 4 words"),
                 "cron": text("weekdays 09:00 or cron"),
+                "on": { "type": "object", "required": ["event"], "properties": {
+                    "event": { "enum": ["ci_failed", "pr_opened", "commit", "files"] },
+                    "files": text("*.md, docs/**"), "branch": s() } },
                 "why": text("Shown to your user"),
                 "kind": kind(),
                 "prompt": s(),

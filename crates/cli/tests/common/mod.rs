@@ -225,3 +225,16 @@ pub fn write_script(path: &Path, body: &str) {
     std::fs::write(path, body).expect("write script");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
+
+/// The signature GitHub makes over `text` (HMAC-SHA256).
+pub fn sign(secret: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let pad = |x: u8| {
+        let mut key = [0u8; 64];
+        key[..secret.len()].copy_from_slice(secret.as_bytes());
+        key.map(|b| b ^ x)
+    };
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(text).finalize();
+    let outer = Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    format!("sha256={}", outer.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}

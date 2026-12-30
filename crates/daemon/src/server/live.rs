@@ -1,4 +1,5 @@
-//! The parts of config.toml a running daemon rereads: `[limits]` and `[policy]`.
+//! The parts of config.toml a running daemon rereads: `[limits]`, `[policy]` and
+//! `[workers] close_idle_s`.
 //!
 //! Each spawn and each approval request asks for them, and the file is read again only when its
 //! modification time or size changed. So a raised `max_workers_per_supervisor` or a new hold
@@ -22,6 +23,8 @@ pub(super) struct Live {
     pub default: Option<Permissions>,
     pub allow_tools: Vec<String>,
     pub hold: Hold,
+    /// `[workers] close_idle_s`.
+    pub close_idle_s: u64,
     /// What is wrong with the config as read: shown by `fleetos status`, logged once.
     pub warnings: Vec<String>,
 }
@@ -35,6 +38,7 @@ impl Live {
             default: cfg.policy.default,
             allow_tools: cfg.policy.allow_tools.clone(),
             hold,
+            close_idle_s: cfg.workers.close_idle_s,
             warnings,
         }
     }

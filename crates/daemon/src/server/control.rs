@@ -911,7 +911,7 @@ fn project_of(cwd: &str) -> String {
 }
 
 /// The top of the git repository that holds `cwd`.
-fn repo_root(cwd: &str) -> Result<String, RpcError> {
+pub(super) fn repo_root(cwd: &str) -> Result<String, RpcError> {
     let root = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
         .env_remove("GIT_DIR")
@@ -935,7 +935,7 @@ fn repo_root(cwd: &str) -> Result<String, RpcError> {
 }
 
 /// Where a worker's worktree goes, and its branch.
-fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
+pub(super) fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
     let path = std::path::Path::new(root)
         .join(".fleetos")
         .join("worktrees")
@@ -972,7 +972,7 @@ fn remove_worktree(root: &str, worker: &str) {
 
 /// Whether a worker named `worker` could get a fresh worktree: neither its directory nor its
 /// branch is left over from an earlier worker of that name.
-fn worktree_free(root: &str, worker: &str) -> bool {
+pub(super) fn worktree_free(root: &str, worker: &str) -> bool {
     let (path, branch) = worktree_place(root, worker);
     let branch_exists = std::process::Command::new("git")
         .args(["-C", root, "rev-parse", "--verify", "--quiet"])
@@ -988,7 +988,7 @@ fn worktree_free(root: &str, worker: &str) -> bool {
 }
 
 /// What `git remote get-url origin` says in `cwd`, without credentials; `None` for no remote.
-fn git_remote_url(cwd: &str) -> Option<String> {
+pub(super) fn git_remote_url(cwd: &str) -> Option<String> {
     let out = git_in(cwd, &["remote", "get-url", "origin"]).ok()?;
     if !out.status.success() {
         return None;
@@ -1141,7 +1141,7 @@ fn prepare_base(root: &str, base: &str) -> Result<(), RpcError> {
 /// runs the repository's `post-checkout` hook there, so when a worker asked for the spawn
 /// (`spawner`) the hook runs as that worker, like its shell and its done check (DESIGN.md
 /// section 10), and not as the human.
-fn create_worktree(
+pub(super) fn create_worktree(
     root: &str,
     worker: &str,
     spawner: Option<&str>,
@@ -1158,6 +1158,11 @@ fn create_worktree(
             format!("cannot create worktree parent: {e}"),
         )
     })?;
+    // The copies are no part of the person's repository: git there does not list them.
+    let ignore = std::path::Path::new(root).join(".fleetos").join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(&ignore, "*\n");
+    }
     let mut git = std::process::Command::new("git");
     git.args(["-C", root, "worktree", "add"])
         .arg(&path)
@@ -2535,6 +2540,9 @@ impl Daemon {
             );
         }
         eprintln!("fleetosd: {why}");
+        // The work it was started for ended with it.
+        self.scheduled_task_ended(name, "failed");
+        self.plan_task_ended(name, "failed", &why);
         // It may hold tokens, and the next start writes it again.
         let file = Paths::new(&self.home).worker_mcp(name);
         let _ = std::fs::remove_file(&file);
@@ -2684,6 +2692,7 @@ impl Daemon {
         }
         self.event(Some(task), name, "turn_ended", data);
         self.scheduled_task_ended(name, state);
+        self.plan_task_ended(name, state, &text);
         self.start_next(name);
     }
 
@@ -2826,6 +2835,27 @@ impl Daemon {
     /// A worker's state (`idle`, `busy`, `awaiting_approval`, ...), `None` when unknown.
     pub(super) fn worker_state(&self, name: &str) -> Option<String> {
         self.workers().get(name).map(|w| w.info.state.to_string())
+    }
+
+    /// The copy of its repository a worker works in, when it has one.
+    pub(super) fn copy_of(&self, name: &str) -> Option<String> {
+        self.workers().get(name)?.info.worktree.clone()
+    }
+
+    /// Idle workers with nobody working under them: closing one closes those too.
+    pub(super) fn closable(&self) -> Vec<String> {
+        let workers = self.workers();
+        let up = |w: &&WorkerSlot| w.info.state != "exited";
+        workers
+            .iter()
+            .filter(|(name, w)| {
+                w.info.state == "idle"
+                    && w.info.current_task.is_none()
+                    && w.queue.is_empty()
+                    && !workers.values().filter(up).any(|c| c.info.supervisor == **name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     pub(super) fn worker_idle(&self, name: &str) -> Option<bool> {
@@ -3987,6 +4017,7 @@ impl Daemon {
         self.controlled(&p.worker, &p.caller)?;
         self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.scheduled_worker_killed(&p.worker, &p.caller);
+        self.plan_task_ended(&p.worker, "failed", "Its agent was ended.");
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         // Also for one that has exited, which stops whatever is still under it.
         let stopped = self.stop_tree(&p.worker, &p.caller);
@@ -4281,6 +4312,8 @@ pub(super) mod tests {
             idle_notify: Notify::new(),
             clock: Box::new(OffsetDateTime::now_utc),
             schedules: schedule::SchedState::default(),
+            plans: Default::default(),
+            triggers: Default::default(),
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
         })
