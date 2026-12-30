@@ -43,6 +43,9 @@ pub(crate) const KINDS: [&str; 28] = [
     "script_ended",
 ];
 
+/// What `--sessions` shows instead.
+pub(crate) const SESSIONS: [&str; 2] = ["session_opened", "session_closed"];
+
 /// The longest badge, `check failed`.
 const BADGE_WIDTH: usize = 12;
 
@@ -118,7 +121,13 @@ impl Style {
 }
 
 /// Print the recent events, and with `follow` every new one until interrupted.
-pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool) -> ExitCode {
+pub async fn run(
+    client: Client,
+    follow: bool,
+    worker: Option<String>,
+    kinds: &[&str],
+    raw: bool,
+) -> ExitCode {
     let mut since: Option<i64> = None;
     let style = Style::detect();
     if follow && !raw && style.color {
@@ -127,7 +136,7 @@ pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool
     loop {
         let timeout_s = if since.is_some() { 50 } else { 0 };
         let params =
-            json!({ "since": since, "worker": worker, "kinds": KINDS, "timeout_s": timeout_s });
+            json!({ "since": since, "worker": worker, "kinds": kinds, "timeout_s": timeout_s });
         let answer = match client.call("events", params).await {
             Ok(a) => a,
             Err(e) => return crate::fail(e),
@@ -239,7 +248,9 @@ pub(crate) fn line_pieces(
 ) -> [(String, Color); 6] {
     let (badge, color, detail) = describe(kind, data);
     let (mark, kind_color) = agent(worker);
-    let (model, used, _) = fit(&model_name(model), MODEL_WIDTH);
+    // A session says nothing of its model.
+    let model = if SESSIONS.contains(&kind) { String::new() } else { model_name(model) };
+    let (model, used, _) = fit(&model, MODEL_WIDTH);
     let model_pad = " ".repeat(MODEL_WIDTH - used);
     [
         (time.to_owned(), Color::Dim),
@@ -301,7 +312,8 @@ pub(crate) fn one_line(text: &str) -> String {
 /// An event the consoles leave out of their feed: one with no badge of its own (`ready`,
 /// `started`, `note`, ...), which says nothing a person acts on (DESIGN.md 16.31).
 pub(crate) fn quiet(event: &Value) -> bool {
-    describe(event["kind"].as_str().unwrap_or(""), &event["data"]).0 == "event"
+    let kind = event["kind"].as_str().unwrap_or("");
+    SESSIONS.contains(&kind) || describe(kind, &event["data"]).0 == "event"
 }
 
 /// The badge, its color and the detail of an event.
@@ -436,6 +448,8 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             let detail = format!("by {}{wrap_up}", field("by"));
             ("cancel", Color::Amber, detail)
         }
+        "session_opened" => ("joined", Color::Green, String::new()),
+        "session_closed" => ("left", Color::Dim, String::new()),
         _ => ("event", Color::Plain, kind.to_owned()),
     }
 }

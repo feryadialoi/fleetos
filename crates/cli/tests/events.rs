@@ -265,6 +265,49 @@ fn each_event_keeps_its_model_through_a_reused_name_and_a_restart() {
     call("kill", json!({ "as": "human", "worker": stays }));
 }
 
+// spec: messaging.AC-014
+#[test]
+fn a_program_can_follow_who_comes_and_goes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("create home");
+    let _guard = common::DaemonGuard::new(&home);
+    let _daemon = daemon_with(dir.path(), &home, "#!/bin/sh\n");
+
+    let mut follower = ChildGuard(
+        fleetos(&home)
+            .args(["events", "--sessions", "--follow", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start follower"),
+    );
+    let out = follower.0.stdout.take().expect("stdout");
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+
+    let mut agent = common::Mcp::start(&home, "claude", "p", dir.path());
+    let name = agent.tool("fleetos_whoami", json!({}))["name"].clone();
+    follow_until(&lines, &mut seen, |e| e["kind"] == "session_opened");
+    drop(agent);
+    follow_until(&lines, &mut seen, |e| e["kind"] == "session_closed");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|e| e["worker"] == name), "{seen:?}");
+
+    // For a person too, and not in the feed of the work.
+    let readable = stdout_of(fleetos(&home).args(["events", "--sessions"]));
+    let rows: Vec<Vec<&str>> = readable.lines().map(|l| l.split_whitespace().skip(1).collect()).collect();
+    let name = name.as_str().expect("name");
+    assert_eq!(rows, [["joined", "✻", name], ["left", "✻", name]], "{readable}");
+    assert_eq!(stdout_of(fleetos(&home).arg("events")), "");
+}
+
 #[test]
 fn events_shows_and_follows_what_workers_do() {
     let dir = tempfile::tempdir().expect("tempdir");

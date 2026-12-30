@@ -350,6 +350,9 @@ enum Cmd {
         /// Only this worker's events.
         #[arg(long)]
         worker: Option<String>,
+        /// Only which agent sessions open and close.
+        #[arg(long)]
+        sessions: bool,
         /// Print each event as one line of JSON.
         #[arg(long)]
         json: bool,
@@ -969,8 +972,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
         Cmd::Events {
             follow,
             worker,
+            sessions,
             json,
-        } => events::run(Client::new(paths), follow, worker, json).await,
+        } => {
+            let kinds = if sessions { &events::SESSIONS[..] } else { &events::KINDS[..] };
+            events::run(Client::new(paths), follow, worker, kinds, json).await
+        }
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
         Cmd::Models { kind, json } => {
             if let Err(e) = start_daemon(&paths).await {
