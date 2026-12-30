@@ -17,6 +17,8 @@ const DUE_SHOWN: usize = 24;
 
 /// Finished work History lists.
 const HISTORY_SHOWN: usize = 80;
+/// Runs read of each schedule: two days and today, of one that runs every hour.
+pub const RUNS_READ: usize = 72;
 
 /// Tasks read for it. The person's own open work older than these is not listed.
 const TASKS_READ: u32 = 300;
@@ -31,6 +33,11 @@ pub struct Desk<'a> {
     /// The time zone of each computer whose schedules are listed, by its label; "" is this one.
     zones: &'a HashMap<String, UtcOffset>,
     now: OffsetDateTime,
+    plans: &'a [Value],
+    /// The repositories GitHub tells this server about; none when this is no server.
+    told: Option<&'a [String]>,
+    /// What this page calls each computer, and the agent work starts with there.
+    kept: &'a [Value],
 }
 
 fn finished(state: &str) -> bool {
@@ -45,6 +52,12 @@ fn host_of(name: &str) -> Option<&str> {
 /// The directory a person knows: a worktree's own repository, not the copy.
 pub fn home_of(cwd: &str) -> &str {
     cwd.split("/.fleetos/worktrees/").next().unwrap_or(cwd)
+}
+
+/// Whether a folder is a cache or a temporary one: work was done there, but not by choice.
+fn passing(cwd: &str) -> bool {
+    cwd.starts_with("/tmp/") || cwd.starts_with("/private/") || cwd.starts_with("/var/folders/")
+        || cwd.split('/').any(|p| matches!(p, "Library" | ".cache" | "node_modules"))
 }
 
 fn folder(cwd: &str) -> String {
@@ -193,8 +206,10 @@ impl Desk<'_> {
                 waiting.entry(text(t, "worker")).or_default().push(t);
             }
         }
-        let agents = self.agents(&rows, &waiting, now_ms);
+        let mut agents = self.agents(&rows, &waiting, now_ms);
+        self.under_plans(&mut agents);
         let mut needs = self.approvals(&agents);
+        needs.extend(self.plans_needing());
         needs.extend(self.schedules_needing());
         needs.extend(self.results(&waiting));
         let shown: HashSet<String> = needs
@@ -209,6 +224,11 @@ impl Desk<'_> {
             "agents": agents,
             "needs": needs,
             "automations": self.fleet.schedules.iter().map(|s| self.automation(s)).collect::<Vec<_>>(),
+            "plans": self.plans.iter().map(|p| self.plan(p)).collect::<Vec<_>>(),
+            // The server this computer joined, whose page connects GitHub (specs/triggers.md).
+            "server": self.hosts["hosts"].as_array().into_iter().flatten()
+                .find(|h| h["link"] == json!("owner")).map(|h| h["label"].clone()),
+            "connects": self.told.is_some(),
             "computers": self.computers(),
             "history": self.history(&shown),
             "projects": self.projects(),
@@ -260,6 +280,109 @@ impl Desk<'_> {
         out
     }
 
+    /// The agents of a plan stand under a card of that plan (specs/plans.md R-019).
+    fn under_plans(&self, agents: &mut Vec<Value>) {
+        for p in self.plans {
+            let state = text(p, "state");
+            if !matches!(state.as_str(), "planning" | "running" | "stuck") {
+                continue;
+            }
+            let steps = p["steps"].as_array().cloned().unwrap_or_default();
+            let mut of: HashSet<String> = steps.iter().map(|s| text(s, "worker")).collect();
+            of.insert(text(p, "planner"));
+            let id = format!("plan:{}", text(p, "id"));
+            let mut first = agents.len();
+            for (i, a) in agents.iter_mut().enumerate().filter(|(_, a)| of.contains(&text(a, "id"))) {
+                a["under"] = json!(id);
+                first = first.min(i);
+            }
+            let over = steps.iter().filter(|s| matches!(text(s, "state").as_str(), "done" | "skipped")).count();
+            let (look, word) = match state.as_str() {
+                "planning" => ("working", "Planning".to_owned()),
+                "stuck" => ("fail", "Stuck".to_owned()),
+                _ => ("working", format!("{over} of {} done", steps.len())),
+            };
+            let cwd = text(p, "cwd");
+            agents.insert(first, json!({
+                "id": id, "plan": p["id"], "under": null, "state": look, "word": word, "session": false,
+                "title": self.plan_name(p), "doing": first_line(&text(p, "goal")), "who": "Plan",
+                "project": folder(&cwd), "cwd": cwd, "host": host_of(&text(p, "id")).unwrap_or(self.host),
+                "remote": host_of(&text(p, "id")).is_some(), "since": p["started"].as_i64().or(p["created_at"].as_i64()),
+            }));
+        }
+    }
+
+    /// A plan has no name of its own until its steps are there.
+    fn plan_name(&self, p: &Value) -> String {
+        let name = text(p, "name");
+        // Said in words: `voucher-codes` is only how its branch is called.
+        let words = name.replace('-', " ");
+        let mut chars = words.chars();
+        chars.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + chars.as_str())
+    }
+
+    fn plan(&self, p: &Value) -> Value {
+        let cwd = text(p, "cwd");
+        let agent = |v: &Value| who(&text(v, "kind"), &text(v, "model"));
+        let steps: Vec<Value> = p["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let mut v = s.clone();
+                v["who"] = json!(if s["kind"].is_string() { agent(s) } else { agent(p) });
+                v
+            })
+            .collect();
+        let mut out = json!({
+            "name": self.plan_name(p), "cwd": cwd, "project": folder(&cwd), "host": host_of(&text(p, "id")),
+            "who": agent(p), "steps": steps, "accepted": self.handled.contains(&format!("plan:{}", text(p, "id"))),
+        });
+        for k in ["id", "goal", "state", "note", "kind", "tier", "model", "effort", "branch", "left_out", "created_at", "started", "ended", "planner"] {
+            out[k] = p[k].clone();
+        }
+        out
+    }
+
+    /// Plans that wait for the person: to be started, to be helped on, or to be looked at.
+    fn plans_needing(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for p in self.plans {
+            let id = text(p, "id");
+            let steps = p["steps"].as_array().cloned().unwrap_or_default();
+            let failed: Vec<&Value> = steps.iter().filter(|s| text(s, "state") == "failed").collect();
+            let state = text(p, "state");
+            let (kind, said) = match state.as_str() {
+                "ready" => ("plan_ready", match steps.len() { 1 => "1 step".to_owned(), n => format!("{n} steps") }),
+                "failed" => ("plan_failed", reason(&text(p, "note"))),
+                "running" | "stuck" if !failed.is_empty() => {
+                    ("plan_stuck", format!("{}: {}", text(failed[0], "title"), reason(&text(failed[0], "note"))))
+                }
+                "done" if !self.handled.contains(&format!("plan:{id}")) => {
+                    ("plan_done", match steps.len() { 1 => "Its step is done.".to_owned(), n => format!("All {n} steps are over.") })
+                }
+                _ => continue,
+            };
+            out.push(json!({
+                "type": kind, "id": format!("plan:{id}"), "agent": match host_of(&id) {
+                    Some(h) => format!("{}@{h}", self.plan_name(p)),
+                    None => self.plan_name(p),
+                },
+                "plan": id, "goal": first_line(&text(p, "goal")), "text": said, "step": failed.first().map(|s| s["id"].clone()),
+                "since": p["ended"].as_i64().or(p["created_at"].as_i64()),
+            }));
+        }
+        out
+    }
+
+    /// Whether GitHub tells this automation's computer what it waits for; none when it waits
+    /// for nothing there. A server knows by its own list, a computer by having been connected.
+    fn connected(&self, s: &Value) -> Option<bool> {
+        let on = &s["when"]["on"];
+        let repo = on["repo"].as_str()?.to_lowercase();
+        Some(self.told.map_or(on["connected"] == json!(true), |t| t.contains(&repo)))
+    }
+
     fn session(&self, name: &str, p: &Value) -> Value {
         let cwd = text(p, "cwd");
         json!({
@@ -303,7 +426,10 @@ impl Desk<'_> {
                 None if w.standing == Standing::Failed && supervisor != "human" => {
                     ("fail", "Failed".to_owned())
                 }
-                None => ("idle", "Idle".to_owned()),
+                None if w.title.is_empty() => ("idle", "Idle".to_owned()),
+                // Given by a schedule: its own entry says that it failed.
+                None if w.standing == Standing::Failed => ("idle", "Failed".to_owned()),
+                None => ("idle", "Finished".to_owned()),
             },
         };
         let doing = match state {
@@ -327,7 +453,19 @@ impl Desk<'_> {
             "since": w.since.map(|age| now - age),
             "task": w.task.clone().or_else(|| crate::top::latest_task(&self.fleet.tasks, &w.name)),
             "running": w.task, "terminal": w.terminal && self.opens(&w.name), "remote": host_of(&w.name).is_some(),
-            "ask": ask.map(|a| self.ask(a)),
+            "ask": ask.map(|a| self.ask(a)), "back": self.back(w),
+        })
+    }
+
+    /// What came back from the worker's last task; none while it still works on one.
+    fn back(&self, w: &WorkerRow) -> Option<String> {
+        if w.task.is_some() {
+            return None;
+        }
+        let last = self.fleet.tasks.iter().rev().find(|t| text(t, "worker") == w.name)?;
+        finished(&text(last, "state")).then(|| match text(last, "state").as_str() {
+            "failed" => reason(&text(last, "result")),
+            _ => first_line(&text(last, "result")),
         })
     }
 
@@ -358,8 +496,8 @@ impl Desk<'_> {
                 n["id"] = json!(format!("ask:{}", text(a, "request_id")));
                 n["agent"] = json!(worker);
                 n["lead"] = json!(lead);
-                // Its lead is gone, so nobody else answers.
-                if lead.is_empty() {
+                // Its lead is gone, or is a plan, so nobody else answers.
+                if lead.is_empty() || lead.starts_with("plan:") {
                     n["mine"] = json!(true);
                 }
                 n
@@ -378,6 +516,12 @@ impl Desk<'_> {
                     "by": s["by"],
                 }));
                 continue;
+            }
+            if text(s, "state") == "on" && self.connected(s) == Some(false) {
+                out.push(json!({
+                    "type": "connect", "id": format!("connect:{name}"), "agent": name, "schedule": name,
+                    "repo": s["when"]["on"]["repo"], "text": s["when"]["words"],
+                }));
             }
             let (count, last) = self.failing(s);
             if let Some(run) = last {
@@ -400,7 +544,7 @@ impl Desk<'_> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| !matches!(text(r, "outcome").as_str(), "running" | "missed" | "skipped"))
+            .filter(|r| !matches!(text(r, "outcome").as_str(), "running" | "starting" | "waiting" | "missed" | "skipped"))
             .collect();
         let failed: Vec<&&Value> = ended.iter().take_while(|r| !went_well(r)).collect();
         match failed.first() {
@@ -443,14 +587,15 @@ impl Desk<'_> {
             .map(|r| {
                 let outcome = text(r, "outcome");
                 let kind = match outcome.as_str() {
-                    "running" => "working",
+                    "running" | "starting" => "working",
+                    "waiting" => "wait",
                     "missed" | "skipped" | "cancelled" => "missed",
                     _ if went_well(r) => "ready",
                     _ => "fail",
                 };
                 json!({
                     "at": ms(r["ran_at"].as_str().or(r["due_at"].as_str())), "state": kind,
-                    "outcome": outcome, "task": r["task"], "took": r["took_s"],
+                    "event": r["event"]["text"], "outcome": outcome, "task": r["task"], "took": r["took_s"],
                     "text": if kind == "fail" { run_reason(r) } else {
                         first_line(&[text(r, "result"), text(r, "output"), text(r, "note")]
                             .into_iter().find(|t| !t.trim().is_empty()).unwrap_or_default())
@@ -464,6 +609,7 @@ impl Desk<'_> {
         let zone = self.zones.get(host_of(&name).unwrap_or("")).copied().unwrap_or(self.now.offset());
         json!({
             "zone": zone.whole_minutes(), "host": host_of(&name),
+            "on": s["when"]["on"]["event"], "repo": s["when"]["on"]["repo"], "connected": self.connected(s),
             "name": s["name"], "state": s["state"], "words": s["when"]["words"], "cron": cron,
             "at": at.as_ref().map(|(h, m, _)| i32::from(*h) * 60 + i32::from(*m)),
             "days": at.map(|(_, _, rest)| rest),
@@ -479,7 +625,9 @@ impl Desk<'_> {
     }
 
     fn computers(&self) -> Vec<Value> {
-        let mut out = vec![json!({ "id": self.host, "state": "here", "note": "This computer" })];
+        let kept = |label: &str| self.kept.iter().find(|k| k["label"] == json!(label));
+        let mut out = vec![json!({ "id": self.host, "state": "here", "note": "This computer",
+            "name": kept("").map(|k| &k["name"]), "agent": kept("").map(|k| &k["agent"]) })];
         for h in self.hosts["hosts"].as_array().into_iter().flatten() {
             let label = text(h, "label");
             let connected = h["connected"] == json!(true);
@@ -502,6 +650,7 @@ impl Desk<'_> {
                 (true, None) => ("connected", "Connected, shows no workers here".to_owned()),
             };
             out.push(json!({ "id": label, "state": state, "note": note, "joined": link == "computer",
+                "name": kept(&label).map(|k| &k["name"]), "agent": kept(&label).map(|k| &k["agent"]),
                 "away": link == "computer" && (!connected || why.is_some()),
                 "seen": h["seen_at"].as_i64().map(|s| s * 1000) }));
         }
@@ -542,7 +691,7 @@ impl Desk<'_> {
         let mut out: Vec<Value> = all
             .iter()
             .map(|(host, c)| (host, home_of(c).trim_end_matches('/').to_owned()))
-            .filter(|(host, c)| !c.is_empty() && seen.insert((*host, c.clone()))
+            .filter(|(host, c)| !c.is_empty() && !passing(c) && seen.insert((*host, c.clone()))
                 // Whether a folder is still there is known only for this computer's.
                 && (host.is_some() || std::path::Path::new(c).is_dir()))
             .map(|(host, c)| json!({ "name": folder(&c), "cwd": c, "host": host }))
@@ -550,51 +699,6 @@ impl Desk<'_> {
         out.sort_by_key(|p| (text(p, "host"), text(p, "name")));
         out
     }
-}
-
-/// What a task's events say it was at each time from `from` on, in ms, up to `now`: working,
-/// waiting for the person, checking, and how it ended.
-pub fn spans(events: &[Value], from: i64, now: i64) -> Vec<Value> {
-    let mut out: Vec<(&str, i64, i64)> = Vec::new();
-    let mut current: Option<(&str, i64)> = None;
-    for e in events {
-        let at = ms(e["at"].as_str());
-        let next = match e["kind"].as_str().unwrap_or("") {
-            "started" | "approval_answered" => Some("working"),
-            "approval_needed" => Some("wait"),
-            "checking" => Some("checking"),
-            // A failed check goes back to the worker; a passed one ends the task.
-            "check" => Some("working"),
-            "turn_ended" => {
-                if let Some((state, since)) = current.take() {
-                    out.push((state, since, at));
-                }
-                let end = match e["data"]["outcome"].as_str() {
-                    Some("done") => "ready",
-                    Some("cancelled") => "stopped",
-                    _ => "fail",
-                };
-                out.push((end, at, at));
-                continue;
-            }
-            _ => continue,
-        };
-        if let Some(next) = next
-            && current.is_none_or(|(state, _)| state != next)
-        {
-            if let Some((state, since)) = current {
-                out.push((state, since, at));
-            }
-            current = Some((next, at));
-        }
-    }
-    if let Some((state, since)) = current {
-        out.push((state, since, now));
-    }
-    out.into_iter()
-        .filter(|(_, _, to)| *to >= from)
-        .map(|(state, since, to)| json!({ "state": state, "from": since.max(from), "to": to }))
-        .collect()
 }
 
 fn went_well(run: &Value) -> bool {
@@ -616,6 +720,9 @@ pub struct Read {
     hosts: Value,
     handled: HashSet<String>,
     zones: HashMap<String, UtcOffset>,
+    plans: Vec<Value>,
+    told: Vec<String>,
+    kept: Vec<Value>,
 }
 
 /// How long a joined computer has to answer. One that fell asleep must not hold up the page.
@@ -647,6 +754,7 @@ struct There {
     fleet: Fleet,
     handled: HashSet<String>,
     zone: UtcOffset,
+    plans: Vec<Value>,
 }
 
 async fn there(client: Client, label: &str) -> Result<There, String> {
@@ -665,7 +773,7 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
         },
         async {
             tokio::try_join!(
-                call("schedule", json!({ "op": "list", "runs": 10 })),
+                call("schedule", json!({ "op": "list", "runs": RUNS_READ })),
                 call("peers", json!({})),
                 call("scripts", json!({ "limit": 30 })),
                 call("handled", json!({})),
@@ -681,6 +789,13 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
     for s in &mut schedules {
         for r in s["runs"].as_array_mut().into_iter().flatten() {
             theirs(r, &["id", "task"], label);
+        }
+    }
+    // One with an older FleetOS has no plans, and still shows the rest.
+    let mut plans = named(&call("plan", json!({ "op": "list" })).await.unwrap_or(Value::Null), &["id", "planner"]);
+    for p in &mut plans {
+        for s in p["steps"].as_array_mut().into_iter().flatten() {
+            theirs(s, &["worker", "task"], label);
         }
     }
     let minutes = zone["zone"].as_i64().and_then(|m| i32::try_from(m * 60).ok()).unwrap_or(0);
@@ -704,6 +819,7 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
             .filter_map(|h| Some(format!("{}@{label}", h.as_str()?)))
             .collect(),
         zone: UtcOffset::from_whole_seconds(minutes).unwrap_or(UtcOffset::UTC),
+        plans,
     })
 }
 
@@ -715,6 +831,13 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
         format!("this page is newer than fleetosd (fleetos restart loads the new one): {e}")
     })?;
     let mut handled: HashSet<String> = serde_json::from_value(handled).map_err(|e| e.to_string())?;
+    let own = |method: &'static str, params: Value| async move {
+        let v = client.call(method, params).await.map_err(|e| e.to_string())?;
+        Ok::<Vec<Value>, String>(v.as_array().cloned().unwrap_or_default())
+    };
+    let mut plans = own("plan", json!({ "as": "human", "op": "list" })).await?;
+    let told = own("hook", json!({ "as": "human", "op": "list" })).await?;
+    let told = told.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     let mut zones = HashMap::from([(String::new(), zone)]);
     let mut reads = tokio::task::JoinSet::new();
     for h in joined(&hosts).filter(|h| h["connected"] == json!(true)) {
@@ -736,6 +859,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
                 fleet.schedules.extend(t.fleet.schedules);
                 fleet.peers.extend(t.fleet.peers);
                 fleet.scripts.extend(t.fleet.scripts);
+                plans.extend(t.plans);
                 handled.extend(t.handled);
                 zones.insert(label, t.zone);
             }
@@ -747,11 +871,13 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
         for list in [&mut fleet.workers, &mut fleet.schedules, &mut fleet.peers] {
             list.sort_by_key(|v| host_of(&text(v, "name")).unwrap_or("").to_owned());
         }
+        plans.sort_by_key(|p| p["created_at"].as_i64());
         fleet.approvals.sort_by_key(|a| text(a, "request_id"));
         fleet.tasks.sort_by_key(|t| ms(t["created_at"].as_str()));
         fleet.scripts.sort_by_key(|s| std::cmp::Reverse(ms(s["created_at"].as_str())));
     }
-    Ok(Read { fleet, hosts, handled, zones })
+    let kept = own("settings", json!({ "as": "human", "op": "computers" })).await?;
+    Ok(Read { fleet, hosts, handled, zones, plans, told, kept })
 }
 
 /// Tokens of the last 24 hours by worker, most first, here and on the joined computers.
@@ -784,7 +910,8 @@ pub async fn usage(client: &Client) -> Result<Value, String> {
 
 impl Read {
     /// The board at this moment, with times in `zone`.
-    pub fn board(&self, act: &Activity, host: &str, zone: UtcOffset) -> Value {
+    /// `server`: GitHub can reach this one.
+    pub fn board(&self, act: &Activity, host: &str, zone: UtcOffset, server: bool) -> Value {
         Desk {
             fleet: &self.fleet,
             act,
@@ -793,18 +920,11 @@ impl Read {
             host,
             zones: &self.zones,
             now: OffsetDateTime::now_utc().to_offset(zone),
+            plans: &self.plans,
+            told: server.then_some(&self.told[..]),
+            kept: &self.kept,
         }
         .json()
-    }
-
-    /// The daemon to read `task` from, its id there, and its worker as the board names it.
-    pub fn at(&self, client: &Client, task: &str, worker: &str) -> (Client, String, String) {
-        match task.rsplit_once('@') {
-            Some((id, label)) if self.zones.contains_key(label) => {
-                (client.on(label), id.to_owned(), worker.to_owned())
-            }
-            _ => (client.clone(), task.to_owned(), worker.to_owned()),
-        }
     }
 }
 
@@ -828,6 +948,8 @@ mod tests {
     }
 
     fn board(v: Value, handled: &[&str]) -> Value {
+        let plans = v["plans"].as_array().cloned().unwrap_or_default();
+        let v_kept = v["computers"].clone();
         let f = fleet(v);
         Desk {
             fleet: &f,
@@ -837,6 +959,9 @@ mod tests {
             zones: &HashMap::new(),
             host: "mac",
             now: OffsetDateTime::from_unix_timestamp(1_798_500_000).expect("time"),
+            plans: &plans,
+            told: None,
+            kept: v_kept.as_array().map_or(&[], Vec::as_slice),
         }
         .json()
     }
@@ -845,6 +970,27 @@ mod tests {
         json!({ "id": id, "worker": "claude.x", "supervisor": by, "state": state,
                 "prompt": "Do it", "result": "It works.",
                 "created_at": "2026-12-29T01:00:00Z", "updated_at": "2026-12-29T02:00:00Z" })
+    }
+
+    // spec: plans.AC-017
+    #[test]
+    fn a_done_plan_needs_the_person_once_and_its_agents_stand_under_it() {
+        let plan = |state: &str| {
+            json!({ "id": "p1", "name": "new-shop", "goal": "A shop", "cwd": "/w/shop", "kind": "claude", "state": state,
+                "created_at": 1, "steps": [{ "id": "1", "title": "One", "state": "done", "worker": "claude.x", "after": [] }] })
+        };
+        // Its steps' tasks are marked as handled when they are given.
+        let b = board(json!({ "tasks": [task("a", "human", "done")], "plans": [plan("done")] }), &["task:a"]);
+        let needs = b["needs"].as_array().expect("needs");
+        assert_eq!(needs.len(), 1, "{needs:?}");
+        assert_eq!((&needs[0]["type"], &needs[0]["agent"]), (&json!("plan_done"), &json!("New shop")));
+        let b = board(json!({ "plans": [plan("done")] }), &["plan:p1"]);
+        assert_eq!(b["needs"], json!([]));
+
+        let worker = json!({ "name": "claude.x", "kind": "claude", "state": "busy", "cwd": "/w/shop", "supervisor": "human" });
+        let b = board(json!({ "workers": [worker], "plans": [plan("running")] }), &[]);
+        let under: Vec<_> = b["agents"].as_array().into_iter().flatten().map(|a| (a["id"].clone(), a["under"].clone())).collect();
+        assert_eq!(under, [(json!("plan:p1"), Value::Null), (json!("claude.x"), json!("plan:p1"))]);
     }
 
     // spec: web-console.AC-001
@@ -864,38 +1010,35 @@ mod tests {
         assert_eq!(b["history"][0]["task"], json!("b"));
     }
 
-    #[test]
-    fn the_last_hour_says_when_it_worked_and_waited() {
-        let e = |min: u32, kind: &str, data: Value| {
-            json!({ "kind": kind, "at": format!("2026-12-29T10:{min:02}:00Z"), "data": data })
-        };
-        let events = [
-            e(1, "dispatched", json!({})),
-            e(2, "started", json!({})),
-            e(3, "tool", json!({})),
-            e(10, "approval_needed", json!({})),
-            e(14, "approval_answered", json!({ "allow": true })),
-            e(20, "checking", json!({})),
-            e(21, "check", json!({ "passed": true })),
-            e(21, "turn_ended", json!({ "outcome": "done" })),
-        ];
-        let at = |min: i64| ms(Some("2026-12-29T10:00:00Z")) + min * 60_000;
-        let got: Vec<(String, i64, i64)> = spans(&events, at(5), at(30))
-            .iter()
-            .map(|s| {
-                let m = |k: &str| (s[k].as_i64().expect("ms") - at(0)) / 60_000;
-                (text(s, "state"), m("from"), m("to"))
-            })
-            .collect();
-        let want = [("working", 5, 10), ("wait", 10, 14), ("working", 14, 20), ("checking", 20, 21), ("working", 21, 21), ("ready", 21, 21)];
-        assert_eq!(got, want.map(|(s, a, b)| (s.to_owned(), a, b)));
-        // Still going: up to now.
-        assert_eq!(spans(&events[..3], at(5), at(30))[0]["to"], json!(at(30)));
-    }
-
     fn run(id: u32, outcome: &str) -> Value {
         json!({ "id": id, "outcome": outcome, "task": format!("t{id}"), "result": "Not logged in",
                 "due_at": "2026-12-29T07:49:00Z" })
+    }
+
+    // spec: web-console.AC-022
+    // spec: web-console.AC-023
+    #[test]
+    fn a_lead_sees_what_came_back() {
+        let worker = |name: &str, state: &str, task: Option<&str>| {
+            json!({ "name": name, "kind": "claude", "state": state, "cwd": "/w/shop", "supervisor": "claude.lead.1", "current_task": task })
+        };
+        let of = |v: Value| board(v, &[])["agents"][0].clone();
+        let mut done = task("a", "claude.lead.1", "done");
+        done["result"] = json!("Merged it.\nAll tests pass.");
+        let a = of(json!({ "workers": [worker("claude.x", "idle", None)], "tasks": [done.clone()] }));
+        assert_eq!((&a["word"], &a["back"], &a["title"]), (&json!("Finished"), &json!("Merged it."), &json!("Do it")));
+        let a = of(json!({ "workers": [worker("claude.x", "busy", Some("b"))], "tasks": [done, task("b", "claude.lead.1", "running")] }));
+        assert_eq!((&a["word"], &a["back"]), (&json!("Working"), &Value::Null));
+        let a = of(json!({ "workers": [worker("claude.new", "idle", None)] }));
+        assert_eq!((&a["word"], &a["back"]), (&json!("Idle"), &Value::Null));
+    }
+
+    // spec: web-console.AC-030
+    #[test]
+    fn folders_in_caches_are_not_offered() {
+        assert!(passing("/Users/me/Library/Caches/JetBrains/air/acp"));
+        assert!(passing("/private/tmp/x") && passing("/home/me/.cache/x"));
+        assert!(!passing("/Users/me/Project/library") && !passing("/Users/me/tmp/x"));
     }
 
     // spec: web-console.AC-003

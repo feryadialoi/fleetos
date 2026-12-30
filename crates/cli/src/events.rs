@@ -12,8 +12,12 @@ use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
 /// Notes stay in `fleetos watch`.
-pub(crate) const KINDS: [&str; 28] = [
+pub(crate) const KINDS: [&str; 32] = [
+    "plan",
+    "triggered",
+    "github_connected",
     "handled",
+    "settings_changed",
     "scheduled",
     "schedule_cron",
     "standalone",
@@ -317,10 +321,26 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             let detail = format!("{}: {}{late}", field("schedule"), field("why"));
             ("scheduled", Color::Plain, detail)
         }
+        "plan" => {
+            let (state, done) = (field("state"), data["done"].as_u64().unwrap_or(0));
+            let color = match state {
+                "done" => Color::Green,
+                "failed" | "stuck" => Color::Red,
+                _ => Color::Plain,
+            };
+            let steps = data["steps"].as_u64().filter(|n| *n > 0);
+            ("plan", color, format!("{state}{}", steps.map_or_else(String::new, |n| format!(", {done} of {n} steps done"))))
+        }
+        "triggered" => ("starts", Color::Plain, field("text").to_owned()),
+        "github_connected" => ("github", Color::Green, format!("{} tells FleetOS now", field("repo"))),
         "schedule_added" | "schedule_proposed" => {
             let badge = if kind == "schedule_added" { "schedule" } else { "proposed" };
             let color = if kind == "schedule_added" { Color::Plain } else { Color::Amber };
-            let detail = format!("by {}, cron {}: {}", field("by"), field("cron"), field("why"));
+            let when = match field("cron") {
+                "" => field("words").to_owned(),
+                cron => format!("cron {cron}"),
+            };
+            let detail = format!("by {}, {when}: {}", field("by"), field("why"));
             (badge, color, detail)
         }
         "schedule_approved" => ("approved", Color::Green, format!("by {}", field("by"))),
@@ -346,6 +366,7 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             if data["on"] == json!(true) { "on: no other computer controls this one" } else { "off" }.to_owned(),
         ),
         "schedule_cron" => ("when", Color::Plain, format!("{} (by {})", field("words"), field("by"))),
+        "settings_changed" => ("settings", Color::Dim, format!("changed: {}", field("what"))),
         "handled" => ("handled", Color::Dim, format!("by {}", field("by"))),
         "schedule_removed" => ("removed", Color::Amber, format!("by {}", field("by"))),
         "dispatched" => {

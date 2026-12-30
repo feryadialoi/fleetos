@@ -11,11 +11,13 @@
 <link rel="stylesheet" href="/app.css">
 </head>
 <body class="ds-body">
-<svg id="lines" aria-hidden="true"></svg>
 <header id="top"></header>
-<main id="stage"><section id="hub" aria-label="Needs you"></section><div id="world"></div></main>
-<form id="dock" aria-label="Say something"></form>
-<div id="windows"></div>
+<main id="main">
+<nav id="side" aria-label="Work"></nav>
+<section id="pane" aria-label="What is chosen"></section>
+<section id="week" aria-label="Automations"></section>
+</main>
+<div id="sheets"></div>
 <div id="toast" role="status"></div>
 <dialog id="form"><form id="form-fields"></form></dialog>
 <script src="/vendor/xterm.js"></script>
@@ -24,6 +26,9 @@
 <script src="/views.js" defer></script>
 <script src="/picker.js" defer></script>
 <script src="/place.js" defer></script>
+<script src="/plans.js" defer></script>
+<script src="/new.js" defer></script>
+<script src="/team.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

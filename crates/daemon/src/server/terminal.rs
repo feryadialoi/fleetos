@@ -113,7 +113,7 @@ impl Daemon {
         }
     }
 
-    fn terminal_of(&self, worker: &str) -> Result<Arc<Terminal>, RpcError> {
+    pub(super) fn terminal_of(&self, worker: &str) -> Result<Arc<Terminal>, RpcError> {
         let workers = self.workers();
         let w = workers
             .get(worker)
@@ -234,6 +234,8 @@ impl Daemon {
         }
         term.detach(id);
         out.abort();
+        // An idle worker kept up for this viewer may be closed now.
+        self.notify.notify_waiters();
         if let Some(block) = &rex_block {
             self.forget_rex_pane(&p.worker, block);
         }

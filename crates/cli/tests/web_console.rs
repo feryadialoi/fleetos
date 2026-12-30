@@ -288,13 +288,99 @@ fn moving_a_run_changes_only_the_time() {
     assert!(fleet.call("schedule", by_agent).is_err(), "an agent moved the person's schedule");
 }
 
+// spec: web-console.AC-026
+// spec: web-console.AC-027
+// spec: web-console.AC-028
+#[test]
+fn the_page_sets_what_a_computer_is_called_and_may_do() {
+    let fleet = Fleet::new();
+    let config = fleet.home.join("config.toml");
+    let text = format!("# mine\n{}", std::fs::read_to_string(&config).expect("config"));
+    std::fs::write(&config, &text).expect("config");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let daemon = fleet.daemon();
+    let page = fleet.page();
+    let set = |params: Value| page.ask("/api/call", Some(json!({ "method": "settings", "params": params })));
+
+    let (status, got) = set(json!({ "op": "set", "agents": 1, "per_lead": 1, "may": "worktree", "close_idle_s": 0 }));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got, json!({ "agents": 1, "per_lead": 1, "may": "worktree", "close_idle_s": 0 }));
+    let now = std::fs::read_to_string(&config).expect("config");
+    assert!(now.starts_with("# mine\n[wake]\nenabled = false\n") && now.contains("max_workers = 1\n"), "{now}");
+    // Without a restart: the second one has no room.
+    let start = |goal: &str| {
+        page.ask("/api/start", Some(json!({ "goal": goal, "cwd": fleet.cwd(), "kind": "claude", "tier": "standard" })))
+    };
+    assert_eq!(start("First thing").0, 200);
+    assert_eq!(start("Second thing").0, 400);
+
+    for refused in [json!({ "op": "set", "may": "bypass" }), json!({ "op": "set", "agents": 0 }), json!({ "op": "set" })] {
+        assert_eq!(set(refused.clone()).0, 400, "{refused}");
+    }
+    let by_agent = json!({ "as": "claude.other.1", "op": "set", "agents": 9 });
+    assert!(fleet.call("settings", by_agent).is_err(), "an agent raised the limit");
+    assert_eq!(std::fs::read_to_string(&config).expect("config"), now);
+    std::fs::write(&config, "[limits\n").expect("config");
+    assert_eq!(set(json!({ "op": "set", "agents": 3 })).0, 400);
+    assert_eq!(std::fs::read_to_string(&config).expect("config"), "[limits\n");
+    std::fs::write(&config, &now).expect("config");
+
+    let agent = json!({ "kind": "claude", "tier": "deep" });
+    assert_eq!(set(json!({ "op": "computer", "label": "", "name": " My Mac ", "agent": agent })).0, 200);
+    assert_eq!(set(json!({ "op": "computer", "label": "nowhere", "name": "X" })).0, 400);
+    assert_eq!(set(json!({ "op": "computer", "label": "", "agent": { "kind": "nobody" } })).0, 400);
+    drop(daemon);
+    let _daemon = fleet.daemon();
+    let here = page.board()["computers"][0].clone();
+    assert_eq!((&here["name"], &here["agent"]), (&json!("My Mac"), &agent));
+    assert_eq!(set(json!({ "op": "computer", "label": "", "name": "" })).0, 200);
+    assert_eq!(page.board()["computers"][0]["name"], Value::Null);
+}
+
+// spec: web-console.AC-029
+#[test]
+fn an_idle_agent_is_closed_but_not_before_its_work_was_looked_at() {
+    let fleet = Fleet::new();
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    let start = json!({ "goal": "Fix login", "cwd": fleet.cwd(), "kind": "claude", "tier": "standard" });
+    let (status, got) = page.ask("/api/start", Some(start));
+    assert_eq!(status, 200, "{got}");
+    let mine = got["agent"].as_str().expect("an agent").to_owned();
+    wait_for("the person's work", || page.need("review").is_some());
+    let spawn = |by: &str, name: &str| {
+        fleet.call("spawn", json!({ "as": by, "kind": "claude", "name": name, "cwd": fleet.cwd() })).expect("spawn")
+    };
+    spawn("human", "lead");
+    spawn("claude.lead", "helper");
+    fleet.call("dispatch", json!({ "as": "claude.lead", "worker": "claude.helper", "prompt": "Help" })).expect("dispatch");
+    let up = |name: &str| {
+        let board = page.board();
+        board["agents"].as_array().into_iter().flatten().any(|a| a["id"] == json!(name))
+    };
+    wait_for("the helper's report", || {
+        page.board()["agents"].as_array().into_iter().flatten().any(|a| a["back"] == json!("It is done.") && a["id"] == json!("claude.helper"))
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(up("claude.helper"), "closed though nobody asked for it");
+
+    let set = json!({ "method": "settings", "params": { "op": "set", "close_idle_s": 1 } });
+    assert_eq!(page.ask("/api/call", Some(set)).0, 200);
+    wait_for("closing the helper, then its lead", || !up("claude.helper") && !up("claude.lead"));
+    assert!(up(&mine), "closed before its work was looked at");
+    let task = page.need("review").expect("still to review")["task"].clone();
+    assert_eq!(page.ask("/api/call", Some(json!({ "method": "handle", "params": { "task": task } }))).0, 200);
+    wait_for("closing it once accepted", || !up(&mine));
+}
+
 #[test]
 fn the_page_needs_its_key() {
     let fleet = Fleet::new();
     let _guard = DaemonGuard::new(&fleet.home);
     let _daemon = fleet.daemon();
     let page = fleet.page();
-    for path in ["/api/board", "/api/hour", "/api/events", "/api/changes?id=x"] {
+    for path in ["/api/board", "/api/events","/api/changes?id=x"] {
         let mut s = TcpStream::connect(&page.host).expect("connect");
         write!(s, "GET {path} HTTP/1.1\r\nHost: {}\r\nconnection: close\r\n\r\n", page.host).expect("send");
         let mut got = String::new();

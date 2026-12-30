@@ -22,8 +22,18 @@ pub enum ScheduleCmd {
         name: String,
         /// When, in words ("weekdays 09:00", "monday 9am", "weekends 10:00", "every day 07:30",
         /// "1st of the month 08:00", "every hour") or as cron ("0 2 * * 1-5").
-        #[arg(long)]
+        #[arg(long, required_unless_present = "on", conflicts_with = "on", default_value = "", hide_default_value = true)]
         cron: String,
+        /// What starts a run, instead of a time: ci_failed or pr_opened (GitHub, told to the
+        /// server this computer joined), commit or files (told by this computer).
+        #[arg(long, value_parser = ["ci_failed", "pr_opened", "commit", "files"])]
+        on: Option<String>,
+        /// With --on files: only files that match, such as "*.md, docs/**".
+        #[arg(long, requires = "on")]
+        files: Option<String>,
+        /// With --on ci_failed or pr_opened: only this branch.
+        #[arg(long, requires = "on")]
+        branch: Option<String>,
         /// Why it exists. Required: it is shown with every run.
         #[arg(long)]
         why: String,
@@ -104,6 +114,9 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
         ScheduleCmd::Add {
             name,
             cron,
+            on,
+            files,
+            branch,
             why,
             kind,
             prompt,
@@ -135,6 +148,7 @@ pub async fn run(paths: Paths, caller: String, cmd: ScheduleCmd, zone: UtcOffset
                         "kind": kind, "prompt": prompt, "run": run, "on_fail": on_fail,
                         "script": script, "cwd": cwd, "tier": tier,
                         "model": model, "check": check, "permissions": permissions,
+                        "on": on.map(|e| json!({ "event": e, "files": files, "branch": branch })),
                         "mcp": mcp }),
                 None,
             )
@@ -296,15 +310,25 @@ pub fn render(v: &Value, now: OffsetDateTime) -> String {
         // In the schedule's own zone, which the line names, not the viewer's.
         .map(|t| format!(" · next {} ({})", day_time(t, t), relative(t, now)))
         .unwrap_or_else(|| match state {
+            "on" if when["on"].is_object() => String::new(),
             "on" => " · never due again".to_owned(),
             _ => format!(" · not running while {state}"),
         });
-    out.push_str(&format!(
-        "  when   {}, UTC{} (cron {}){next}\n",
-        when["words"].as_str().unwrap_or("?"),
-        s(&when["zone"]),
-        s(&when["cron"])
-    ));
+    if when["on"].is_object() {
+        let told = if when["on"]["connected"] == json!(false) {
+            " · GitHub does not tell FleetOS yet: connect it on your server's page"
+        } else {
+            ""
+        };
+        out.push_str(&format!("  when   {}{next}{told}\n", when["words"].as_str().unwrap_or("?")));
+    } else {
+        out.push_str(&format!(
+            "  when   {}, UTC{} (cron {}){next}\n",
+            when["words"].as_str().unwrap_or("?"),
+            s(&when["zone"]),
+            s(&when["cron"])
+        ));
+    }
     out.push_str(&format!("  why    {}\n", s(&v["why"])));
     let by = match parse(&v["created_at"]) {
         Some(t) => format!("{}, {}", s(&v["by"]), day_time(t, now)),

@@ -31,11 +31,20 @@ function families(models) {
   return out;
 }
 
-/** `computer()` is where the work goes ('' for this one); `changed()` is called after a choice. */
-function agentPicker({ computer, changed }) {
+const SIGNED_OUT = /sign in|log ?in|not logged in|auth/i, NO_MODELS = /listed no models/;
+/** Why an agent cannot work on a computer: what its CLI said, without the command and the exit status. */
+function whyNot(why, kindName) {
+  if (SIGNED_OUT.test(why)) return `Sign in to ${kindName} in a terminal on that computer first.`;
+  if (NO_MODELS.test(why)) return `It has no model to run there. Give it one in ${kindName}'s own settings on that computer.`;
+  return cap(why.replace(/^.*? failed \(exit status: \d+\):\s*/s, '').replace(/^Error:\s*/, '')).replace(/([^.!?])$/, '$1.');
+}
+
+/** `computer()` is where the work goes ('' for this one); `changed()` is called after a choice.
+ * `kept`: this browser remembers the choice. No `tabs`: the kind is chosen elsewhere, with `kind()`. */
+function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = true }) {
   // What the person chose: a tier or a model of a kind, and an effort of their own or none.
   let chosen = { kind: 'claude', tier: 'standard', model: null, effort: null };
-  try {
+  if (keeps) try {
     const kept = JSON.parse(localStorage.getItem('fleetos-agent'));
     if (KINDS.some(([k]) => k === kept?.kind) && (kept.model || TIERS.some(([t]) => t === kept.tier))) chosen = { ...chosen, ...kept };
   } catch { /* nothing kept that can be read */ }
@@ -48,7 +57,8 @@ function agentPicker({ computer, changed }) {
     h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, h('img', { src, alt: '', width: 20, height: 20 }), label)));
   const search = h('input', { class: 'ds-input', type: 'search', placeholder: 'Search models', 'aria-label': 'Search models', autocomplete: 'off', spellcheck: 'false', oninput: () => draw() });
   const list = h('div', { class: 'models', role: 'listbox', 'aria-label': 'Model' }), effort = h('div', { class: 'efforts', role: 'group', 'aria-label': 'Effort' });
-  const panel = h('div', { id: 'agents', class: 'pop split', popover: 'auto', role: 'dialog', 'aria-label': 'Which agent and model' }, kinds, h('div', { class: 'offer' }, search, list, effort));
+  const panel = h('div', { class: 'pop split', popover: 'auto', role: 'dialog', 'aria-label': 'Which agent and model' }, kinds, h('div', { class: 'offer' }, search, list, effort));
+  kinds.hidden = !kindTabs;
   document.body.append(panel);
 
   const listOf = (kind) => lists.get(`${computer()}|${kind}`);
@@ -95,7 +105,7 @@ function agentPicker({ computer, changed }) {
     button.focus();
   }
   function keep() {
-    localStorage.setItem('fleetos-agent', JSON.stringify(chosen));
+    if (keeps) localStorage.setItem('fleetos-agent', JSON.stringify(chosen));
     draw();
     changed();
     if (panel.matches(':popover-open')) placeBy(panel, button, WIDE);
@@ -124,7 +134,7 @@ function agentPicker({ computer, changed }) {
     const focus = list.contains(document.activeElement) ? [...list.querySelectorAll('button')].indexOf(document.activeElement) : -1;
     const kindName = KINDS.find(([k]) => k === shown)[1];
     if (at.error) {
-      list.replaceChildren(h('p', { class: 'said' }, h('b', {}, `${kindName} is not ready on ${computer() || board?.host || 'this computer'}`), plain(at.error, kindName), board?.computers.some((x) => x.joined) ? ' Or choose a folder on another computer, in the list before this one.' : null), btn('Try again', () => load(shown)));
+      list.replaceChildren(h('p', { class: 'said' }, h('b', {}, `${kindName} is not ready on ${pc(computer())}`), whyNot(at.error, kindName), board?.computers.some((x) => x.joined) ? ' Or do the work on another computer.' : null), btn('Try again', () => load(shown)));
     } else if (!got) {
       list.replaceChildren(h('p', { class: 'said' }, 'Reading its models.'));
     } else {
@@ -151,14 +161,6 @@ function agentPicker({ computer, changed }) {
         e ? EFFORTS[e] || e : usual ? `Usual, ${(EFFORTS[usual] || usual).toLowerCase()}` : 'Usual')));
   }
 
-  const SIGNED_OUT = /sign in|log ?in|not logged in|auth/i, NO_MODELS = /listed no models/;
-  // What its CLI said, without the command and the exit status.
-  function plain(why, kindName) {
-    if (SIGNED_OUT.test(why)) return `Sign in to ${kindName} in a terminal on that computer first.`;
-    if (NO_MODELS.test(why)) return `It has no model to run there. Give it one in ${kindName}'s own settings on that computer.`;
-    return cap(why.replace(/^.*? failed \(exit status: \d+\):\s*/s, '').replace(/^Error:\s*/, '')).replace(/([^.!?])$/, '$1.');
-  }
-
   function open() {
     shown = current().kind;
     search.value = '';
@@ -182,7 +184,8 @@ function agentPicker({ computer, changed }) {
       list.querySelector('button')?.click();
     }
   });
-  addEventListener('resize', () => { if (panel.matches(':popover-open')) placeBy(panel, button, WIDE); });
+  const fit = () => { if (panel.matches(':popover-open')) placeBy(panel, button, WIDE); };
+  addEventListener('resize', fit);
 
   let at = null;
   return {
@@ -201,6 +204,22 @@ function agentPicker({ computer, changed }) {
       open();
       return true;
     },
+    /** Choose the agent `k`, with its standard model. */
+    kind(k) {
+      if (chosen.kind !== k) chosen = { kind: k, tier: 'standard', model: null, effort: null };
+      keep();
+      if (!listOf(k)) load(k);
+    },
+    /** Take `agent` as it was kept somewhere else; no choice of the person here. */
+    put(agent) {
+      if (!KINDS.some(([k]) => k === agent.kind)) return;
+      chosen = { kind: agent.kind, tier: agent.tier || (agent.model ? null : 'standard'), model: agent.model || null, effort: agent.effort || null };
+      this.follow();
+      draw();
+    },
+    name: () => AGENTS[current().kind][0],
+    /** Its page is closed. */
+    gone() { panel.remove(); removeEventListener('resize', fit); },
     /** What to start: its kind, and a tier or a model, and an effort. */
     value: () => { const { kind, tier, model, effort: e } = current(); return { kind, tier, model, effort: e }; },
   };

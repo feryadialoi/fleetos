@@ -31,11 +31,14 @@ mod owner;
 mod page;
 mod policy;
 mod result;
+mod plan;
 mod schedule;
 mod script;
+mod settings;
 mod stats;
 mod steps;
 mod terminal;
+mod trigger;
 mod warm;
 mod user_mcp;
 
@@ -115,6 +118,10 @@ struct Daemon {
     clock: Clock,
     /// Schedules' loop and the runs going now (DESIGN.md section 16.20).
     schedules: schedule::SchedState,
+    /// Plans and the lock their work runs under (specs/plans.md).
+    plans: plan::PlanState,
+    /// What automations with a trigger wait for (specs/triggers.md).
+    triggers: trigger::TriggerState,
     /// Scripts running now (DESIGN.md section 16.34).
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
@@ -283,6 +290,8 @@ pub async fn serve_with_page(
         idle_notify: Notify::new(),
         clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
         schedules: schedule::SchedState::default(),
+        plans: plan::PlanState::default(),
+        triggers: trigger::TriggerState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
     });
@@ -294,7 +303,9 @@ pub async fn serve_with_page(
     daemon.restore_queued(queued_tasks);
     daemon.spawn_metrics_pruning();
     daemon.start_schedules();
+    daemon.restore_plans();
     daemon.interrupt_scripts();
+    daemon.start_closing_idle();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -498,7 +509,7 @@ impl Daemon {
         if self.schedules.any_on() {
             return false;
         }
-        if self.scripts.any() {
+        if self.scripts.any() || self.plans.any_going() {
             return false;
         }
         if !self
@@ -669,6 +680,12 @@ impl Daemon {
             "terminal_hook" => self.terminal_hook(req.params).await,
             "screen" => self.screen(req.params),
             "schedule" => self.schedule(params(req.params)?),
+            "trigger" => self.trigger(&req.params),
+            "github" => self.github(&req.params),
+            "hook" => self.hook(&req.params),
+            "settings" => self.settings(&req.params),
+            "github_connect" => self.github_connect(&req.params).await,
+            "plan" => self.plan(params(req.params)?).await,
             "handle" => self.handle(params(req.params)?),
             "changes" => self.changes(params(req.params)?).await,
             "handled" => self.handled(),

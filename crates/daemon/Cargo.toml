@@ -13,14 +13,18 @@ fleetos-store.workspace = true
 fleetos-workers.workspace = true
 fleetos-rex-api.workspace = true
 fleetos-mesh.workspace = true
+hmac = "0.13"
+notify = "8"
 regex = "1"
 # Scripts (DESIGN.md 16.34): QuickJS, as GateOS, with promises a tokio task resolves.
 rquickjs = { version = "0.15.0", features = ["futures"] }
 rustix = { version = "1", features = ["time", "thread"] }
 serde.workspace = true
+sha2 = "0.11"
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["process", "signal"] }
 uuid.workspace = true

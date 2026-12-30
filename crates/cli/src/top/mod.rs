@@ -110,7 +110,7 @@ pub(crate) async fn read_tasks(client: &Client, limit: u32) -> Result<Fleet, Str
             client
                 .call(
                     "schedule",
-                    json!({ "as": "human", "op": "list", "runs": 10 }),
+                    json!({ "as": "human", "op": "list", "runs": crate::board::RUNS_READ }),
                 )
                 .await
                 .unwrap_or(Value::Null),

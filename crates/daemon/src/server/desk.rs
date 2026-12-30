@@ -21,6 +21,8 @@ pub(super) struct HandleParams {
     task: Option<Uuid>,
     /// a schedule, whose runs up to now are handled.
     schedule: Option<String>,
+    /// or a finished plan.
+    plan: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +42,15 @@ impl Daemon {
                 "human_only",
                 "only the human marks work as handled",
             ));
+        }
+        if let Some(id) = p.plan {
+            let name = self.plan_accepted(id)?;
+            let what = format!("plan:{id}");
+            let new = self.store().mark_handled(&what, OffsetDateTime::now_utc()).map_err(store_err)?;
+            if new {
+                self.event(None, &format!("plan.{name}"), "handled", json!({ "by": HUMAN }));
+            }
+            return Ok(json!({ "handled": what }));
         }
         let (what, task, about) = match (p.task, p.schedule) {
             (Some(id), None) => {
