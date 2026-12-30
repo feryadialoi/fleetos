@@ -224,14 +224,17 @@ function openAgent(a) {
   if (!a) return;
   if (a.plan) { openPlan(a.plan); return; }
   if (!a.session) { openWork(a.id, a.task, a); return; }
-  const w = openWindow(`agent:${a.id}`, marked(a.id, short(a.id)), '');
+  const title = h('span', {}, short(a.id)), w = openWindow(`agent:${a.id}`, marked(a.id, title), '');
   if (!w) return;
   const need = needBox(() => board?.needs.find((n) => n.agent === a.id)), team = teamBox(a.id);
-  w.body.append(need.el, h('p', { class: 'prose' }, 'You opened this session in your own terminal, so it can only be joined there, and FleetOS cannot show its steps. What you tell it here, it reads at its next step.'), team.el, named(a.id));
+  w.body.append(need.el, team.el, h('p', { class: 'hint' }, 'You opened this session in your own terminal, so its steps are only shown there. What you tell it here, it reads at its next step.'), named(a.id));
   foot(w, a.id);
   w.draw = () => {
     const live = by(a.id);
-    if (live) set(w.note, `Your session on ${pc(live.host)}, in ${live.project}.`);
+    if (live) {
+      set(title, short(a.id));
+      set(w.note, `${live.state === 'turn' ? `Your turn. It stopped ${ago(now() - live.since)}` : sessionState(live)}. ${live.who}, in ${live.project}${board.computers.length > 1 ? ` on ${pc(live.host)}` : ''}.`);
+    } else set(w.note, 'It is closed.');
     need.draw();
     team.draw();
   };
@@ -241,7 +244,7 @@ function openAgent(a) {
 /** Its name for the terminal and for other agents. */
 const named = (id) => h('p', { class: 'hint' }, 'Its name in FleetOS is ', h('code', {}, id), '.');
 function foot(w, id) {
-  const input = h('input', { class: 'ds-input', placeholder: `Tell ${short(id)} something`, 'aria-label': `Tell ${short(id)} something`, autocomplete: 'off' });
+  const input = h('input', { class: 'ds-input', placeholder: 'Tell it something', 'aria-label': `Tell ${short(id)} something`, autocomplete: 'off' });
   const go = h('button', { type: 'submit', class: 'ds-btn ds-btn-primary' }, 'Send');
   w.foot = h('form', { class: 'tell', onsubmit: async (e) => {
     e.preventDefault();

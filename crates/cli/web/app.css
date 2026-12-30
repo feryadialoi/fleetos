@@ -39,8 +39,6 @@ body{display:flex;flex-direction:column;overflow:hidden}
 .sign.auto{--sign:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.200'/%3E%3Cpath d='M8 4.500V8l2.500 1.500'/%3E%3C/svg%3E")}
 .sign.pc{--sign:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.500' y='3' width='11' height='7.500' rx='1.200'/%3E%3Cpath d='M1 13h14'/%3E%3C/svg%3E")}
 .fold{width:100%;padding:9px 10px;border-radius:10px;font-size:13px;line-height:20px;color:var(--ds-accent-text)}
-.team{padding:4px;border:1px solid var(--ds-line);border-radius:14px;background:var(--ds-panel)}
-.team+.team{margin-top:8px}
 /* Who works for whom: each row draws its own piece of the line, from under its lead's mark to its
    own, so the line ends at the last one. 19px is the middle of a row's first line. */
 .kids{margin-left:19px}
@@ -85,7 +83,7 @@ body{display:flex;flex-direction:column;overflow:hidden}
 .hand{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:3px 12px;width:100%;padding:12px 16px 13px;border:1px solid var(--ds-line);border-radius:14px;background:var(--ds-panel);line-height:20px}
 .hand:hover{background:var(--ds-raised)}.hand b{font-weight:600;overflow-wrap:anywhere}
 .hand small{grid-column:2/4;display:grid;grid-template-columns:78px minmax(0,1fr);font-size:13px;color:var(--ds-muted);overflow-wrap:anywhere}
-.hand em{font-style:normal;color:var(--ds-subtle)}
+.hand small>span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.hand em{font-style:normal;color:var(--ds-subtle)}
 
 /* New work */
 .compose .what{min-height:104px;margin-top:18px;padding:14px 16px;font-size:16px;resize:vertical}

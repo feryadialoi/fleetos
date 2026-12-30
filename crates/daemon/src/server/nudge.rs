@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
+use super::sessions::About;
 use super::*;
 use crate::lineage;
 use fleetos_store::{StoredMessage, Verdict};
@@ -72,6 +73,8 @@ pub(super) struct NudgeState {
     busy: Mutex<HashSet<String>>,
     /// Endpoints already nudged in this idle period.
     poked: Mutex<HashSet<String>>,
+    /// Endpoint -> its title and turn, as its agent told them (sessions.rs).
+    about: Mutex<HashMap<String, About>>,
 }
 
 /// The terminal pane an agent runs in, read from its `fleetos mcp`'s environment.
@@ -157,6 +160,8 @@ pub(super) struct NudgeParams {
     timeout_s: Option<u64>,
     /// The model this session is currently running, if the hook could read it.
     model: Option<String>,
+    /// What the agent calls this session, if the hook could read it.
+    title: Option<String>,
 }
 
 
@@ -206,6 +211,26 @@ impl NudgeState {
         lock(&self.panes).remove(name);
         lock(&self.busy).remove(name);
         lock(&self.poked).remove(name);
+        lock(&self.about).remove(name);
+    }
+
+    /// Keep what is new in `got`; whether the title or the turn changed.
+    pub(super) fn told(&self, name: &str, got: About) -> bool {
+        let mut all = lock(&self.about);
+        let had = all.entry(name.to_owned()).or_default();
+        let was = had.clone();
+        had.title = got.title.or(had.title.take());
+        if got.working.is_some() && got.working != had.working {
+            // An agent that does not say when it was asked: the turn that was seen to end, ends now.
+            let ended = || (had.working == Some(true)).then(OffsetDateTime::now_utc);
+            had.since = got.since.or_else(ended);
+            had.working = got.working;
+        }
+        (&was.title, was.working) != (&had.title, had.working)
+    }
+
+    pub(super) fn about(&self, name: &str) -> About {
+        lock(&self.about).get(name).cloned().unwrap_or_default()
     }
 
     /// A hook event: a turn starts or goes on (busy, active) or ends with nothing to keep it
@@ -291,8 +316,13 @@ impl Daemon {
                 .set_endpoint_model(&name, model)
                 .map_err(store_err)?;
         }
+        let told = |working| {
+            let since = Some(OffsetDateTime::now_utc());
+            self.session_told(&name, About { title: p.title.clone(), working: Some(working), since });
+        };
         if p.event == NudgeEvent::Active {
             self.nudges.turn(&name, true);
+            told(true);
             return Ok(json!({ "endpoint": name, "messages": [] }));
         }
         let token = self.nudges.order.fetch_add(1, Ordering::Relaxed);
@@ -308,12 +338,14 @@ impl Daemon {
         let Some(mut cancelled) = cancelled else {
             let (msgs, collapsed) = self.take_mail(&name)?;
             // A stop that hands over mail keeps the turn going.
-            self.nudges
-                .turn(&name, p.event == NudgeEvent::Busy || !msgs.is_empty());
+            let on = p.event == NudgeEvent::Busy || !msgs.is_empty();
+            self.nudges.turn(&name, on);
+            told(on);
             return Ok(
                 json!({ "endpoint": name, "messages": msgs, "collapsed": collapsed_json(&collapsed) }),
             );
         };
+        told(false);
 
         let timeout = p.timeout_s.unwrap_or(MAX_IDLE_S).min(MAX_IDLE_S);
         let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -334,6 +366,8 @@ impl Daemon {
                 if armed.get(&name).is_some_and(|(t, _)| *t == token) {
                     armed.remove(&name);
                 }
+                drop(armed);
+                told(true);
                 return Ok(
                     json!({ "endpoint": name, "messages": msgs, "collapsed": collapsed_json(&collapsed) }),
                 );

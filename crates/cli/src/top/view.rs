@@ -236,6 +236,17 @@ pub(crate) fn first_line(s: &str) -> String {
         .to_owned()
 }
 
+/// What a task asks, in one line. Mail that became a task starts with who sent it and how to
+/// answer (`fleetos_daemon::mailtext`), which says nothing of the work.
+pub(crate) fn asked(prompt: &str) -> String {
+    let header = |l: &str| {
+        l.starts_with("FleetOS mail.")
+            || (l.contains(" from ") && (l.ends_with("No answer needed.") || l.contains("fleetos_reply message_id")))
+    };
+    let rest: Vec<&str> = prompt.lines().map(str::trim).skip_while(|l| l.is_empty() || header(l)).collect();
+    first_line(if rest.is_empty() { prompt } else { rest[0] })
+}
+
 /// The rows to show at `now` (ms), workers under their supervisors. `focus` keeps only what
 /// is under one supervisor, worker or project.
 pub fn rows(fleet: &Fleet, act: &Activity, now: i64, focus: Option<&str>) -> Vec<Row> {
@@ -380,7 +391,7 @@ fn worker_row(
         .or_else(|| latest.get(&name).copied());
     let task_id = task.map(|t| text(t, "id"));
     let title = task
-        .map(|t| first_line(&text(t, "prompt")))
+        .map(|t| asked(&text(t, "prompt")))
         .unwrap_or_default();
     let since_task = task.map(|t| ms(t["updated_at"].as_str().or(t["created_at"].as_str())));
     let tool = act.last_tool.get(&name);

@@ -95,7 +95,7 @@ function sure(label, question, doIt, look = 'ds-btn-danger') {
 
 let board = null, ahead = 0, trouble = '', live = false;
 // The view ('work', 'week' or 'hosts'), and what is chosen in the list of work and of computers.
-let view = 'work', chosen = 'new', computer = null;
+let view = 'work', chosen = null, computer = null;
 const now = () => Date.now() + ahead;
 const by = (id) => board?.agents.find((a) => a.id === id);
 // 'claude.site@laptop' is claude.site, on laptop: said once, not in every name.
@@ -104,6 +104,9 @@ const at = (id) => { const i = id.lastIndexOf('@'), host = id.slice(i + 1); retu
 const pc = (id) => { const c = board?.computers.find((x) => x.id === (id || board.host)); return c?.name || (c?.state === 'here' && board.me ? 'This server' : c?.id || id); };
 /** An agent, a session or an automation in words (R-024). */
 function short(id) {
+  // A session by the title its agent gave it (R-029).
+  const s = by(id);
+  if (s?.session) return s.title || (s.project ? `Session in ${s.project}` : 'Session');
   const [own] = at(id), kind = kindOf(own), rest = kind ? own.slice(kind.length + 1) : own;
   const made = rest.match(/^(.+)\.w(\d+)$/), session = rest.match(/^(.+)\.(\d+)$/);
   if (made) return `${made[1]} worker ${made[2]}`;
@@ -289,7 +292,7 @@ function draw() {
   else if (view === 'hosts') drawComputers();
   else drawList();
   // What was open is gone, an agent that was closed for example.
-  if (view === 'work' && board && chosen !== 'new' && !known(chosen)) select('new', false);
+  if (view === 'work' && board && chosen !== 'new' && !(chosen && known(chosen))) select(firstPlace(), false);
   if (board) compose.follow();
   for (const w of [...windows.values()]) w.draw?.();
 }
@@ -316,7 +319,7 @@ function fillPane() {
   emptyPane();
   if (view === 'hosts') { if (computer) inPane(() => openComputer(computer)); return; }
   if (chosen === 'new') { $('pane').append(compose.el); if (!phone()) compose.focus(); return; }
-  if (!board) return;
+  if (!board || !chosen) return;
   const [kind, id] = chosen.split(/:(.*)/s);
   inPane(() => {
     if (kind === 'plan') openPlan(id);

@@ -45,9 +45,9 @@ const fold = (key, closed, open) => ({
   draw: (c) => { set(c.el, opened.has(key) ? open : closed); c.el.setAttribute('aria-expanded', String(opened.has(key))); },
 });
 /** `row` with `kids` hanging under it. */
-const tree = (key, row, kids, team) => ({
+const tree = (key, row, kids) => ({
   key: `t:${key}`,
-  make: () => { const c = { box: h('div', { class: team ? 'team' : 'branch' }) }; c.el = c.box; return c; },
+  make: () => { const c = { box: h('div', { class: 'branch' }) }; c.el = c.box; return c; },
   kids: [row, { key: `k:${key}`, make: () => { const c = { box: h('div', { class: 'kids' }) }; c.el = c.box; return c; },
     kids: kids.map((k) => ({ key: `kid:${k.key}`, make: () => { const c = { box: h('div', { class: 'kid' }) }; c.el = c.box; return c; }, kids: [k] })) }],
 });
@@ -64,24 +64,31 @@ const nameOf = (a) => (a.plan ? a.title : planOf((a.under || '').slice(5))?.step
 /** Its question is in the list of what needs you, so both places say the same. */
 const asksYou = (a) => ['asks', 'wait'].includes(a.state) && needing().some((n) => n.type === 'approval' && n.agent === a.id);
 const toneOf = (a) => (a.word === 'Finished' ? 'over' : asksYou(a) ? 'wait' : cls(a.state));
-const stateOf = (a) => `${asksYou(a) ? 'Asks you' : a.word}${a.since && !a.plan && !['idle', 'open'].includes(a.state) ? `, ${time(now() - a.since)}` : ''}`;
+const ago = (ms) => (ms < 6e4 ? 'just now' : ms < 36e5 ? `${(ms / 6e4) | 0}m ago` : ms < 1728e5 ? `${(ms / 36e5) | 0}h ago` : `${(ms / 864e5) | 0} days ago`);
+/** A session in words: how long it works, or when it last did (R-030). */
+const sessionState = (a) => (a.state === 'working' ? `Working, ${time(now() - a.since)}` : kidsOf(a.id).some(busy) ? 'Waits for its worker' : a.since ? ago(now() - a.since) : a.opened ? `Opened ${ago(now() - a.opened)}` : 'Open');
+const stateOf = (a) => a.session ? (asksYou(a) ? 'Asks you' : sessionState(a)) : `${asksYou(a) ? 'Asks you' : a.word}${a.since && !a.plan && !['idle', 'open'].includes(a.state) ? `, ${time(now() - a.since)}` : ''}`;
 const idle = (a) => a.state === 'idle';
-const busy = (a) => !['idle', 'open'].includes(a.state) || kidsOf(a.id).some(busy);
+// Failed work an agent gave is that agent's to look at; the person's own is in what needs them.
+const busy = (a) => !['idle', 'open', 'turn', 'fail'].includes(a.state) || kidsOf(a.id).some(busy);
+/** Where a session is: its folder says little when it is the home folder. */
+const placed = (a) => [a.project && a.project !== 'home' && a.title && `in ${a.project}`, board.computers.length > 1 && `on ${pc(a.host)}`].filter(Boolean).join(', ');
 
 function agentRow(a) {
   const kids = kidsOf(a.id), leads = kids.length ? `Leads ${count(kids.length, 'worker')}. ` : '';
-  const sub = a.plan ? `Plan${on(a.remote && a.host)}. ${a.doing}` : a.session ? `${leads}Your session${board.computers.length > 1 ? ` on ${pc(a.host)}` : ''}`
+  const sub = a.plan ? `Plan${on(a.remote && a.host)}. ${a.doing}` : a.session ? cap(placed(a))
     : idle(a) && a.back ? gist(a.back) : doing(a);
-  return item(a.id, { kind: a.plan ? 'plan' : kindOf(a.id), title: nameOf(a), word: a.session ? '' : stateOf(a), tone: toneOf(a), sub: leads && !a.session && !a.plan ? leads + sub : sub, chosen: chosen === a.id, open: () => select(a.id) });
+  return item(a.id, { kind: a.plan ? 'plan' : kindOf(a.id), title: nameOf(a), word: stateOf(a), tone: toneOf(a), sub: leads && !a.session && !a.plan ? leads + sub : sub, chosen: chosen === a.id, open: () => select(a.id) });
 }
-function branch(a, top) {
+function branch(a) {
   const kids = kidsOf(a.id);
   if (!kids.length) return agentRow(a);
   // Those that are over are closed, but never what is chosen.
   const over = kids.filter((k) => !busy(k)), hide = over.filter((k) => k.id !== chosen), key = `over:${a.id}`;
   const shown = opened.has(key) ? kids : kids.filter((k) => !hide.includes(k));
-  const all = over.every((k) => k.word === 'Finished'), what = all ? `finished worker${hide.length === 1 ? '' : 's'}` : `worker${hide.length === 1 ? '' : 's'} with nothing to do`;
-  return tree(a.id, agentRow(a), [...shown.map((k) => branch(k)), ...(hide.length ? [fold(key, `Show ${hide.length} ${what}`, `Hide ${what}`)] : [])], top);
+  const s = hide.length === 1 ? '' : 's', bad = hide.filter((k) => k.state === 'fail').length;
+  const what = (hide.every((k) => k.word === 'Finished') ? `finished worker${s}` : `worker${s} with nothing to do`) + (bad ? `, ${bad} failed` : '');
+  return tree(a.id, agentRow(a), [...shown.map((k) => branch(k)), ...(hide.length ? [fold(key, `Show ${hide.length} ${what}`, `Hide ${what}`)] : [])]);
 }
 
 // Joined computers whose work the page cannot show now, in a sentence; '' when there are none.
@@ -120,24 +127,43 @@ function drawList() {
   sync(listBox, models, seen);
   for (const key of listRows.keys()) if (!seen.has(key)) listRows.delete(key);
 }
+// A session that ended its turn longer ago than this is quiet: nobody is waiting for its answer.
+const TURN_FOR = 12 * 36e5;
+/** The agents with nobody above them, by what they mean to the person (R-006). */
+function sorted() {
+  const latest = (a) => Math.max(a.since || 0, ...kidsOf(a.id).filter(busy).map((k) => k.since || 0));
+  const roots = kidsOf(null).sort((a, b) => latest(b) - latest(a) || (b.opened || 0) - (a.opened || 0));
+  const working = roots.filter(busy), rest = roots.filter((a) => !busy(a));
+  const turn = rest.filter((a) => a.state === 'turn' && now() - a.since < TURN_FOR);
+  return { working, turn, sessions: rest.filter((a) => a.session && !turn.includes(a)), others: rest.filter((a) => !a.session) };
+}
+/** What the page opens on: what works now, else what waits for the person. */
+function firstPlace() {
+  const { working, turn } = sorted(), need = needing()[0];
+  return working[0]?.id || (need && placeOf(need)) || turn[0]?.id || 'new';
+}
 function listModels() {
-  const list = needing(), told = new Set(list.map(placeOf)), roots = kidsOf(null), out = [];
-  const teams = roots.filter((a) => kidsOf(a.id).length || a.plan);
-  const rest = roots.filter((a) => !teams.includes(a));
-  const alone = rest.filter((a) => busy(a) && !told.has(a.id)), sessions = rest.filter((a) => a.session), waiting = rest.filter(idle);
+  const list = needing(), told = new Set(list.map(placeOf)), out = [];
+  const { working, turn, sessions, others } = sorted();
   const plans = board.plans.filter((p) => p.state === 'stopped');
+  const at = working.filter((a) => kidsOf(a.id).length || a.plan || !told.has(a.id));
   if (list.length) out.push(heading('Needs you'), ...list.map(needRow));
-  if (teams.length) out.push(heading('Teams'), ...teams.sort((a, b) => busy(b) - busy(a)).map((a) => branch(a, true)));
-  if (alone.length) out.push(heading('On their own'), ...alone.map(agentRow));
+  if (at.length) out.push(heading('Working now'), ...at.map((a) => branch(a)));
+  if (turn.length) out.push(heading('Your turn'), ...turn.map((a) => branch(a)));
   if (plans.length) out.push(heading('Stopped plans'), ...plans.map((p) => item(`plan:${p.id}`, { kind: 'plan', title: p.name, word: 'Stopped', sub: gist(p.goal), chosen: chosen === `plan:${p.id}`, open: () => select(`plan:${p.id}`) })));
-  const group = (title, key, all, what, many) => {
+  const group = (key, all, one, many) => {
     if (!all.length) return;
-    const shown = opened.has(key) ? all : all.filter((a) => a.id === chosen);
-    out.push(heading(title), ...shown.map(agentRow), fold(key, `Show ${all.length === 1 ? what : `${all.length} ${many}`}`, 'Hide them'));
+    // What is chosen stays in sight, also a worker of one that is folded away.
+    const shown = opened.has(key) ? all : all.filter((a) => a.id === chosen || kidsOf(a.id).some((k) => k.id === chosen));
+    out.push(...shown.map((a) => branch(a)), fold(key, `Show ${all.length === 1 ? one : `${all.length} ${many}`}`, `Hide ${all.length === 1 ? one : many}`));
   };
-  group('Your sessions', 'sessions', sessions, 'the session you opened', 'sessions you opened');
-  group('Waiting for work', 'waiting', waiting, 'the agent that has nothing to do', 'agents that have nothing to do');
-  if (spare(waiting).length > 1) out.push({ key: 'close-all', make: () => { closing = sure('', 'Press again to close them', closeAll(() => spare(kidsOf(null))), 'ds-btn-ghost close-all'); return { el: closing }; }, draw: () => { if (!closing.dataset.sure) set(closing, `Close all ${spare(waiting).length}`); } });
+  const quiet = others.filter((a) => !told.has(a.id));
+  if (sessions.length || quiet.length) out.push(heading('Quiet'));
+  const old = opened.has('sessions') ? board.computers.filter((c) => c.nameless && sessions.some((a) => a.host === c.id)) : [];
+  if (old.length) out.push(note(`The sessions on ${old.map((c) => pc(c.id)).join(' and ')} get their names once FleetOS is updated there: run fleetos update.`));
+  group('sessions', sessions, 'one session', 'sessions');
+  group('waiting', quiet, 'one idle agent', 'idle agents');
+  if (opened.has('waiting') && spare(quiet).length > 1) out.push({ key: 'close-all', make: () => { closing = sure('', 'Press again to close them', closeAll(() => spare(kidsOf(null))), 'ds-btn-ghost close-all'); return { el: closing }; }, draw: () => { if (!closing.dataset.sure) set(closing, `Close all ${spare(quiet).length}`); } });
   if (!out.length) out.push(note(away() || 'No agents yet. Say what you want done, and an agent starts on it and shows up here.'));
   else if (away()) out.push(note(away()));
   return out;
@@ -147,7 +173,7 @@ function listModels() {
 
 /** Who works for `id`: what each was asked, and what came back (R-023). */
 function teamBox(id) {
-  const box = h('div', { class: 'hands' }), acts = h('div', { class: 'acts' }), title = h('h3', {}, 'Who works for it');
+  const box = h('div', { class: 'hands' }), acts = h('div', { class: 'acts' }), title = h('h3', {}, 'Its workers');
   const el = h('section', { class: 'team-page' }, title, box, acts), kept = new Map();
   const close = sure('', 'Press again to close them', closeAll(() => spare(kidsOf(id))), '');
   acts.append(close);
@@ -157,15 +183,17 @@ function teamBox(id) {
     kids.forEach((a, i) => {
       let c = kept.get(a.id);
       if (!c) {
-        c = { word: h('span'), asked: h('span'), back: h('span'), backRow: null };
-        c.backRow = h('small', {}, h('em', {}, 'Came back'), c.back);
-        c.el = h('div', { class: 'kid' }, h('button', { type: 'button', class: 'hand', onclick: () => select(a.id) }, h('span', { class: 'row-mark' }, mark(kindOf(a.id))), h('b', {}, nameOf(a)), c.word, h('small', {}, h('em', {}, 'Asked to'), c.asked), c.backRow));
+        c = { word: h('span'), asked: h('span'), back: h('span'), how: h('em'), backRow: null };
+        c.backRow = h('small', {}, c.how, c.back);
+        c.el = h('div', { class: 'kid' }, h('button', { type: 'button', class: 'hand', onclick: () => select(a.id) }, h('span', { class: 'row-mark' }, mark(kindOf(a.id))), h('b', {}, nameOf(a)), c.word, h('small', {}, h('em', {}, 'Asked'), c.asked), c.backRow));
         kept.set(a.id, c);
       }
       c.word.className = `state t-${toneOf(a)}`;
       set(c.word, stateOf(a));
       set(c.asked, gist(a.title) || 'Nothing yet');
-      set(c.back, a.back ? gist(a.back) : a.title ? `Not yet. ${gist(a.doing)}` : 'Nothing yet');
+      set(c.how, a.back ? 'Came back' : 'Now');
+      set(c.back, a.back ? gist(a.back) : gist(a.doing));
+      c.backRow.hidden = !a.back && !a.title;
       if (box.children[i] !== c.el) box.insertBefore(c.el, box.children[i] || null);
     });
     for (const [k, c] of kept) if (!kids.some((a) => a.id === k)) { c.el.remove(); kept.delete(k); }

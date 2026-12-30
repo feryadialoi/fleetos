@@ -4301,6 +4301,7 @@ pub(super) mod tests {
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
+            sessions: Mutex::default(),
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),

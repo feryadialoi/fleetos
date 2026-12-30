@@ -6,7 +6,7 @@ floating windows of 2026-12-29, which showed who is connected to whom but not wh
 
 ```mermaid
 flowchart LR
-    list[The list: needs you, teams, on their own, waiting for work] -->|choose one| page
+    list[The list: needs you, working now, your turn, quiet] -->|choose one| page
     list -->|New work| new[What, where, who, when]
     new -->|Start| page[Its page: work, changes, terminal]
     page -->|its lead| lead[The lead: who was asked what, what came back]
@@ -61,9 +61,25 @@ stateDiagram-v2
 ### The views
 
 - R-006: "Work" is a list and one page beside it. The list has, in this order and only when there is
-  something in them: what needs you, teams, agents at work on their own, plans that are stopped,
-  sessions you opened, and agents that wait for work. The last two are closed at first and say how many.
-  Why: with 18 idle agents and none at work, the map gave all of them the same room.
+  something in them: what needs you, what works now, sessions whose turn ended in the last 12 hours ("Your
+  turn"), stopped plans, and what is quiet. Quiet sessions and idle agents are closed at first and say how
+  many. The page opens on what works now, and else on what waits for the person.
+  Why: 兴来大人 watched a session on the other laptop and could not find it: the page opened on New work, and
+  the list showed "home", "home 10", "home 11".
+- R-029: A session is called what its agent calls it, and says since when it works or when it last did.
+  Without a title it is "Session in <folder>" with when it was opened. Claude Code's own list of running
+  sessions tells it, followed by file events; its hooks tell it where that list is missing. The page says
+  which computer needs an update before its sessions have names.
+  - AC-031: Given a session with a title that works, when the board is made, then it has that title, "Working"
+    and when it was asked; after the turn it says "Your turn"; one only opened says "Open".
+  - AC-034: Given a session file that changes, when the page reads the board next, then title and turn are new,
+    without a hook or a timer.
+- R-030: What an agent does is said in words, never as the raw call. A task that came as mail is called by
+  what it asks, not by the mail's first line.
+  - AC-033: Given a step whose call is JSON, also cut, when the board is made, then it shows the call's own
+    description, or its command.
+- R-031: Folders for new work come by their last use.
+  - AC-032: Given folders used on different days, when the board is made, then the latest is first.
 - R-022: A team is a lead with its workers under it: a session or a worker that gave work, or a plan.
   Finished workers of a team are closed at first and say how many.
   - AC-022: Given a worker whose task is finished, when the board is made, then its state is said as
@@ -72,8 +88,8 @@ stateDiagram-v2
   names its lead and goes to it.
   - AC-023: Given a worker with a finished task and a running one, when the board is made, then it has
     what it was asked, and nothing has come back yet; after the end it has the report's first line.
-- R-024: An agent is named in words: `claude.fix-login` is "Fix login", a session `claude.auth-x.1`
-  is its project, `claude.shop.w2` is "shop worker 2". Its page gives the name for the terminal.
+- R-024: An agent is named in words: `claude.fix-login` is "Fix login", a session
+  has its title (R-029), `claude.shop.w2` is "shop worker 2". Its page gives the name for the terminal.
 - R-025: The terminal of an agent is joined and left with buttons that say so, and it says that
   leaving does not stop the agent. A session FleetOS did not start says why it cannot be joined.
 - R-008: "Automations" is a week, two days back and four ahead: each run stands in its day with its
