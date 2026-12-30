@@ -113,7 +113,7 @@ pub fn holder(serve: bool, run: Vec<OsString>) -> ExitCode {
         let options = fleetos_holder::Options {
             socket: place(&paths).socket(),
             runner: vec![std::env::current_exe()?.into(), "holder".into(), "--".into()],
-            refuses: Box::new(move |pid| restart::recorded(&paths, pid).is_some()),
+            is_daemon: Box::new(move |pid| restart::recorded(&paths, pid).is_some()),
         };
         fleetos_holder::serve(options, || {
             let mut out = std::io::stdout();
@@ -225,6 +225,21 @@ pub fn end(name: &str) -> ExitCode {
         }
         Err(e) => crate::fail(e),
     }
+}
+
+/// `fleetos report`: what the program of a held session says of itself. The holder finds the
+/// session by this process, so none can speak for another. Outside one it does nothing, and it
+/// never fails: it stands in an agent's hooks, which run everywhere.
+pub fn report(state: &str, title: String, message: String, resume: String) -> ExitCode {
+    let report = proto::Report { state: state.into(), title, message, resume, ..Default::default() };
+    if let Ok(paths) = Paths::from_env() {
+        for socket in place(&paths).sockets() {
+            if client::report(&socket, &report).is_ok_and(|told| told) {
+                break;
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// A connection to the holder that has the session of this name.

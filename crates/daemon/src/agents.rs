@@ -249,6 +249,38 @@ pub fn no_work(kind: AgentKind, permissions: Permissions) -> Option<String> {
     None
 }
 
+/// What who starts a worker of `kind` should know: what its check found missing, for an agent of
+/// the person's own, and the variables it has to have.
+pub fn notes(kind: AgentKind) -> Vec<String> {
+    let agent = kind.agent();
+    let mut out = Vec::new();
+    let (_, unset) = env_of(agent);
+    if !unset.is_empty() {
+        out.push(format!("{} needs {}, which fleetosd does not have", agent.name, unset.join(" and ")));
+    }
+    if kind.is_built_in() {
+        return out;
+    }
+    let Some(c) = kind.checked() else {
+        out.push(format!(
+            "nobody checked what {} can do here, such as asking before it runs a command: `fleetos agent check {kind}` does",
+            agent.name
+        ));
+        return out;
+    };
+    let lacks = [
+        (c.asks, "it never asks before a command, so nothing it runs waits for approval"),
+        (c.stops, "it cannot be stopped in the middle of a task, only killed"),
+        (c.resumes, "it forgets what was said when it is started again"),
+        (c.tools, "it takes no FleetOS tools, so it cannot message or start other agents"),
+    ];
+    let lacks: Vec<&str> = lacks.iter().filter(|(has, _)| *has == Some(false)).map(|(_, w)| *w).collect();
+    if !lacks.is_empty() {
+        out.push(format!("{}: {}", agent.name, lacks.join("; ")));
+    }
+    out
+}
+
 /// Keep what a check found.
 pub fn save_checked(home: &Path, id: &str, checked: &Checked) -> std::io::Result<()> {
     let path = checked_file(home, id);

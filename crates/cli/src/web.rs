@@ -67,7 +67,7 @@ const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
-/// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.47), and its own.
+/// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
 const LOGOS: [(&str, &[u8]); 12] = [
     ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
     ("agy.png", include_bytes!("../web/logo/agy.png")),
@@ -1115,7 +1115,7 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
         }
     };
     let (read, mut write) = stream.into_split();
-    let mut params = json!({ "worker": worker, "rows": rows.max(1), "cols": cols.max(1) });
+    let mut params = json!({ "worker": worker, "rows": rows.max(1), "cols": cols.max(1), "from": "page" });
     if let Some(host) = host {
         params["host"] = json!(host);
     }
@@ -1143,6 +1143,10 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
         tokio::select! {
             got = read.read(&mut buf) => match got {
                 Ok(0) | Err(_) => {
+                    // A fleetosd that stopped is not the agent's end: the page says so.
+                    if UnixStream::connect(paths.socket()).await.is_err() {
+                        return;
+                    }
                     let _ = ws.send(Message::Text(json!({ "ended": true }).to_string().into())).await;
                     return;
                 }
@@ -1327,6 +1331,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     // Sessions that open, close, or get a title or a turn.
     kinds.extend(events::SESSIONS);
     kinds.push("session_changed");
+    kinds.push("held_changed");
     kinds.push("agents_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {

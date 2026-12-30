@@ -377,6 +377,47 @@ What a terminal worker does not report: the cost in dollars (claude's tokens are
 are not), and a command it leaves running in the background. The other kinds still run
 headless.
 
+### Your own sessions, kept and joined from anywhere
+
+```sh
+fleetos shell install            # once: `claude` typed in a terminal goes through FleetOS
+fleetos shell install claude gemini   # the same for others, by name
+fleetos hold htop                # or hold one program, any program
+fleetos held                     # what runs; `fleetos held end <name>` ends one
+fleetos attach myproject         # join one from another terminal; Ctrl-] leaves, it goes on
+```
+
+Nothing looks different, but closing the window no longer ends the session, and the web console has
+"Join terminal" for it, also when it runs on another of your computers (`fleetos attach myproject@laptop`).
+
+A program FleetOS cannot talk to still has a card: its folder and whether it is writing or quiet. It
+can say more itself, from inside or from one of its hooks:
+
+```sh
+fleetos report waiting --message "Delete 3 old invoices?"   # under "Needs you" until you answer in it
+fleetos report done --title "Tidy the invoices"
+```
+
+### Bring your own agent
+
+FleetOS runs any agent that speaks the Agent Client Protocol. It knows Gemini CLI, GitHub Copilot,
+Qwen Code, Kimi, Cursor, Droid and MiMo: turn them on under Computers in the web console, or
+
+```sh
+fleetos agent add                # what it found on this computer, to turn on
+fleetos agent check gemini       # try it: does it ask before a command, can it be stopped (uses its model)
+fleetos agent list
+```
+
+Another one is a file, `~/.fleetos/agents/<id>.toml`:
+
+```toml
+name = "My agent"
+run = "myagent"
+acp = "myagent --acp"            # the command that speaks it
+env = ["MYAGENT_API_KEY"]        # names only: a value is refused
+```
+
 ### fleetos console
 
 `fleetos console` (also `fleetos top`) controls all of FleetOS: a tab for each part, and a form for each thing

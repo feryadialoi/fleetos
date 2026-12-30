@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 /// To the holder: the first frame, `[version]`, answered by `READY`.
 pub const HELLO: u8 = 1;
@@ -23,6 +23,11 @@ pub const SIZE: u8 = 6;
 pub const CONTINUE: u8 = 7;
 /// End the session of this name, as closing its terminal would.
 pub const END: u8 = 8;
+/// Be told of every session now and at each change, by `CHANGED`. Since version 2.
+pub const WATCH: u8 = 9;
+/// A `Report` by a process of a held session, about that session. The only frame such a process
+/// may send, so it comes without `HELLO`; answered by `DONE` or `REFUSED`. Since version 2.
+pub const REPORT: u8 = 10;
 
 /// From the holder.
 pub const READY: u8 = 64;
@@ -44,8 +49,10 @@ pub const ELSEWHERE: u8 = 72;
 pub const STOPPED: u8 = 73;
 /// `[0, code]` or `[1, signal]`.
 pub const ENDED: u8 = 74;
-/// The answer to `END`.
+/// The answer to `END` and `REPORT`.
 pub const DONE: u8 = 75;
+/// Every session, as `Seen`.
+pub const CHANGED: u8 = 76;
 
 /// No frame is longer: arguments and environment together are at most 1 MB on every system here.
 const LONGEST: usize = 16 * 1024 * 1024;
@@ -250,33 +257,135 @@ pub struct Session {
     pub viewers: u32,
 }
 
+impl Session {
+    fn put(&self, o: &mut Out) {
+        o.put(self.name.as_bytes())
+            .put(self.program.as_bytes())
+            .put(self.cwd.as_bytes())
+            .num(u64::from(self.pid))
+            .num(self.since)
+            .num(u64::from(self.window))
+            .num(u64::from(self.viewers));
+    }
+
+    fn take(i: &mut In) -> Option<Session> {
+        Some(Session {
+            name: i.text()?,
+            program: i.text()?,
+            cwd: i.text()?,
+            pid: i.num()? as u32,
+            since: i.num()?,
+            window: i.num()? != 0,
+            viewers: i.num()? as u32,
+        })
+    }
+}
+
 pub fn encode_sessions(all: &[Session]) -> Vec<u8> {
     let mut o = Out::default();
     o.num(all.len() as u64);
-    for s in all {
-        o.put(s.name.as_bytes())
-            .put(s.program.as_bytes())
-            .put(s.cwd.as_bytes())
-            .num(u64::from(s.pid))
-            .num(s.since)
-            .num(u64::from(s.window))
-            .num(u64::from(s.viewers));
-    }
+    all.iter().for_each(|s| s.put(&mut o));
     o.0
 }
 
 pub fn decode_sessions(data: &[u8]) -> Option<Vec<Session>> {
     let mut i = In(data);
+    (0..i.num()?).map(|_| Session::take(&mut i)).collect()
+}
+
+/// What a program says about itself with `fleetos report`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    /// `working`, `waiting` or `done`.
+    pub state: String,
+    pub title: String,
+    pub message: String,
+    /// The command that opens this session again after it ended.
+    pub resume: String,
+    /// Milliseconds since 1970, set by the holder; and whether the person has typed since.
+    pub at: u64,
+    pub answered: bool,
+}
+
+/// No part of a report is longer.
+const REPORT_MAX: usize = 4000;
+
+impl Report {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Out::default();
+        self.put(&mut o);
+        o.0
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Report> {
+        Report::take(&mut In(data))
+    }
+
+    fn put(&self, o: &mut Out) {
+        for text in [&self.state, &self.title, &self.message, &self.resume] {
+            o.put(text.as_bytes());
+        }
+        o.num(self.at).num(u64::from(self.answered));
+    }
+
+    fn take(i: &mut In) -> Option<Report> {
+        let mut text = || {
+            let t: String = i.text()?.chars().filter(|c| !c.is_control() || *c == '\n').take(REPORT_MAX).collect();
+            Some(t)
+        };
+        let (state, title, message, resume) = (text()?, text()?, text()?, text()?);
+        Some(Report { state, title, message, resume, at: i.num()?, answered: i.num()? != 0 })
+    }
+
+    /// This report after `before`: a title or command said once stays until another is said.
+    pub fn after(mut self, before: Option<&Report>) -> Report {
+        if let Some(b) = before {
+            for (own, old) in [(&mut self.title, &b.title), (&mut self.resume, &b.resume)] {
+                if own.is_empty() {
+                    own.clone_from(old);
+                }
+            }
+        }
+        self
+    }
+}
+
+/// A session as `WATCH` tells it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub session: Session,
+    /// The process the program was started under, which stays the same while it lives.
+    pub runner: u32,
+    /// Whether its program is writing now, and since when that is so, in milliseconds since 1970.
+    pub writing: bool,
+    pub at: u64,
+    pub report: Option<Report>,
+}
+
+pub fn encode_seen(all: &[Seen]) -> Vec<u8> {
+    let mut o = Out::default();
+    o.num(all.len() as u64);
+    for s in all {
+        s.session.put(&mut o);
+        o.num(u64::from(s.runner)).num(u64::from(s.writing)).num(s.at);
+        o.num(u64::from(s.report.is_some()));
+        if let Some(r) = &s.report {
+            r.put(&mut o);
+        }
+    }
+    o.0
+}
+
+pub fn decode_seen(data: &[u8]) -> Option<Vec<Seen>> {
+    let mut i = In(data);
     (0..i.num()?)
         .map(|_| {
-            Some(Session {
-                name: i.text()?,
-                program: i.text()?,
-                cwd: i.text()?,
-                pid: i.num()? as u32,
-                since: i.num()?,
-                window: i.num()? != 0,
-                viewers: i.num()? as u32,
+            Some(Seen {
+                session: Session::take(&mut i)?,
+                runner: i.num()? as u32,
+                writing: i.num()? != 0,
+                at: i.num()?,
+                report: if i.num()? != 0 { Some(Report::take(&mut i)?) } else { None },
             })
         })
         .collect()
@@ -300,6 +409,27 @@ mod tests {
         assert_eq!(Start::decode(&s.encode()), Some(s.clone()));
         let whole = s.encode();
         assert!((0..whole.len()).all(|n| Start::decode(&whole[..n]).is_none()));
+    }
+
+    #[test]
+    fn what_a_watcher_is_told_comes_back_whole() {
+        let session = Session {
+            name: "web".into(),
+            program: "/bin/x".into(),
+            cwd: "/tmp".into(),
+            pid: 3,
+            since: 4,
+            window: true,
+            viewers: 1,
+        };
+        let first = Report { state: "waiting".into(), title: "Fix it".into(), message: "May I?\x1b[2J".into(), ..Report::default() };
+        let told = Report::decode(&first.encode()).expect("report");
+        assert_eq!(told.message, "May I?[2J", "nothing a terminal would act on");
+        let next = Report { state: "done".into(), ..Report::default() }.after(Some(&told));
+        assert_eq!((next.title.as_str(), next.message.as_str()), ("Fix it", ""));
+        let seen = Seen { session, runner: 2, writing: true, at: 9, report: Some(next) };
+        let all = vec![Seen { report: None, ..seen.clone() }, seen];
+        assert_eq!(decode_seen(&encode_seen(&all)), Some(all));
     }
 
     #[test]

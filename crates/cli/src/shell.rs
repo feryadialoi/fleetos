@@ -1,6 +1,7 @@
-//! `fleetos shell install`: one function in the person's shell start file, so that the `claude`
-//! they type is held (specs/held-sessions.md R-001). A function and not a program earlier in
-//! `PATH`: scripts and editors that call `claude` keep the real one.
+//! `fleetos shell install`: one function for each agent in the person's shell start file, so that
+//! the `claude` they type is held (specs/held-sessions.md R-001, specs/own-agents.md R-009). A
+//! function and not a program earlier in `PATH`: scripts and editors that call `claude` keep the
+//! real one.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,15 +10,48 @@ const BEGIN: &str = "# >>> fleetos shell >>>";
 const END: &str = "# <<< fleetos shell <<<";
 
 /// The lines for `shell`. `function` keeps an alias of the same name from being expanded here.
-fn block(shell: &str) -> String {
-    let body = if shell == "fish" {
-        "function claude --wraps claude\n    if type -q fleetos\n        fleetos hold claude $argv\n    \
-         else\n        command claude $argv\n    end\nend"
-    } else {
-        "function claude {\n    if command -v fleetos >/dev/null 2>&1; then\n        \
-         fleetos hold claude \"$@\"\n    else\n        command claude \"$@\"\n    fi\n}"
+fn block(shell: &str, programs: &[String]) -> String {
+    let one = |p: &String| {
+        if shell == "fish" {
+            format!(
+                "function {p} --wraps {p}\n    if type -q fleetos\n        fleetos hold {p} $argv\n    \
+                 else\n        command {p} $argv\n    end\nend\n"
+            )
+        } else {
+            format!(
+                "function {p} {{\n    if command -v fleetos >/dev/null 2>&1; then\n        \
+                 fleetos hold {p} \"$@\"\n    else\n        command {p} \"$@\"\n    fi\n}}\n"
+            )
+        }
     };
-    format!("{BEGIN}\n# `claude` can be joined from another terminal (fleetos held) and outlives its window.\n# Without FleetOS: command claude\n{body}\n{END}\n")
+    let first = programs.first().map_or("", String::as_str);
+    let functions: String = programs.iter().map(one).collect();
+    format!("{BEGIN}\n# Can be joined from another terminal (fleetos held) and outlives its window.\n# Without FleetOS: command {first}\n{functions}{END}\n")
+}
+
+/// The programs the block in `text` holds.
+fn held(text: &str) -> Vec<String> {
+    let Some((_, rest)) = text.split_once(BEGIN) else { return Vec::new() };
+    let block = rest.split_once(END).map_or("", |(b, _)| b);
+    let name = |l: &str| Some(l.trim().strip_prefix("fleetos hold ")?.split(' ').next()?.to_owned());
+    block.lines().filter_map(name).collect()
+}
+
+/// What the person types to start each of these agents, given by its id.
+fn typed(ids: &[String]) -> Result<Vec<String>, String> {
+    let of = |id: &String| {
+        let known = fleetos_proto::AgentKind::all().into_iter().map(|k| (k.as_str(), k.agent()));
+        let (_, agent) = known
+            .chain(fleetos_proto::agent::more())
+            .find(|(k, _)| k == id)
+            .ok_or_else(|| format!("no agent {id} here; `fleetos agent list` shows them and `fleetos agent add` adds one"))?;
+        let run = &agent.run;
+        if run.is_empty() || run.starts_with('-') || !run.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            return Err(format!("{} is started by a path, which nobody types; use: fleetos hold {run}", agent.name));
+        }
+        Ok(run.clone())
+    };
+    ids.iter().map(of).collect()
 }
 
 /// `text` with the block at its end, in place of one that is there. The newline before the block
@@ -85,24 +119,34 @@ fn read(file: &Path) -> Result<String, String> {
     }
 }
 
-pub fn install() -> ExitCode {
-    let done = start_file().and_then(|(shell, file)| {
-        let (text, block) = (read(&file)?, block(&shell));
+/// Hold the agents `ids` as well as those that are held already.
+pub fn install(ids: &[String]) -> ExitCode {
+    let done = typed(ids).and_then(|new| {
+        let (shell, file) = start_file()?;
+        let text = read(&file)?;
+        let mut programs = held(&text);
+        programs.extend(new.iter().filter(|p| !programs.contains(p)).cloned().collect::<Vec<_>>());
+        let block = block(&shell, &programs);
         println!("Adding to {}:\n\n{block}", file.display());
         write(&file, &with(&text, &block)).map_err(|e| format!("{}: {e}", file.display()))?;
-        println!("Open a new terminal and run claude as always. `fleetos held` lists what can be joined.");
+        println!("Open a new terminal and run {} as always. `fleetos held` lists what can be joined.", new.join(" or "));
         println!("To undo: fleetos shell remove");
         Ok(())
     });
     done.map_or_else(crate::fail, |()| ExitCode::SUCCESS)
 }
 
-pub fn remove() -> ExitCode {
-    let done = start_file().and_then(|(_, file)| {
+/// Hold the agents `ids` no more, or none at all when none is named.
+pub fn remove(ids: &[String]) -> ExitCode {
+    let done = typed(ids).and_then(|gone| {
+        let (shell, file) = start_file()?;
         let text = read(&file)?;
-        let left = without(&text);
-        if left == text {
-            println!("{} has nothing of FleetOS", file.display());
+        let before = held(&text);
+        let stay: Vec<String> =
+            before.iter().filter(|p| !gone.is_empty() && !gone.contains(p)).cloned().collect();
+        let left = if stay.is_empty() { without(&text) } else { with(&text, &block(&shell, &stay)) };
+        if stay.len() == before.len() || left == text {
+            println!("{} has nothing of FleetOS{}", file.display(), if gone.is_empty() { String::new() } else { format!(" for {}", gone.join(", ")) });
             return Ok(());
         }
         write(&file, &left).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -121,13 +165,15 @@ mod tests {
     fn installed_twice_and_removed_once_leaves_the_file_as_it_was() {
         for text in ["", "a", "a\n", "a\n\n", "export A=1\nalias claude='claude --x'\n"] {
             for shell in ["zsh", "fish"] {
-                let twice = with(&with(text, &block(shell)), &block(shell));
+                let two = ["claude".to_owned(), "gemini".to_owned()];
+                let twice = with(&with(text, &block(shell, &two[..1])), &block(shell, &two));
+                assert_eq!(held(&twice), two);
                 assert_eq!(twice.matches(BEGIN).count(), 1);
                 assert_eq!(without(&twice), text);
             }
         }
         // What was added after it stays.
-        let later = format!("{}export B=2\n", with("a\n", &block("zsh")));
+        let later = format!("{}export B=2\n", with("a\n", &block("zsh", &["claude".to_owned()])));
         assert_eq!(without(&later), "a\nexport B=2\n");
     }
 }

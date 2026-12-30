@@ -1,7 +1,8 @@
 //! Real windows (a PTY of the test's own), real holders and small shell programs: what a person
 //! has when they type `claude` with FleetOS (specs/held-sessions.md).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
@@ -440,4 +441,179 @@ fn a_viewer_that_does_not_read_does_not_stop_the_others() {
     }
     assert_eq!(w.text().matches('a').count(), 30_000_000);
     home.until(|all| all[0]["viewers"] == 0);
+}
+
+/// fleetosd over a home, with no agent of its own. It is killed as in a crash.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn start(home: &Home) -> Daemon {
+        let mut c = Command::new(EXE);
+        c.arg("daemon").env("FLEETOS_HOME", home.path()).stdout(std::process::Stdio::null());
+        c.env_remove("FLEETOS_ENDPOINT").env_remove("FLEETOS_WORKER").stderr(std::process::Stdio::null());
+        let d = Daemon(c.spawn().expect("daemon"));
+        let end = Instant::now() + Duration::from_secs(20);
+        while call(home, "ping", serde_json::json!(null)).is_none() {
+            assert!(Instant::now() < end, "fleetosd does not answer");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        d
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Ask fleetosd: its answer, and the connection.
+fn ask(home: &Home, method: &str, params: serde_json::Value) -> Option<(serde_json::Value, std::io::BufReader<UnixStream>)> {
+    let mut s = UnixStream::connect(home.path().join("fleetosd.sock")).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    writeln!(s, "{}", serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })).ok()?;
+    let mut s = std::io::BufReader::new(s);
+    let mut line = String::new();
+    s.read_line(&mut line).ok()?;
+    Some((serde_json::from_str(&line).ok()?, s))
+}
+
+fn call(home: &Home, method: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+    ask(home, method, params)?.0.get("result").cloned()
+}
+
+fn card(home: &Home, name: &str) -> serde_json::Value {
+    let all = call(home, "held", serde_json::json!({ "as": "human" })).expect("held");
+    all.as_array().expect("list").iter().find(|s| s["name"] == *name).cloned().unwrap_or_default()
+}
+
+/// Wait up to `within` for the card of `name` to be as `wanted`.
+fn card_is(home: &Home, name: &str, within: u64, wanted: impl Fn(&serde_json::Value) -> bool) {
+    let end = Instant::now() + Duration::from_millis(within);
+    loop {
+        let c = card(home, name);
+        if wanted(&c) {
+            return;
+        }
+        assert!(Instant::now() < end, "{c}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Join `name` through fleetosd, as the page does, and read until its screen has `text`.
+fn join(home: &Home, name: &str, text: &str) -> UnixStream {
+    let p = serde_json::json!({ "worker": name, "rows": 24, "cols": 80, "from": "page" });
+    let (said, mut s) = ask(home, "attach", p).expect("an answer");
+    assert!(said.get("result").is_some(), "{said}");
+    let mut seen = String::new();
+    while !seen.contains(text) {
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).unwrap_or_else(|e| panic!("{e}, no {text:?} in {seen:?}"));
+        let mut data = vec![0u8; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize];
+        s.read_exact(&mut data).expect("frame");
+        if head[0] == 0 {
+            seen.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+    s.into_inner()
+}
+
+// spec: own-agents.AC-009
+#[test]
+fn a_program_that_never_heard_of_fleetos_is_writing_or_quiet() {
+    let home = Home::new();
+    let _d = Daemon::start(&home);
+    let p = script(&home, "tool", "echo ready; read x; for i in $(seq 20); do echo $i; sleep .1; done; echo over; read y");
+    // Its holder starts after fleetosd, which hears of it by itself.
+    let mut w = Window::open(&home, &home.path(), &["hold", &p], (24, 80));
+    w.sees("ready");
+    let name = home.sessions()[0]["name"].as_str().expect("name").to_owned();
+    card_is(&home, &name, 5000, |c| c["program"] == "tool" && c["writing"] == false);
+    w.type_("\r");
+    w.sees("2");
+    card_is(&home, &name, 1000, |c| c["writing"] == true);
+    w.sees("over");
+    card_is(&home, &name, 1000, |c| c["writing"] == false);
+    assert_eq!(card(&home, &name)["says"], serde_json::Value::Null);
+}
+
+// spec: own-agents.AC-010
+#[test]
+fn a_report_is_of_the_session_it_comes_from() {
+    let home = Home::new();
+    let _d = Daemon::start(&home);
+    let p = script(&home, "tool", &format!("echo ready; read x; {EXE} report waiting --title Bills --message 'May I?'; echo told; read y; echo $y; read z"));
+    let mut a = Window::open(&home, &home.path(), &["hold", &p], (24, 80));
+    a.sees("ready");
+    let first = home.sessions()[0]["name"].as_str().expect("name").to_owned();
+    let b = Window::open(&home, &home.path(), &["hold", &p], (24, 80));
+    b.sees("ready");
+    let all = home.sessions();
+    let second = all.iter().filter_map(|s| s["name"].as_str()).find(|n| *n != first).expect("another").to_owned();
+    a.type_("\r");
+    a.sees("told");
+    card_is(&home, &first, 1000, |c| c["says"]["state"] == "waiting" && c["says"]["message"] == "May I?");
+    assert_eq!(card(&home, &first)["says"]["answered"], false);
+    assert_eq!(card(&home, &second)["says"], serde_json::Value::Null);
+    a.type_("yes\r");
+    card_is(&home, &first, 1000, |c| c["says"]["answered"] == true && c["says"]["title"] == "Bills");
+}
+
+// spec: own-agents.AC-011
+#[test]
+fn a_report_outside_a_held_session_says_nothing() {
+    let home = Home::new();
+    let args = ["report", "done", "--message", "x"];
+    let out = Command::new(EXE).args(args).env("FLEETOS_HOME", home.path()).output().expect("run");
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+// spec: held-sessions.AC-013
+#[test]
+fn a_session_does_not_notice_that_fleetosd_was_killed() {
+    let home = Home::new();
+    let d = Daemon::start(&home);
+    let p = script(&home, "count", "for i in $(seq 1000 1200); do echo n$i; sleep .03; done; read x; echo got $x; read y");
+    let mut w = Window::open(&home, &home.path(), &["hold", &p], (24, 80));
+    w.sees("n1005");
+    let name = home.sessions()[0]["name"].as_str().expect("name").to_owned();
+    let mut before = join(&home, &name, "n1010");
+    drop(d);
+    let mut rest = Vec::new();
+    let _ = before.read_to_end(&mut rest);
+    let _d = Daemon::start(&home);
+    card_is(&home, &name, 3000, |c| c["name"] == *name);
+    let mut again = join(&home, &name, "n1200");
+    // Any key takes the window back, so the page types last.
+    again.write_all(&[0, 0, 4, b'y', b'e', b's', b'\r']).expect("type");
+    card_is(&home, &name, 3000, |c| c["name"] == *name);
+    join(&home, &name, "got yes");
+    let seen = w.text();
+    let missed: Vec<String> = (1000..=1200).map(|i| format!("n{i}")).filter(|n| !seen.contains(n)).collect();
+    assert!(missed.is_empty(), "{missed:?}");
+    w.type_("\r");
+}
+
+// spec: held-sessions.AC-012
+#[test]
+fn fleetosd_lets_no_held_program_join_a_session() {
+    let home = Home::new();
+    let _d = Daemon::start(&home);
+    let ask = r#"{"jsonrpc":"2.0","id":1,"method":"attach","params":{"worker":"NAME","rows":24,"cols":80}}"#;
+    let sock = home.path().join("fleetosd.sock");
+    let other = script(&home, "plain", "echo ready; read x");
+    let a = Window::open(&home, &home.path(), &["hold", &other], (24, 80));
+    a.sees("ready");
+    let name = home.sessions()[0]["name"].as_str().expect("name").to_owned();
+    card_is(&home, &name, 5000, |c| c["name"] == *name);
+    let p = script(&home, "inside", &format!("read x; echo '{}' | nc -U {} | head -c 300; echo over; read y", ask.replace("NAME", &name), sock.display()));
+    let mut b = Window::open(&home, &home.path(), &["hold", &p], (24, 200));
+    let end = Instant::now() + Duration::from_secs(5);
+    while call(&home, "held", serde_json::json!({ "as": "human" })).is_none_or(|l| l.as_array().is_none_or(|l| l.len() < 2)) {
+        assert!(Instant::now() < end, "fleetosd did not hear of the second session");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    b.type_("\r");
+    b.sees("only the person joins");
 }

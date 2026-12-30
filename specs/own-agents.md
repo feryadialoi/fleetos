@@ -120,8 +120,9 @@ flowchart TD
 
 1. The six built-in agents as definitions, with nothing visible changed (R-003, R-006).
 2. Files, `fleetos agent add` and `check`, and the page (R-001, R-002, R-004, R-005, R-007, R-008, R-011 to R-013), with Gemini CLI,
-   Copilot and MiMo as the first three, each with a real task.
-3. Terminal programs and `fleetos report` (R-009, R-010), after joining from the page is there (specs/held-sessions.md, step 2).
+   Copilot and MiMo as the first three, each with a real task. Built on 2026-12-30 (DESIGN.md 16.49); the real tasks of
+   Copilot (not allowed by its organization) and MiMo (needs its sign-in) are still to do.
+3. Terminal programs and `fleetos report` (R-009, R-010), after joining from the page is there (specs/held-sessions.md, step 2). Built on 2026-12-30 (DESIGN.md 16.50).
 
 ## Out of scope
 

@@ -192,7 +192,7 @@ Measured in CI on a release build, and by hand on 兴来大人's Mac, both next 
 
 1. The holder, the window, `fleetos held`, `fleetos attach` for held sessions of this computer, and `fleetos shell`. Built on
    2026-12-30 (DESIGN.md 16.47): R-001 to R-007, R-009, R-010, R-012, R-014 and R-016 to R-020.
-2. Joining from the page and from joined computers (R-008, R-013).
+2. Joining from the page and from joined computers (R-008, R-013). Built on 2026-12-30 (DESIGN.md 16.50).
 3. Telling it something from the page (R-011), and closing unattended ones (R-015). Until then a closed window's session runs
    until `fleetos held end <name>`.
 

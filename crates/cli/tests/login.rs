@@ -104,7 +104,8 @@ impl World {
             .build()
             .expect("client");
         World {
-            dir: tempfile::tempdir().expect("tempdir"),
+            // Short: a holder's socket may have about 100 bytes.
+            dir: tempfile::Builder::new().prefix("fl").tempdir_in("/tmp").expect("tempdir"),
             rt,
             google,
             http,
@@ -600,4 +601,59 @@ fn an_event_of_github_waits_for_a_computer_that_is_away_and_comes_once() {
     wait_for("the kept event", || runs() == 1);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(runs(), 1, "it came twice");
+}
+
+// spec: held-sessions.AC-008
+#[test]
+fn a_session_held_on_a_joined_computer_is_joined_from_the_page() {
+    let w = World::new();
+    let _server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", TYPED, "");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let tool = laptop.home.join("tool");
+    write_script(&tool, "#!/bin/bash\necho hello from the tool\nread x\necho got $x\nread y\n");
+    let size = portable_pty::PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 };
+    let pair = portable_pty::native_pty_system().openpty(size).expect("pty");
+    let mut cmd = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_fleetos"));
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("FLEETOS_HOME", &laptop.home);
+    cmd.cwd(&laptop.home);
+    cmd.args(["hold", tool.to_str().expect("path")]);
+    let mut window = pair.slave.spawn_command(cmd).expect("window");
+    drop(pair.slave);
+    let mut out = pair.master.try_clone_reader().expect("reader");
+    std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+
+    let mut id = String::new();
+    wait_for("the session on the page", || {
+        let b = w.get("/api/board", &session).json();
+        let found = b["agents"].as_array().and_then(|l| l.iter().find(|a| a["held"].is_string()).cloned());
+        id = found.as_ref().map(|a| a["id"].as_str().expect("id").to_owned()).unwrap_or_default();
+        found.is_some_and(|a| a["terminal"] == json!(true) && a["program"] == json!(true))
+    });
+    let (mut term, status) = open(&w, &session, &format!("/api/attach?worker={id}&rows=24&cols=80"), &upgrade(&w.url));
+    assert_eq!(status, "HTTP/1.1 101");
+    let mut seen = Vec::new();
+    let mut until = |text: &str, term: &mut TcpStream| {
+        let mut buf = [0u8; 4096];
+        while !String::from_utf8_lossy(&seen).contains(text) {
+            let n = term.read(&mut buf).unwrap_or_else(|e| panic!("{e}, no {text:?}"));
+            assert!(n > 0, "closed without {text:?}");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    };
+    until("hello from the tool", &mut term);
+    term.write_all(&typed("yes\r")).expect("type");
+    until("got yes", &mut term);
+    let name = id.trim_start_matches("held:").rsplit_once('@').expect("a computer").0.to_owned();
+    assert!(World::command(&laptop.home).args(["held", "end", &name]).stdout(Stdio::null()).status().expect("end").success());
+    let _ = window.wait();
+    wait_for("its card going", || {
+        let b = w.get("/api/board", &session).json();
+        b["agents"].as_array().is_some_and(|l| l.iter().all(|a| a["held"].is_null()))
+    });
 }

@@ -88,6 +88,16 @@ impl Client {
     }
 }
 
+/// Tell the holder at `socket` what the session this process is in says of itself: whether this
+/// process is in one of its sessions.
+pub fn report(socket: &Path, report: &proto::Report) -> std::io::Result<bool> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(PATIENCE))?;
+    let mut c = Client { stream, frames: Frames::default() };
+    Ok(c.ask(proto::REPORT, &report.encode())?.0 == proto::DONE)
+}
+
 /// Sessions, each with the socket of the holder it is in.
 type Sessions = Vec<(PathBuf, Session)>;
 

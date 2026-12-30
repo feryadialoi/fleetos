@@ -28,6 +28,7 @@ mod identity;
 mod live;
 mod mesh;
 mod nudge;
+mod held;
 mod own_agents;
 mod owner;
 mod page;
@@ -100,6 +101,7 @@ struct Daemon {
     /// Follows Claude Code's own list of running sessions (sessions.rs).
     sessions: Mutex<Option<notify::RecommendedWatcher>>,
     own_agents: Mutex<own_agents::Own>,
+    held: Mutex<held::Holders>,
     /// Woken agents kept up between asks (DESIGN.md section 16.9).
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
@@ -289,6 +291,7 @@ pub async fn serve_with_page(
         nudges: nudge::NudgeState::default(),
         sessions: Mutex::default(),
         own_agents: Mutex::default(),
+        held: Mutex::default(),
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
         answering: exchange::Answering::default(),
@@ -307,6 +310,7 @@ pub async fn serve_with_page(
     });
     // Before the workers, which may be of an agent of the person's.
     daemon.follow_agents();
+    daemon.follow_held();
     // Before the mesh, which must know from its first call whether this computer is standalone.
     daemon.restore_page();
     daemon.start_mesh()?;
@@ -601,8 +605,8 @@ impl Daemon {
                 // From a good answer on, the connection carries a terminal worker's PTY.
                 Ok((req, Ok(()))) if req.method == "attach" => {
                     let id = req.id.clone();
-                    match self.attach_target(req.params) {
-                        Ok((term, p)) => {
+                    match self.attach_target(req.params).await {
+                        Ok((target, p)) => {
                             let mut buf = serde_json::to_vec(&response(id, Ok(json!({ "ok": true }))))
                                 .map_err(std::io::Error::other)?;
                             buf.push(b'\n');
@@ -612,7 +616,7 @@ impl Daemon {
                             // who types a prompt (specs/typed-prompt.md R-001).
                             let person = caller.as_ref().is_some_and(identity::Caller::is_person);
                             return self
-                                .attached(term, p, person, lines.into_inner(), write)
+                                .attached(target, p, person, lines.into_inner(), write)
                                 .await;
                         }
                         Err(e) => response(id, Err(e)),
@@ -662,6 +666,7 @@ impl Daemon {
             "ping" => Ok(json!("pong")),
             "register" => self.register(params(req.params)?, registered),
             "peers" => self.peers(params(req.params)?).await,
+            "held" => self.held_list(&req.params),
             "hosts" => self.hosts(),
             "pair" => self.pair(req.params),
             "unpair" => self.unpair(req.params),

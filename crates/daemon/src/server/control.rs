@@ -1609,7 +1609,7 @@ impl Daemon {
         let mut out =
             to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
-        let mut notes = Vec::new();
+        let mut notes = crate::agents::notes(kind);
         if unmapped {
             notes.push(format!(
                 "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml, so it runs \
@@ -4323,6 +4323,7 @@ pub(super) mod tests {
             nudges: nudge::NudgeState::default(),
             sessions: Mutex::default(),
             own_agents: Mutex::default(),
+            held: Mutex::default(),
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),

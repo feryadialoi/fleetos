@@ -116,9 +116,12 @@ pub(crate) async fn read_tasks(client: &Client, limit: u32) -> Result<Fleet, Str
                 .unwrap_or(Value::Null),
         ),
         peers: Vec::new(),
+        held: Vec::new(),
         scripts: Vec::new(),
     };
     fleet.peers = list(client.call("peers", json!({})).await.unwrap_or(Value::Null));
+    // An older fleetosd has none, and tells an agent none.
+    fleet.held = list(client.call("held", json!({ "as": "human" })).await.unwrap_or(Value::Null));
     let scripts = client.call("scripts", json!({ "limit": 30 })).await.unwrap_or(Value::Null);
     fleet.scripts = scripts["runs"].as_array().cloned().unwrap_or_default();
     for p in &fleet.peers {

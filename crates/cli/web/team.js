@@ -29,7 +29,7 @@ function item(key, { kind, title, word = '', tone = '', sub = '', open, chosen: 
     },
     draw: (c) => {
       c.open = open;
-      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(Object.hasOwn(AGENTS, kind || '') ? [mark(kind)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
+      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(kind && !['plan', 'auto', 'pc'].includes(kind) ? [mark(kind)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
       set(c.title, title);
       set(c.word, word);
       c.word.className = `state t-${tone}`;
@@ -66,7 +66,7 @@ const asksYou = (a) => ['asks', 'wait'].includes(a.state) && needing().some((n) 
 const toneOf = (a) => (a.word === 'Finished' ? 'over' : asksYou(a) ? 'wait' : cls(a.state));
 const ago = (ms) => (ms < 6e4 ? 'just now' : ms < 36e5 ? `${(ms / 6e4) | 0}m ago` : ms < 1728e5 ? `${(ms / 36e5) | 0}h ago` : `${(ms / 864e5) | 0} days ago`);
 /** A session in words: how long it works, or when it last did (R-030). */
-const sessionState = (a) => (a.state === 'working' ? `Working, ${time(now() - a.since)}` : kidsOf(a.id).some(busy) ? 'Waits for its worker' : a.since ? ago(now() - a.since) : a.opened ? `Opened ${ago(now() - a.opened)}` : 'Open');
+const sessionState = (a) => (a.program && a.state !== 'turn' ? `${a.word}, ${time(now() - a.since)}` : a.state === 'working' ? `Working, ${time(now() - a.since)}` : kidsOf(a.id).some(busy) ? 'Waits for its worker' : a.since ? ago(now() - a.since) : a.opened ? `Opened ${ago(now() - a.opened)}` : 'Open');
 const stateOf = (a) => a.session ? (asksYou(a) ? 'Asks you' : sessionState(a)) : `${asksYou(a) ? 'Asks you' : a.word}${a.since && !a.plan && !['idle', 'open'].includes(a.state) ? `, ${time(now() - a.since)}` : ''}`;
 const idle = (a) => a.state === 'idle';
 // Failed work an agent gave is that agent's to look at; the person's own is in what needs them.

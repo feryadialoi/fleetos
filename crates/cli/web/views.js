@@ -277,31 +277,79 @@ function openAgent(a) {
   if (!a.session) { openWork(a.id, a.task, a); return; }
   const title = h('span', {}, short(a.id)), w = openWindow(`agent:${a.id}`, marked(a.id, title), '');
   if (!w) return;
-  const need = needBox(() => board?.needs.find((n) => n.agent === a.id)), team = teamBox(a.id);
-  w.body.append(need.el, team.el, h('p', { class: 'hint' }, 'You opened this session in your own terminal, so its steps are only shown there. What you tell it here, it reads at its next step.'), named(a.id));
-  foot(w, a.id);
+  let id = a.id, team = teamBox(id);
+  const need = needBox(() => board?.needs.find((n) => n.agent === id));
+  const acts = h('div', { class: 'acts' }), about = h('div'), leaves = h('p', { class: 'hint' }, 'Leaving the terminal does not stop it.');
+  leaves.hidden = true;
+  w.body.before(need.el, acts, leaves, team.el);
+  w.body.append(about);
+  // A program FleetOS cannot talk to is told something in its terminal only.
+  if (!a.program) foot(w, a.id);
+  w.show = (n) => {
+    if (w.tab === 'Terminal' && n !== 'Terminal') w.closed?.();
+    w.tab = n;
+    const screen = n === 'Terminal';
+    w.body.classList.toggle('screen', screen);
+    leaves.hidden = !screen;
+    if (screen) terminal(w, id); else w.body.replaceChildren(about);
+    w.key2 = null;
+    w.draw();
+  };
   w.draw = () => {
-    const live = by(a.id);
+    const live = by(nowOf(id));
+    if (live && live.id !== id) {
+      id = live.id;
+      const other = teamBox(id);
+      team.el.replaceWith(other.el);
+      team = other;
+      if (w.foot) w.tells = id;
+      else if (!live.program) foot(w, id);
+    }
+    if (w.foot) w.foot.hidden = Boolean(live?.program);
     if (live) {
-      set(title, short(a.id));
-      set(w.note, `${live.state === 'turn' ? `Your turn. It stopped ${ago(now() - live.since)}` : sessionState(live)}. ${live.who}, in ${live.project}${board.computers.length > 1 ? ` on ${pc(live.host)}` : ''}.`);
+      set(title, short(id));
+      const state = live.state === 'turn' ? `Your turn. It stopped ${ago(now() - live.since)}` : sessionState(live);
+      set(w.note, `${state}. ${cap(live.who)}, in ${live.project}${board.computers.length > 1 ? ` on ${pc(live.host)}` : ''}.`);
     } else set(w.note, 'It is closed.');
     need.draw();
     team.draw();
+    const key = JSON.stringify([id, w.tab, live?.terminal, live?.says, live?.resume, live?.state]);
+    if (w.key2 === key) return;
+    w.key2 = key;
+    acts.hidden = !live?.terminal;
+    if (live?.terminal) acts.replaceChildren(w.tab === 'Terminal' ? btn('Leave terminal', () => w.show('About')) : btn('Join terminal', () => w.show('Terminal'), 'ds-btn-primary'));
+    if (live) about.replaceChildren(...aboutSession(live));
   };
   w.tick = w.draw;
   w.draw();
 }
+/** What the page of a session says when its terminal is not open. */
+function aboutSession(a) {
+  const hint = (...of) => h('p', { class: 'hint' }, ...of), code = (t) => h('code', {}, t), out = [];
+  if (a.says && a.state !== 'wait') out.push(h('h3', {}, 'What it says'), h('div', { class: 'prose' }, a.says));
+  const where = a.remote ? `${a.id.slice(0, a.id.lastIndexOf('@'))}` : a.id, own = where.replace(/^held:/, '');
+  if (a.program) out.push(hint('You opened it in a terminal of your own. Join it to see it and to type to it. From another terminal: ', code(`fleetos attach ${a.remote ? `${own}@${a.host}` : own}`), '.'));
+  else if (a.held) out.push(hint('You opened this session in a terminal of your own. Join it to see its steps and to type to it. What you tell it below, it reads at its next step.'));
+  else {
+    const at = board.computers.length > 1 ? ` on ${pc(a.host)}` : '';
+    out.push(hint('This session was opened without FleetOS holding it, so only its own window shows its steps. What you tell it below, it reads at its next step.'));
+    if (AGENTS[kindOf(a.id)]) out.push(hint('To join the next ones from here, run ', code(`fleetos shell install${kindOf(a.id) === 'claude' ? '' : ` ${kindOf(a.id)}`}`), ` once in a terminal${at}. Then open ${agentName(kindOf(a.id))} as always.`));
+  }
+  if (a.resume) out.push(hint('To open it again after it ended: ', code(a.resume)));
+  if (!a.program) out.push(named(a.id));
+  return out;
+}
 /** Its name for the terminal and for other agents. */
 const named = (id) => h('p', { class: 'hint' }, 'Its name in FleetOS is ', h('code', {}, id), '.');
 function foot(w, id) {
+  w.tells = id;
   const input = h('input', { class: 'ds-input', placeholder: 'Tell it something', 'aria-label': `Tell ${short(id)} something`, autocomplete: 'off' });
   const go = h('button', { type: 'submit', class: 'ds-btn ds-btn-primary' }, 'Send');
   w.foot = h('form', { class: 'tell', onsubmit: async (e) => {
     e.preventDefault();
     const text = input.value.trim();
     if (!text) { input.focus(); return; }
-    if (await act(go, () => post('/api/tell', { agent: id, text }))) input.value = '';
+    if (await act(go, () => post('/api/tell', { agent: w.tells, text }))) input.value = '';
   } }, h('div', {}, input, go));
   w.el.append(w.foot);
 }
@@ -433,6 +481,24 @@ function terminal(w, worker) {
   term.loadAddon(fit);
   term.open(el);
   fit.fit();
+  // The size that fits here, and the one the screen has, which is that of the viewer used last.
+  const base = term.options.fontSize;
+  let own = { rows: term.rows, cols: term.cols }, has = own;
+  const other = h('p', { class: 'hint' }, 'It has the size of another window now. Type here to fit it to this one.');
+  other.hidden = true;
+  w.body.before(other);
+  /** Show the screen as it is, smaller when it would not fit. */
+  const lay = () => {
+    const same = has.rows === own.rows && has.cols === own.cols;
+    other.hidden = same;
+    term.options.fontSize = Math.max(5, base * Math.min(1, own.cols / has.cols, own.rows / has.rows));
+    if (has.rows !== term.rows || has.cols !== term.cols) term.resize(has.cols, has.rows);
+  };
+  const measure = () => {
+    term.options.fontSize = base;
+    own = fit.proposeDimensions() || own;
+    lay();
+  };
   const query = new URLSearchParams({ t: TOKEN, worker, rows: term.rows, cols: term.cols });
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/attach?${query}`);
   ws.binaryType = 'arraybuffer';
@@ -445,23 +511,19 @@ function terminal(w, worker) {
     ws.send(msg);
   };
   let ended = false;
-  const over = (text) => { if (ended) return; ended = true; w.closed(); if (w.tab === 'Terminal') w.body.replaceChildren(h('p', { class: 'prose ended' }, text)); };
+  const over = (text, again) => { if (ended) return; ended = true; w.closed(); if (w.tab === 'Terminal') w.body.replaceChildren(h('div', {}, h('p', { class: 'prose ended' }, text), again ? h('div', { class: 'acts' }, btn('Join again', () => w.show('Terminal'), 'ds-btn-primary')) : '')); };
   ws.onmessage = (m) => {
-    if (typeof m.data === 'string') { const got = JSON.parse(m.data); over(got.error || `${short(worker)} ended.`); return; }
+    if (typeof m.data === 'string') { const got = JSON.parse(m.data); over(got.error || 'It ended.'); return; }
     const data = new Uint8Array(m.data);
     if (data[0] === 0) term.write(data.subarray(1));
-    // Another viewer set the screen's size: show it at that size, not garbled.
-    else if (data[0] === 1 && data.length === 5) {
-      const rows = (data[1] << 8) | data[2], cols = (data[3] << 8) | data[4];
-      if (rows !== term.rows || cols !== term.cols) term.resize(cols, rows);
-    }
+    else if (data[0] === 1 && data.length === 5) { has = { rows: (data[1] << 8) | data[2], cols: (data[3] << 8) | data[4] }; lay(); }
   };
-  ws.onclose = () => over('The connection to its terminal closed. It keeps running.');
+  ws.onclose = () => over('The connection to its terminal closed. It keeps running.', true);
   term.onData((d) => put(0, encoder.encode(d)));
   term.onBinary((d) => put(0, Uint8Array.from(d, (c) => c.charCodeAt(0))));
-  const watch = new ResizeObserver(() => { fit.fit(); put(1, new Uint8Array([term.rows >> 8, term.rows & 255, term.cols >> 8, term.cols & 255])); });
+  const watch = new ResizeObserver(() => { measure(); put(1, new Uint8Array([own.rows >> 8, own.rows & 255, own.cols >> 8, own.cols & 255])); });
   watch.observe(el);
-  w.closed = () => { ended = true; w.closed = null; watch.disconnect(); ws.close(); term.dispose(); };
+  w.closed = () => { ended = true; w.closed = null; other.remove(); watch.disconnect(); ws.close(); term.dispose(); };
   term.focus();
 }
 

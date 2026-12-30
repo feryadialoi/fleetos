@@ -23,6 +23,8 @@ pub struct Fleet {
     pub schedules: Vec<Value>,
     /// This machine's endpoints as `peers` gives them: agent sessions, workers and `human`.
     pub peers: Vec<Value>,
+    /// The sessions the person opened and the holder keeps, as `held` gives them.
+    pub held: Vec<Value>,
     /// The last script runs, newest first (DESIGN.md 16.34).
     pub scripts: Vec<Value>,
 }
@@ -773,6 +775,7 @@ mod tests {
                     "when": { "words": "every day at 00:00", "next": [] }, "runs": [] }),
             ],
             peers: Vec::new(),
+            held: Vec::new(),
             scripts: Vec::new(),
         }
     }

@@ -204,6 +204,14 @@ impl NudgeState {
         out
     }
 
+    /// Each registered endpoint with the processes above its `fleetos mcp`, the latest first.
+    pub(super) fn chains(&self) -> Vec<(String, Vec<u32>)> {
+        let map = lock(&self.lineage);
+        let mut all: Vec<_> = map.iter().collect();
+        all.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        all.into_iter().map(|(name, (_, pids))| (name.clone(), pids.clone())).collect()
+    }
+
     /// The endpoint went away: forget it and end its watch.
     pub(super) fn disconnected(&self, name: &str) {
         lock(&self.lineage).remove(name);

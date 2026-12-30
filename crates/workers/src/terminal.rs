@@ -294,18 +294,24 @@ impl Inner {
     /// Tell one viewer the screen's size, then clear it and draw the screen as it is now.
     fn redraw(&mut self, id: u64) {
         let (rows, cols) = self.size;
-        let mut frame = b"\x1b[0m\x1b[H\x1b[2J".to_vec();
-        frame.extend(self.screen.screen().contents_formatted());
-        // The modes the agent set (bracketed paste, mouse reports, application cursor keys), so
-        // a viewer that joins late sends keys as the agent expects them.
-        frame.extend(self.screen.screen().input_mode_formatted());
-        frame.extend(self.screen.screen().cursor_state_formatted());
+        let frame = drawing(self.screen.screen());
         self.viewers.retain(|v| {
             v.id != id
                 || (v.tx.send(Out::Size(rows, cols)).is_ok()
                     && v.tx.send(Out::Bytes(frame.clone())).is_ok())
         });
     }
+}
+
+/// What clears a terminal of the same size and draws `screen` there.
+pub fn drawing(screen: &vt100::Screen) -> Vec<u8> {
+    let mut frame = b"\x1b[0m\x1b[H\x1b[2J".to_vec();
+    frame.extend(screen.contents_formatted());
+    // The modes the agent set (bracketed paste, mouse reports, application cursor keys), so
+    // a viewer that joins late sends keys as the agent expects them.
+    frame.extend(screen.input_mode_formatted());
+    frame.extend(screen.cursor_state_formatted());
+    frame
 }
 
 /// One OSC 7501 report from the agent.

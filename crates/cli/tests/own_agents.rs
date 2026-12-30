@@ -285,7 +285,8 @@ fn an_agent_that_never_asks_gets_no_work_that_needs_it() {
     f.up();
     let spawn = |may: &str| f.try_call("spawn", json!({ "as": "human", "kind": "stub", "cwd": f.at("work"), "permissions": may }));
     assert!(spawn("ask").expect_err("refused").contains("without asking"));
-    spawn("auto").expect("allowed");
+    let started = spawn("auto").expect("allowed");
+    assert!(started["note"].as_str().is_some_and(|n| n.contains("never asks before a command")), "{started}");
 }
 
 #[test]

@@ -58,7 +58,7 @@ function learnAll() {
   }
 }
 /** The kind of the agent `id`, such as claude.fix-login; nothing for a name that is no agent's. */
-const kindOf = (id) => { const [kind, rest] = id.split(/\.(.*)/s); return rest && Object.hasOwn(AGENTS, kind) ? kind : null; };
+const kindOf = (id) => { if (id.startsWith('held:')) return by(id)?.kind || null; const [kind, rest] = id.split(/\.(.*)/s); return rest && Object.hasOwn(AGENTS, kind) ? kind : null; };
 /** `text`, the name of the agent `id`, with its mark before it. */
 const marked = (id, text) => { const kind = kindOf(id); return [kind && mark(kind), text]; };
 

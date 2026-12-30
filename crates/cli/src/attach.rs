@@ -172,7 +172,7 @@ pub enum Ended {
 }
 
 /// Attach this terminal to `worker` until Ctrl-] or the worker ends. The terminal is put back
-/// as it was either way.
+/// as it was either way. `name@computer` is one on a computer that joined this one.
 ///
 /// A connection that closes is not taken as the worker's end until fleetosd says so: when
 /// fleetosd itself went away (a restart, a crash), it is started again, which brings its
@@ -187,6 +187,7 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
         let began = std::time::Instant::now();
         match attach_once(paths, worker).await? {
             Once::Ended(ended) => return Ok(ended),
+            Once::Lost(why) => return Err(why),
             Once::Closed => {}
         }
         quick = if began.elapsed() < std::time::Duration::from_secs(5) { quick + 1 } else { 0 };
@@ -194,6 +195,10 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
             return Err(format!("the connection to {worker} keeps closing; see fleetos status"));
         }
         let client = fleetos_daemon::Client::new(paths.clone());
+        if worker.contains('@') && client.call("ping", Value::Null).await.is_ok() {
+            // fleetosd is there and gave no reason, so it ended on its computer.
+            return Ok(Ended::WorkerGone);
+        }
         if let Ok(v) = client.call("status", json!({ "worker": worker })).await {
             let live = v
                 .as_array()
@@ -210,9 +215,11 @@ pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
     }
 }
 
-/// How one attach ended: as the worker or the person said, or with the connection closed.
+/// How one attach ended: as the worker or the person said, for a reason fleetosd gave, or with
+/// the connection closed.
 enum Once {
     Ended(Ended),
+    Lost(String),
     Closed,
 }
 
@@ -256,6 +263,7 @@ async fn attach_held(mut held: fleetos_holder::client::Client, name: &str) -> Re
     let _ = terminal::disable_raw_mode();
     match ended {
         Once::Ended(e) => Ok(e),
+        Once::Lost(why) => Err(why),
         Once::Closed => Err(format!("the connection to {name} closed; see `fleetos held`")),
     }
 }
@@ -310,6 +318,10 @@ async fn attach_once(paths: &Paths, worker: &str) -> Result<Once, String> {
         .map_err(|e| format!("cannot reach fleetosd: {e}"))?;
     let (read, mut write) = stream.into_split();
     let mut params = json!({ "worker": worker, "rows": rows.saturating_sub(1).max(1), "cols": cols });
+    if let Some((there, host)) = worker.rsplit_once('@') {
+        params["worker"] = json!(there);
+        params["host"] = json!(host);
+    }
     // In a Rex pane, fleetosd keeps its label in step with the worker (specs/rex.md R-002).
     if let Some(here) = rex_api::Here::from_env() {
         params["rex_block"] = json!(here.block);
@@ -386,6 +398,9 @@ async fn carry(
                     pending.extend_from_slice(&buf[..n]);
                     let got = take_frames(&mut pending);
                     for (kind, data) in &got {
+                        if matches!(wire, Wire::Worker) && *kind == 2 {
+                            return Once::Lost(String::from_utf8_lossy(data).into_owned());
+                        }
                         if wire.show(&mut view, *kind, data) {
                             return Once::Ended(Ended::WorkerGone);
                         }

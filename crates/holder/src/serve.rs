@@ -14,7 +14,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, waitpid};
 
-use crate::proto::{self, Frames, Join, Session as Listed, Start};
+use crate::proto::{self, Frames, Join, Report, Seen, Session as Listed, Start};
 use crate::sys;
 
 /// What is kept of each program's output, to draw its screen for a viewer that joins.
@@ -32,6 +32,12 @@ const WAITS: u32 = 200;
 /// How long the output of an ended program is waited for when something it started still has its
 /// terminal open.
 const LAST_WORDS: Duration = Duration::from_millis(100);
+/// A program that wrote nothing for this long is quiet.
+const QUIET: Duration = Duration::from_millis(700);
+/// One that goes on for this long is writing: a clock that ticks, or one redraw, is not.
+const STEADY: Duration = Duration::from_millis(300);
+/// What comes this soon after a key is its echo.
+const ECHO: Duration = Duration::from_millis(150);
 /// A program told to end that is still there after this is killed.
 const END_WAIT: Duration = Duration::from_secs(5);
 /// A holder nobody gave a session goes away.
@@ -41,9 +47,9 @@ pub struct Options {
     pub socket: PathBuf,
     /// What runs a program given as its last arguments with `crate::run`.
     pub runner: Vec<OsString>,
-    /// Whether this process, one of the ancestors of a caller, is one whose children may not use
-    /// the holder.
-    pub refuses: Box<dyn Fn(u32) -> bool>,
+    /// Whether this process is fleetosd: it may use the holder itself, whatever started it, and
+    /// what it starts may not.
+    pub is_daemon: Box<dyn Fn(u32) -> bool>,
 }
 
 /// Bytes on their way to a descriptor that may not take them all at once.
@@ -79,6 +85,10 @@ struct Conn {
     /// Gone, or to be let go once `out` is empty.
     gone: bool,
     closing: bool,
+    /// It was answered with `READY`.
+    allowed: bool,
+    /// It is told of every change.
+    watches: bool,
     view: Option<View>,
 }
 
@@ -139,8 +149,16 @@ struct Held {
     older: u64,
     /// The program closed its terminal and still runs: nothing more comes.
     closed: bool,
-    /// The viewer used last.
+    /// The viewer used last, and when it was.
     here: Option<u64>,
+    typed: Option<Instant>,
+    /// When the output that goes on now began, and when the last of it came.
+    burst: Option<(Instant, Instant)>,
+    /// Whether that is long enough to call it writing, and since when that is so.
+    writing: bool,
+    at: u64,
+    /// What the program said about itself.
+    report: Option<Report>,
     /// How it ended, and until when its last output is waited for.
     ended: Option<([u8; 2], Instant)>,
     /// When it is killed, once told to end.
@@ -174,12 +192,54 @@ impl Held {
         all
     }
 
+    /// It wrote something just now: whether that makes it a program that is writing.
+    fn wrote(&mut self) -> bool {
+        let now = Instant::now();
+        match &mut self.burst {
+            Some((first, last)) if now - *last < QUIET => {
+                *last = now;
+                let began = !self.writing && now - *first >= STEADY;
+                if began {
+                    self.writing = true;
+                    self.at = ago(*first);
+                }
+                began
+            }
+            burst => {
+                let echo = self.typed.is_some_and(|t| now - t < ECHO);
+                *burst = (!echo).then_some((now, now));
+                false
+            }
+        }
+    }
+
+    /// When a program that is writing is quiet, if nothing more comes.
+    fn quiet_at(&self) -> Option<Instant> {
+        self.burst.filter(|_| self.writing).map(|(_, last)| last + QUIET)
+    }
+
+    /// The person used it: whether that answers what it waits for.
+    fn used(&mut self) -> bool {
+        self.typed = Some(Instant::now());
+        match &mut self.report {
+            Some(r) if !r.answered => {
+                r.answered = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Keys on to the program, as many as it takes now.
     fn flush(&mut self) {
         let fd = &self.fd;
         if !self.keys.flush(|b| Ok(rustix::io::write(fd, b)?)) {
             self.keys.0.clear();
         }
+    }
+
+    fn runner(&self) -> u32 {
+        self.runner.as_raw_nonzero().get() as u32
     }
 
     /// The program itself: what has the foreground of its terminal, once its runner gave it.
@@ -215,6 +275,14 @@ struct Holder {
     conns: Vec<Conn>,
     held: Vec<Held>,
     next: u64,
+    /// Something the watchers do not know yet.
+    news: bool,
+}
+
+/// `at` in milliseconds since 1970.
+fn ago(at: Instant) -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    now.saturating_sub(at.elapsed()).as_millis() as u64
 }
 
 /// Hold sessions until the last one ends. `ready` is called once callers are listened to.
@@ -233,13 +301,19 @@ pub fn serve(options: Options, ready: impl FnOnce()) -> std::io::Result<()> {
     signal_hook::low_level::pipe::register(signal_hook::consts::SIGCHLD, wake)?;
     ready();
 
-    let mut h = Holder { options, conns: Vec::new(), held: Vec::new(), next: 1 };
+    let mut h = Holder { options, conns: Vec::new(), held: Vec::new(), next: 1, news: false };
     let mut unused = Some(Instant::now() + UNUSED);
     let mut buf = vec![0u8; TURN];
     loop {
         let now = Instant::now();
         h.expire(now);
-        if h.held.is_empty() && h.conns.is_empty() && unused.is_none_or(|at| at <= now) {
+        // What this changed is told before the wait, which may be long.
+        h.tell_watchers();
+        if !h.held.is_empty() {
+            unused = None;
+        }
+        // Who only watches does not keep it here.
+        if h.held.is_empty() && h.conns.iter().all(|c| c.watches) && unused.is_none_or(|at| at <= now) {
             let _ = std::fs::remove_file(&h.options.socket);
             return Ok(());
         }
@@ -305,7 +379,6 @@ pub fn serve(options: Options, ready: impl FnOnce()) -> std::io::Result<()> {
         }
         if ready[0] {
             while let Ok((stream, _)) = listener.accept() {
-                unused = None;
                 // The system's 8 KB on macOS would make the holder and a window take turns.
                 let _ = rustix::net::sockopt::set_socket_send_buffer_size(&stream, 256 * 1024);
                 if stream.set_nonblocking(true).is_ok() {
@@ -318,12 +391,15 @@ pub fn serve(options: Options, ready: impl FnOnce()) -> std::io::Result<()> {
                         behind: None,
                         gone: false,
                         closing: false,
+                        allowed: false,
+                        watches: false,
                         view: None,
                     });
                 }
             }
         }
         h.sweep();
+        h.tell_watchers();
         if unused.is_some_and(|at| at <= Instant::now()) {
             unused = None;
         }
@@ -367,7 +443,10 @@ impl Holder {
             c.behind.filter(|_| others || c.closing).map(|at| at + PATIENCE)
         });
         let held = self.held.iter().flat_map(|s| [s.ended.map(|e| e.1), s.kill_at]).flatten();
-        behind.chain(held).min()
+        // Nobody asks, so nobody has to be woken for it.
+        let watched = self.conns.iter().any(|c| c.watches);
+        let quiet = self.held.iter().filter(|_| watched).filter_map(Held::quiet_at);
+        behind.chain(held).chain(quiet).min()
     }
 
     fn expire(&mut self, now: Instant) {
@@ -388,6 +467,11 @@ impl Holder {
             if s.kill_at.is_some_and(|at| at <= now) {
                 s.kill_at = None;
                 s.signal(Signal::KILL);
+            }
+            if s.quiet_at().is_some_and(|at| at <= now) {
+                s.writing = false;
+                s.at = s.burst.take().map_or(s.at, |(_, last)| ago(last));
+                self.news = true;
             }
         }
         let over: Vec<u64> = self
@@ -414,6 +498,7 @@ impl Holder {
             .filter_map(|c| c.view.as_ref().map(|v| (v.session, c.id)))
             .collect();
         self.conns.retain(|c| !c.gone);
+        self.news |= !left.is_empty();
         for (session, conn) in left {
             let next = self.viewers(session).last().map(|c| c.id);
             if let Some(s) = self.session(session)
@@ -424,6 +509,16 @@ impl Holder {
                     self.take_over(session, next);
                 }
             }
+        }
+    }
+
+    fn tell_watchers(&mut self) {
+        if !std::mem::take(&mut self.news) || !self.conns.iter().any(|c| c.watches) {
+            return;
+        }
+        let all = proto::encode_seen(&self.seen());
+        for c in self.conns.iter_mut().filter(|c| c.watches) {
+            c.send(proto::CHANGED, &all);
         }
     }
 
@@ -491,6 +586,8 @@ impl Holder {
         s.keep(&buf[..n]);
         let ended = s.ended.is_some();
         if n > 0 {
+            let began = s.wrote();
+            self.news |= began;
             for c in &mut self.conns {
                 // A window whose session is used elsewhere draws nothing.
                 if c.view.as_ref().is_some_and(|v| {
@@ -555,6 +652,7 @@ impl Holder {
             return;
         };
         let s = self.held.remove(at);
+        self.news = true;
         let how = s.ended.map_or([1, 9], |e| e.0);
         for c in &mut self.conns {
             if c.view.as_ref().is_some_and(|v| v.session == id) {
@@ -601,8 +699,29 @@ impl Holder {
                 if self.may_not(&self.conns[at].stream) {
                     self.conns[at].refuse("only a person can use the sessions held here");
                 } else {
+                    self.conns[at].allowed = true;
                     self.conns[at].send(proto::READY, &[proto::VERSION]);
                 }
+            }
+            proto::REPORT => {
+                let chain = sys::peer(&self.conns[at].stream).map(sys::chain).unwrap_or_default();
+                let its = chain.iter().find_map(|p| self.held.iter().position(|s| s.runner() == *p));
+                match (its, Report::decode(data)) {
+                    (Some(its), Some(r)) => {
+                        let s = &mut self.held[its];
+                        let r = Report { at: ago(Instant::now()), answered: false, ..r };
+                        s.report = Some(r.after(s.report.as_ref()));
+                        self.news = true;
+                        self.conns[at].send(proto::DONE, b"");
+                    }
+                    _ => self.conns[at].refuse("not in a held session"),
+                }
+            }
+            _ if !self.conns[at].allowed => self.conns[at].refuse("say HELLO first"),
+            proto::WATCH => {
+                self.conns[at].watches = true;
+                let all = proto::encode_seen(&self.seen());
+                self.conns[at].send(proto::CHANGED, &all);
             }
             proto::LIST => {
                 let all = proto::encode_sessions(&self.list());
@@ -645,6 +764,7 @@ impl Holder {
                 c.send(proto::STARTED, join.name.as_bytes());
                 c.send(proto::SIZED, &proto::size(size.0, size.1));
                 c.send(proto::REPLAY, &replay);
+                self.news = true;
                 if alone {
                     self.take_over(session, id);
                 }
@@ -670,6 +790,10 @@ impl Holder {
     fn used(&mut self, at: usize, session: u64, kind: u8, data: &[u8]) {
         let id = self.conns[at].id;
         let is_here = here(&self.held, session) == Some(id);
+        if kind == proto::INPUT && !only_reports(data) {
+            let answers = self.session(session).is_some_and(Held::used);
+            self.news |= answers;
+        }
         match kind {
             proto::INPUT if is_here => {
                 if let Some(s) = self.session(session) {
@@ -711,10 +835,12 @@ impl Holder {
         let Some(pid) = sys::peer(stream) else {
             return true;
         };
-        sys::chain(pid)[1..].iter().any(|p| {
-            self.held.iter().any(|s| s.runner.as_raw_nonzero().get() as u32 == *p)
-                || (self.options.refuses)(*p)
-        })
+        if (self.options.is_daemon)(pid) {
+            return false;
+        }
+        sys::chain(pid)[1..]
+            .iter()
+            .any(|p| self.held.iter().any(|s| s.runner() == *p) || (self.options.is_daemon)(*p))
     }
 
     fn start(&mut self, start: &Start) -> Result<(u64, String), String> {
@@ -771,10 +897,27 @@ impl Holder {
             older: 0,
             closed: false,
             here: None,
+            typed: None,
+            burst: None,
+            writing: false,
+            at: ago(Instant::now()),
+            report: None,
             ended: None,
             kill_at: None,
         });
+        self.news = true;
         Ok((id, name))
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        let of = |(s, session): (&Held, Listed)| Seen {
+            session,
+            runner: s.runner(),
+            writing: s.writing,
+            at: s.at,
+            report: s.report.clone(),
+        };
+        self.held.iter().zip(self.list()).map(of).collect()
     }
 
     fn list(&self) -> Vec<Listed> {

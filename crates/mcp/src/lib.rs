@@ -525,6 +525,8 @@ fn tools() -> Value {
     let text = |d: &str| json!({ "type": "string", "description": d });
     let refs = |d: &str| json!({ "type": "array", "maxItems": 10, "items": { "type": "object" }, "description": d });
     let kind = || json!({ "type": "string", "enum": fleetos_proto::AgentKind::all() });
+    // One that is only held cannot be given work.
+    let worker = || json!({ "type": "string", "enum": fleetos_proto::AgentKind::workers() });
     let tier = |d: &str| json!({ "type": "string", "enum": ["deep", "standard", "fast"], "description": d });
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         let mut schema = json!({ "type": "object", "properties": properties });
@@ -593,7 +595,7 @@ fn tools() -> Value {
             "fleetos_spawn",
             "Start a worker you supervise; returns its name.",
             json!({
-                "kind": kind(),
+                "kind": worker(),
                 "tier": tier("Default standard; deep: design, review."),
                 "model": s(),
                 "effort": text("Not opencode."),
@@ -712,7 +714,7 @@ fn tools() -> Value {
                     "event": { "enum": ["ci_failed", "pr_opened", "commit", "files"] },
                     "files": text("*.md, docs/**"), "branch": s() } },
                 "why": text("Shown to your user"),
-                "kind": kind(),
+                "kind": worker(),
                 "prompt": s(),
                 "script": s(),
                 "cwd": s(),

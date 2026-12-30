@@ -20,8 +20,8 @@ use super::{Daemon, RpcResult, params};
 use crate::rpc::RpcError;
 
 /// Frame kinds from an attached client.
-const KEYS: u8 = 0;
-const SIZE: u8 = 1;
+pub(super) const KEYS: u8 = 0;
+pub(super) const SIZE: u8 = 1;
 
 #[derive(Deserialize)]
 struct HookParams {
@@ -38,15 +38,25 @@ struct WorkerParams {
 
 #[derive(Deserialize)]
 pub(super) struct AttachParams {
+    /// A worker, or a session the holder keeps (held.rs).
     worker: String,
-    rows: u16,
-    cols: u16,
+    pub(super) rows: u16,
+    pub(super) cols: u16,
+    /// Where the viewer is: `page` for the web page, else a terminal.
+    #[serde(default)]
+    pub(super) from: Option<String>,
     /// The Rex block the viewer runs in, with its server: its label then follows the worker
     /// (specs/rex.md R-002).
     #[serde(default)]
     rex_block: Option<String>,
     #[serde(default)]
     rex_server: Option<String>,
+}
+
+/// What an attached connection is joined to.
+pub(super) enum Target {
+    Worker(Arc<Terminal>),
+    Held(super::held::Joined),
 }
 
 /// A label for a Rex pane of a worker: the worker, the pane, the label.
@@ -145,23 +155,27 @@ impl Daemon {
     }
 
     /// Check an attach request: the terminal to join.
-    pub(super) fn attach_target(
-        &self,
-        p: Value,
-    ) -> Result<(Arc<Terminal>, AttachParams), RpcError> {
+    pub(super) async fn attach_target(&self, p: Value) -> Result<(Target, AttachParams), RpcError> {
         let p: AttachParams = params(p)?;
-        Ok((self.terminal_of(&p.worker)?, p))
+        if let Some(name) = self.held_named(&p.worker) {
+            return Ok((Target::Held(self.join_held(name, &p).await?), p));
+        }
+        Ok((Target::Worker(self.terminal_of(&p.worker)?), p))
     }
 
     /// Carry an attached connection until either side ends it.
     pub(super) async fn attached(
         self: &Arc<Self>,
-        term: Arc<Terminal>,
+        target: Target,
         p: AttachParams,
         person: bool,
         mut read: impl AsyncRead + Unpin,
         mut write: impl AsyncWrite + Unpin + Send + 'static,
     ) -> std::io::Result<()> {
+        let term = match target {
+            Target::Worker(term) => term,
+            Target::Held(joined) => return self.carry_held(joined, read, write).await,
+        };
         let (id, mut screen) = term.attach(p.rows, p.cols, person);
         // A viewer in a Rex pane: its label follows the worker while it is attached.
         let rex_block = p.rex_block.clone();

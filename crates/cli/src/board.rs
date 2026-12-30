@@ -230,6 +230,7 @@ impl Desk<'_> {
         let mut agents = self.agents(&rows, &waiting, now_ms);
         self.under_plans(&mut agents);
         let mut needs = self.approvals(&agents);
+        needs.extend(Self::waiting_programs(&agents));
         needs.extend(self.plans_needing());
         needs.extend(self.schedules_needing());
         needs.extend(self.results(&waiting));
@@ -289,6 +290,14 @@ impl Desk<'_> {
                         out.push(self.worker(w, info, asks.get(&w.name).copied(), waiting, now));
                     }
                 }
+            }
+        }
+        // Those of an agent that registered are its session above, which can now be joined.
+        for v in &self.fleet.held {
+            let end = text(v, "endpoint");
+            match out.iter_mut().find(|a| !end.is_empty() && a["id"] == json!(end)) {
+                Some(a) => (a["terminal"], a["held"]) = (json!(true), json!(format!("held:{}", text(v, "name")))),
+                None => out.push(self.held(v)),
             }
         }
         // A supervisor that is gone leaves its workers at the first level.
@@ -422,6 +431,42 @@ impl Desk<'_> {
             "doing": format!("In {}", if cwd.is_empty() { text(p, "project") } else { folder(&cwd) }),
             "project": text(p, "project"), "cwd": cwd, "host": host_of(name).unwrap_or(self.host), "since": used,
         })
+    }
+
+    /// A held program that is no agent FleetOS talks to (specs/own-agents.md R-009): what it said
+    /// of itself with `fleetos report`, else whether it writes.
+    fn held(&self, v: &Value) -> Value {
+        let (name, cwd) = (text(v, "name"), text(v, "cwd"));
+        let says = &v["says"];
+        let answered = says["answered"] == json!(true);
+        let (state, word, since) = match text(says, "state").as_str() {
+            "waiting" if !answered => ("wait", "Asks you", &says["at"]),
+            "working" => ("working", "Working", &says["at"]),
+            "done" if !answered => ("turn", "Your turn", &says["at"]),
+            _ if v["writing"] == json!(true) => ("working", "Writing", &v["at"]),
+            _ => ("open", "Quiet", &v["at"]),
+        };
+        let program = text(v, "program");
+        json!({
+            "id": format!("held:{name}"), "under": null, "state": state, "word": word, "session": true,
+            "held": format!("held:{name}"), "terminal": true, "program": true,
+            "kind": v["kind"].as_str().unwrap_or(&program), "who": v["called"].as_str().unwrap_or(&program),
+            "title": text(says, "title"), "says": text(says, "message"), "resume": text(says, "resume"),
+            "opened": v["since"], "since": since, "remote": host_of(&name).is_some(),
+            "doing": format!("In {}", folder(&cwd)), "project": folder(&cwd), "cwd": cwd,
+            "host": host_of(&name).unwrap_or(self.host),
+        })
+    }
+
+    /// What a held program waits for, until the person types to it.
+    fn waiting_programs(agents: &[Value]) -> Vec<Value> {
+        let waits = agents.iter().filter(|a| a["program"] == json!(true) && a["state"] == json!("wait"));
+        waits
+            .map(|a| {
+                json!({ "type": "says", "id": format!("{}:{}", text(a, "id"), a["since"]), "agent": a["id"],
+                        "text": a["says"], "since": a["since"] })
+            })
+            .collect()
     }
 
     /// Whether the page can open the terminal of this worker: one here or on a joined computer,
@@ -859,6 +904,8 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
             schedules,
             // Its own view of the person's other computers is not repeated here.
             peers: named(&peers, &["name"]),
+            // One with an older FleetOS holds none.
+            held: named(&call("held", json!({ "as": "human" })).await.unwrap_or(Value::Null), &["name", "endpoint"]),
             scripts: named(&scripts["runs"], &["id", "caller"]),
         },
         handled: handled
@@ -907,6 +954,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
                 fleet.approvals.extend(t.fleet.approvals);
                 fleet.schedules.extend(t.fleet.schedules);
                 fleet.peers.extend(t.fleet.peers);
+                fleet.held.extend(t.fleet.held);
                 fleet.scripts.extend(t.fleet.scripts);
                 plans.extend(t.plans);
                 handled.extend(t.handled);
@@ -917,7 +965,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
     }
     if any {
         // Their answers come in any order; the page keeps one.
-        for list in [&mut fleet.workers, &mut fleet.schedules, &mut fleet.peers] {
+        for list in [&mut fleet.workers, &mut fleet.schedules, &mut fleet.peers, &mut fleet.held] {
             list.sort_by_key(|v| host_of(&text(v, "name")).unwrap_or("").to_owned());
         }
         plans.sort_by_key(|p| p["created_at"].as_i64());
@@ -992,6 +1040,7 @@ mod tests {
             unreachable: Vec::new(),
             schedules: list("schedules"),
             peers: list("peers"),
+            held: list("held"),
             scripts: Vec::new(),
         }
     }
@@ -1047,6 +1096,34 @@ mod tests {
         assert_eq!(step(r#"mcp__x__y {"n":1}"#), "Using mcp__x__y");
         assert_eq!(step("Bash cargo test"), "Running cargo test");
         assert_eq!(asked("FleetOS mail. A message from another agent is ...\n\nMessage from claude.a.1. No answer needed.\nFix the build"), "Fix the build");
+    }
+
+    // spec: held-sessions.AC-008
+    // spec: own-agents.AC-010
+    #[test]
+    fn held_sessions_can_be_joined_and_say_how_they_stand() {
+        let held = |name: &str, more: Value| {
+            let mut p = json!({ "name": name, "program": "gemini", "kind": "gemini", "called": "Gemini CLI", "cwd": "/w/shop",
+                "since": 1, "writing": false, "at": 5, "endpoint": null, "says": null });
+            p.as_object_mut().expect("object").extend(more.as_object().expect("object").clone());
+            p
+        };
+        let says = |state: &str, answered: bool| json!({ "says": { "state": state, "message": "May I?", "at": 7, "answered": answered } });
+        let b = board(json!({
+            "peers": [{ "name": "claude.shop.1", "kind": "claude", "cwd": "/w/shop", "live": true, "registered_at": "2026-12-28T10:00:00Z" },
+                      { "name": "claude.shop.2", "kind": "claude", "cwd": "/w/shop", "live": true, "registered_at": "2026-12-28T10:00:00Z" }],
+            "held": [held("shop", json!({ "endpoint": "claude.shop.1" })), held("a", json!({})), held("b", json!({ "writing": true })),
+                     held("c", says("waiting", false)), held("d", says("waiting", true)), held("e", says("done", false))],
+        }), &[]);
+        let of = |id: &str| b["agents"].as_array().expect("agents").iter().find(|a| a["id"] == json!(id)).cloned();
+        let one = |id: &str| of(id).unwrap_or_else(|| panic!("no {id}"));
+        assert_eq!(one("claude.shop.1")["terminal"], json!(true));
+        assert_eq!(one("claude.shop.2")["terminal"], Value::Null);
+        assert_eq!(of("held:shop"), None, "it is one session, not two");
+        let words: Vec<Value> = ["a", "b", "c", "d", "e"].iter().map(|n| one(&format!("held:{n}"))["word"].clone()).collect();
+        assert_eq!(json!(words), json!(["Quiet", "Writing", "Asks you", "Quiet", "Your turn"]));
+        let needs = b["needs"].as_array().expect("needs");
+        assert_eq!((needs.len(), &needs[0]["agent"], &needs[0]["text"]), (1, &json!("held:c"), &json!("May I?")));
     }
 
     // spec: web-console.AC-032
