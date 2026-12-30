@@ -2200,3 +2200,22 @@ what to do (`specs/web-console.md`).
   `session_changed`, which only the page follows. `session_opened` and `session_closed` are followed again:
   the page did not hear them in 0.1.45.
 - The list is Needs you, Working now, Your turn, Quiet, and the page opens on what works.
+
+### 16.47 Held sessions, step 1: the holder and the window (built 2026-12-30)
+
+- `crates/holder` keeps the terminals of sessions the person opens with `fleetos hold <program>`
+  (specs/held-sessions.md). `serve.rs` is the holder: one thread, one `poll` over all PTYs and viewers, no timer
+  unless a viewer is behind or a session is ending. `window.rs` is the person's window, raw bytes both ways.
+  `client.rs` finds or starts a holder, `proto.rs` is the wire (kinds are only ever added, since a holder of an
+  older build runs until its last session ends).
+- Sockets are `<home>/held/<build>.sock`, `<build>` a hash of the version and the binary, so a new build starts its
+  own holder. `-ssh` is added for a login over ssh on macOS, whose keychain differs.
+- The holder keeps the last 1 MB of a program's output and its first 16 KB, where it sets its terminal up. A viewer
+  that joins or a window that is used again draws the screen from them with vt100. vt100 has no REP, which Claude Code
+  uses where the terminal has it: `repeat.rs` writes the characters out.
+- `run.rs` is a process between holder and program. A process group with no parent in its session but outside it is
+  orphaned, and SIGTSTP does nothing there: Claude Code said it was suspended and hung.
+- The daemon is in none of this. `fleetos hold` runs before clap and any runtime: its arguments are the program's.
+- Measured on 兴来大人's Mac, release build: a key 62 against 26 microseconds (99 of 100), start 18 against 3 ms with a
+  holder and 84 ms without one, 20 full sessions 17 MB, 100 MB of output 1.00 against 0.92 s in Rex. Run again with
+  `cargo test --release -p fleetos --test held_speed -- --ignored --test-threads 1 --nocapture`.

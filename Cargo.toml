@@ -16,6 +16,7 @@ fleetos-mcp = { path = "crates/mcp" }
 fleetos-adapters = { path = "crates/adapters" }
 fleetos-workers = { path = "crates/workers" }
 fleetos-rex-api = { path = "crates/rex" }
+fleetos-holder = { path = "crates/holder" }
 fleetos-mesh = { path = "crates/mesh" }
 
 clap = { version = "4", features = ["derive"] }

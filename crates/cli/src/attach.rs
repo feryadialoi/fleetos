@@ -42,10 +42,10 @@ pub(crate) fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// The size this terminal asks for: all of it but the status line.
-fn size_frame(rows: u16, cols: u16) -> Vec<u8> {
+fn size_data(rows: u16, cols: u16) -> Vec<u8> {
     let mut data = rows.saturating_sub(1).max(1).to_be_bytes().to_vec();
     data.extend(cols.to_be_bytes());
-    frame(1, &data)
+    data
 }
 
 /// The agent's screen as this terminal shows it.
@@ -57,6 +57,7 @@ struct View {
     /// This terminal's size.
     rows: u16,
     cols: u16,
+    repeats: fleetos_holder::repeat::Repeats,
     /// Send it all at the next draw: the screen or this terminal changed size.
     fresh: bool,
 }
@@ -68,6 +69,7 @@ impl View {
             worker: worker.to_owned(),
             prev: screen.screen().clone(),
             screen,
+            repeats: Default::default(),
             rows,
             cols,
             fresh: true,
@@ -80,13 +82,19 @@ impl View {
         self.fresh = true;
     }
 
+    /// The same for a held session: what it writes next builds on the screen it has.
+    fn reshaped(&mut self, rows: u16, cols: u16) {
+        self.screen.screen_mut().set_size(rows.max(1), cols.max(1));
+        self.fresh = true;
+    }
+
     fn resized(&mut self, rows: u16, cols: u16) {
         (self.rows, self.cols) = (rows, cols);
         self.fresh = true;
     }
 
     fn play(&mut self, bytes: &[u8]) {
-        self.screen.process(bytes);
+        self.screen.process(&self.repeats.expand(bytes));
     }
 
     /// What turns this terminal into the agent's screen and the status line.
@@ -124,9 +132,7 @@ impl View {
         // A thin rule with the name set into it, so it reads as the edge of the agent's screen.
         let mut status = format!("\u{2500}\u{2500} \u{25a3} {} \u{b7} Ctrl-] detach", self.worker);
         if cut {
-            status.push_str(&format!(
-                " \u{b7} its screen is {rows}x{cols}, sized by another viewer: type here to take it"
-            ));
+            status.push_str(" \u{b7} sized for another screen: type to fit it here");
         }
         status.push(' ');
         let status: String = status.chars().take(usize::from(self.cols)).collect();
@@ -172,6 +178,9 @@ pub enum Ended {
 /// fleetosd itself went away (a restart, a crash), it is started again, which brings its
 /// workers back, and this terminal joins the worker anew.
 pub async fn attach(paths: &Paths, worker: &str) -> Result<Ended, String> {
+    if let Some(held) = crate::hold::find(paths, worker) {
+        return attach_held(held, worker).await;
+    }
     // Rejoins in a row that ended within a few seconds: past a few, something is wrong.
     let mut quick = 0;
     loop {
@@ -207,6 +216,93 @@ enum Once {
     Closed,
 }
 
+/// Join a session of the person's own, which the holder keeps (specs/held-sessions.md R-008).
+async fn attach_held(mut held: fleetos_holder::client::Client, name: &str) -> Result<Ended, String> {
+    use fleetos_holder::proto;
+    let (cols, rows) = terminal::size().map_err(|e| format!("not a terminal: {e}"))?;
+    let join = proto::Join {
+        name: name.to_owned(),
+        place: "another terminal".to_owned(),
+        rows: rows.saturating_sub(1).max(1),
+        cols,
+    };
+    match held.ask(proto::JOIN, &join.encode()).map_err(|e| e.to_string())? {
+        (proto::STARTED, _) => {}
+        (_, why) => return Err(String::from_utf8_lossy(&why).into_owned()),
+    }
+    let mut view = View::new(name, rows, cols);
+    let mut out = std::io::stdout();
+    // The screen as it is comes right behind the answer.
+    let (mut sized, mut drawn) = (false, false);
+    while !(sized && drawn) {
+        let (kind, data) = held.answer().map_err(|e| e.to_string())?;
+        sized |= kind == proto::SIZED;
+        drawn |= kind == proto::REPLAY;
+        Wire::Held.show(&mut view, kind, &data);
+    }
+    let rest = held.frames.rest();
+    let stream = held.stream;
+    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let (read, write) = UnixStream::from_std(stream).map_err(|e| e.to_string())?.into_split();
+    terminal::enable_raw_mode().map_err(|e| e.to_string())?;
+    let _ = out.write_all(format!("\x1b[?1049h\x1b]0;{name} \u{b7} Ctrl-] detaches\x07").as_bytes());
+    let _ = out.write_all(&view.draw());
+    let _ = out.flush();
+    let (keys, keys_rx) = Keys::start();
+    let ended = carry(BufReader::new(read), write, keys_rx, view, Wire::Held, rest).await;
+    keys.stop();
+    print!("{RESET}\x1b[?1049l\x1b]0;\x07");
+    let _ = out.flush();
+    let _ = terminal::disable_raw_mode();
+    match ended {
+        Once::Ended(e) => Ok(e),
+        Once::Closed => Err(format!("the connection to {name} closed; see `fleetos held`")),
+    }
+}
+
+/// Who is on the other end: fleetosd with a worker, or the holder with the person's own session.
+#[derive(Clone, Copy)]
+enum Wire {
+    Worker,
+    Held,
+}
+
+impl Wire {
+    fn frame(self, kind: u8, data: &[u8]) -> Vec<u8> {
+        use fleetos_holder::proto;
+        match self {
+            Wire::Worker => frame(kind, data),
+            Wire::Held if kind == 0 => proto::frame(proto::INPUT, data),
+            Wire::Held => proto::frame(proto::SIZE, data),
+        }
+    }
+
+    /// One frame from the other end: whether it says that the program ended.
+    fn show(self, view: &mut View, kind: u8, data: &[u8]) -> bool {
+        use fleetos_holder::proto;
+        let size = || match data {
+            [a, b, c, d] => Some((u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))),
+            _ => None,
+        };
+        match (self, kind) {
+            (Wire::Worker, 0) | (Wire::Held, proto::OUTPUT | proto::REPLAY) => view.play(data),
+            (Wire::Worker, 1) => {
+                if let Some((rows, cols)) = size() {
+                    view.sized(rows, cols);
+                }
+            }
+            (Wire::Held, proto::SIZED) => {
+                if let Some((rows, cols)) = size() {
+                    view.reshaped(rows, cols);
+                }
+            }
+            (Wire::Held, proto::ENDED) => return true,
+            _ => {}
+        }
+        false
+    }
+}
+
 async fn attach_once(paths: &Paths, worker: &str) -> Result<Once, String> {
     let (cols, rows) = terminal::size().map_err(|e| format!("not a terminal: {e}"))?;
     let stream = UnixStream::connect(paths.socket())
@@ -240,7 +336,7 @@ async fn attach_once(paths: &Paths, worker: &str) -> Result<Once, String> {
     print!("\x1b[?1049h\x1b]0;{worker} · Ctrl-] detaches\x07");
     let _ = std::io::stdout().flush();
     let (keys, keys_rx) = Keys::start();
-    let ended = carry(read, write, keys_rx, View::new(worker, rows, cols)).await;
+    let ended = carry(read, write, keys_rx, View::new(worker, rows, cols), Wire::Worker, Vec::new()).await;
     keys.stop();
     print!("{RESET}\x1b[?1049l\x1b]0;\x07");
     let _ = std::io::stdout().flush();
@@ -275,12 +371,13 @@ async fn carry(
     mut write: tokio::net::unix::OwnedWriteHalf,
     mut keys_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut view: View,
+    wire: Wire,
+    // Bytes of a frame not yet whole.
+    mut pending: Vec<u8>,
 ) -> Once {
     let mut resized = signal(SignalKind::window_change()).ok();
     let mut out = std::io::stdout();
     let mut buf = vec![0u8; 64 * 1024];
-    // Bytes of a frame not yet whole.
-    let mut pending: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
             got = read.read(&mut buf) => match got {
@@ -289,13 +386,8 @@ async fn carry(
                     pending.extend_from_slice(&buf[..n]);
                     let got = take_frames(&mut pending);
                     for (kind, data) in &got {
-                        match kind {
-                            0 => view.play(data),
-                            1 if data.len() == 4 => view.sized(
-                                u16::from_be_bytes([data[0], data[1]]),
-                                u16::from_be_bytes([data[2], data[3]]),
-                            ),
-                            _ => {}
+                        if wire.show(&mut view, *kind, data) {
+                            return Once::Ended(Ended::WorkerGone);
                         }
                     }
                     if !got.is_empty() {
@@ -307,18 +399,18 @@ async fn carry(
             Some(bytes) = keys_rx.recv() => {
                 if let Some(at) = detach_at(&bytes) {
                     if at > 0 {
-                        let _ = write.write_all(&frame(0, &bytes[..at])).await;
+                        let _ = write.write_all(&wire.frame(0, &bytes[..at])).await;
                     }
                     return Once::Ended(Ended::Detached);
                 }
-                if write.write_all(&frame(0, &bytes)).await.is_err() {
+                if write.write_all(&wire.frame(0, &bytes)).await.is_err() {
                     return Once::Closed;
                 }
             }
             Some(()) = async { match resized.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
                 if let Ok((cols, rows)) = terminal::size() {
                     view.resized(rows, cols);
-                    let _ = write.write_all(&size_frame(rows, cols)).await;
+                    let _ = write.write_all(&wire.frame(1, &size_data(rows, cols))).await;
                     let _ = out.write_all(&view.draw());
                     let _ = out.flush();
                 }
