@@ -27,6 +27,12 @@ const UNATTENDED: &str = "Unattended scheduled run";
 /// The time limit of a done check on a task without `wall_s`.
 const CHECK_TIMEOUT_S: u64 = 600;
 
+impl WorkerSlot {
+    pub(super) fn kind(&self) -> AgentKind {
+        self.info.kind
+    }
+}
+
 pub(super) struct WorkerSlot {
     info: WorkerInfo,
     commands: mpsc::UnboundedSender<Command>,
@@ -1537,7 +1543,7 @@ impl Daemon {
             )));
         }
         let named = p.name.as_deref().map(name_part).transpose()?;
-        if p.interactive == Some(true) && !matches!(p.kind, AgentKind::Claude | AgentKind::Agy) {
+        if p.interactive == Some(true) && !p.kind.agent().terminal {
             return Err(RpcError::invalid_params(format!(
                 "interactive: only claude and agy run their real TUI as a worker, not {}",
                 p.kind
@@ -1555,10 +1561,8 @@ impl Daemon {
         };
         let effort = p.effort.filter(|e| !e.trim().is_empty());
         if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
-            let instead = match p.kind {
-                AgentKind::Opencode => "; put the variant in the model id (provider/model#variant)",
-                _ => "",
-            };
+            let form = p.kind.agent().variant_id.as_deref();
+            let instead = form.map(|f| format!("; put the variant in the model id ({f})")).unwrap_or_default();
             return Err(RpcError::invalid_params(format!(
                 "effort: {} takes no effort of its own{instead}",
                 p.kind
@@ -1576,8 +1580,8 @@ impl Daemon {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
         let kind = p.kind;
-        // AgentOS runs one model of the person's choice, named in its configuration.
-        if unmapped && kind != AgentKind::Agentos && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
+        // One with a model of the person's choice, named in its own configuration, needs none.
+        if unmapped && !kind.agent().own_model && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
             return Err(RpcError::app(
                 "no_model_for_tier",
                 format!(
@@ -1605,7 +1609,7 @@ impl Daemon {
         let mut out =
             to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
-        let mut notes = Vec::new();
+        let mut notes = crate::agents::notes(kind);
         if unmapped {
             notes.push(format!(
                 "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml, so it runs \
@@ -1670,6 +1674,9 @@ impl Daemon {
         terminal: Option<bool>,
         mcp_all: bool,
     ) -> Result<WorkerInfo, RpcError> {
+        if let Some(why) = crate::agents::no_work(kind, mode.permissions) {
+            return Err(RpcError::app("agent_cannot", why));
+        }
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
             Under::Lineage(lineage) => lineage,
@@ -1978,6 +1985,15 @@ impl Daemon {
         }
     }
 
+    /// The variables an agent of the person's needs beside fleetosd's own.
+    pub(super) fn env_for(&self, kind: AgentKind) -> Vec<(String, String)> {
+        let (env, missing) = crate::agents::env_of(kind.agent());
+        if !missing.is_empty() {
+            eprintln!("fleetosd: {kind} names {}, set neither here nor in the login shell", missing.join(", "));
+        }
+        env
+    }
+
     /// Run the worker process for a persisted row: a new worker, or one resumed after a restart.
     fn launch_worker(
         self: &Arc<Self>,
@@ -1985,6 +2001,9 @@ impl Daemon {
         resume: Option<String>,
         choice: ModelChoice,
     ) -> Result<WorkerInfo, RpcError> {
+        if let Some(why) = crate::agents::no_work(row.kind, row.permissions) {
+            return Err(RpcError::app("agent_cannot", why));
+        }
         // agy and opencode take MCP servers per ACP session; pi needs fleetos in its own config.
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
@@ -2015,6 +2034,7 @@ impl Daemon {
             effort: row.effort.clone(),
             bypass: row.permissions == Permissions::Bypass,
             resume,
+            env: self.env_for(row.kind),
             mcp: attach.then(|| Mcp {
                 exe: self.exe.clone(),
                 env: vec![
@@ -2024,7 +2044,7 @@ impl Daemon {
                 ],
             }),
         };
-        let in_terminal = matches!(row.kind, AgentKind::Claude | AgentKind::Agy)
+        let in_terminal = row.kind.agent().terminal
             && row
                 .terminal
                 .unwrap_or_else(|| self.cfg.workers.terminal.contains(&row.kind));
@@ -2206,7 +2226,7 @@ impl Daemon {
                 };
                 // Its supervisor allowed this tool for the rest of the task.
                 let for_task = self.workers().get(name).and_then(|w| {
-                    w.task_tools.contains(&tool).then(|| (w.commands.clone(), w.info.cwd.clone()))
+                    (w.task_tools.contains(&tool) && !policy::is_unnamed(&tool)).then(|| (w.commands.clone(), w.info.cwd.clone()))
                 });
                 if let Some((commands, cwd)) = for_task {
                     let _ = commands.send(Command::Answer { request, allow: true, note: None });
@@ -4302,6 +4322,8 @@ pub(super) mod tests {
             mesh,
             nudges: nudge::NudgeState::default(),
             sessions: Mutex::default(),
+            own_agents: Mutex::default(),
+            held: Mutex::default(),
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),

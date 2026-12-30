@@ -223,7 +223,7 @@ fn model_from_input(kind: AgentKind, input: &Value) -> Option<String> {
             from_transcript
                 .or_else(|| clean_model(input["modelName"].as_str()).filter(|m| m != "auto"))
         }
-        AgentKind::Pi | AgentKind::Opencode | AgentKind::Agentos => None,
+        _ => None,
     }
 }
 
@@ -293,7 +293,7 @@ fn model_from_line(kind: AgentKind, line: &str) -> Option<String> {
                 .then(|| clean_model(v["model"].as_str()))
                 .flatten()
         }
-        AgentKind::Pi | AgentKind::Opencode | AgentKind::Agentos => None,
+        _ => None,
     }
 }
 

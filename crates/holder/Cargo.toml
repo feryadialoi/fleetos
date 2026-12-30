@@ -1,0 +1,21 @@
+[package]
+name = "fleetos-holder"
+description = "Keeps the terminals of the person's own agent sessions, so a closed window does not end them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+nix = { version = "0.31", features = ["socket"] }
+portable-pty = "0.9"
+rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio", "termios"] }
+signal-hook = "0.3"
+vt100 = "0.16"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

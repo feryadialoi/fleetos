@@ -80,7 +80,8 @@ function composer() {
     const { kind } = picker.value();
     fill(how, String(several), () => [opt(!several, 'One agent', 'It does all of it itself', () => { several = false; draw(); }),
       opt(several, 'Several agents', 'One plans the steps, you agree, then they share the work', () => { several = true; draw(); })]);
-    fill(kinds, kind, () => KINDS.map(([k, name]) => opt(k === kind, name, '', () => { own = true; picker.kind(k); }, null, k)));
+    const can = offered(where.host() || '');
+    fill(kinds, `${kind} ${can.map((k) => AGENTS[k])}`, () => can.map((k) => opt(k === kind, agentName(k), '', () => { own = true; picker.kind(k); }, null, k)));
     whenBox.hidden = several;
     fill(whens, days, () => {
       later.choices = FIRST.includes(days) ? [{ value: '', text: 'Another time' }, ...LATER] : LATER;
@@ -119,6 +120,7 @@ function composer() {
     if (got.plan) select(`plan:${got.plan}`); else if (got.schedule) show('week'); else if (by(got.agent)) select(got.agent);
   });
   draw();
+  addEventListener('agents', draw);
   picker.button.addEventListener('click', () => { own = true; });
   return {
     el: form,

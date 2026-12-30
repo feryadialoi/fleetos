@@ -677,7 +677,7 @@ fn endpoint_from_row(row: &Row<'_>) -> rusqlite::Result<Endpoint> {
     let kind: String = row.get("kind")?;
     Ok(Endpoint {
         name: row.get("name")?,
-        kind: kind.parse().map_err(|e| {
+        kind: AgentKind::stored(&kind).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?,
         project: row.get("project")?,
@@ -815,7 +815,7 @@ impl Store {
                 let kind: String = r.get("kind")?;
                 Ok(Worker {
                     name: r.get("name")?,
-                    kind: kind.parse().map_err(|e| {
+                    kind: AgentKind::stored(&kind).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
                             1,
                             rusqlite::types::Type::Text,

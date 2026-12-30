@@ -1,0 +1,11 @@
+# Tried on 2026-12-30 with 1.0.31.
+name = "GitHub Copilot"
+run = "copilot"
+mark = "◎"
+color = 141
+sign_in = "run `copilot login`"
+
+[acp]
+args = ["--acp"]
+# An account that is not allowed gets "Error: You are not authorized ..." as a normal answer.
+failed = "Error: "

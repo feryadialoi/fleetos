@@ -22,7 +22,7 @@ fn model(kind: AgentKind) -> Option<String> {
         AgentKind::Agy => Some("gemini-3.8-flash-low".into()),
         AgentKind::Opencode => Some("claude-agent/haiku".into()),
         AgentKind::Pi => Some("opencode-go/claude-haiku-5-5".into()),
-        AgentKind::Codex | AgentKind::Agentos => None,
+        _ => None,
     }
 }
 
@@ -70,6 +70,7 @@ async fn exercise(kind: AgentKind, root: std::path::PathBuf) -> Result<String, S
         model: model(kind),
         effort: None,
         resume: None,
+        env: Vec::new(),
         mcp: None,
         user_mcp: Default::default(),
         bypass: false,
@@ -176,6 +177,7 @@ async fn resume_keeps_context_for_each_real_cli() {
             model: model(kind),
             effort: None,
             resume,
+            env: Vec::new(),
             mcp: None,
             user_mcp: Default::default(),
             bypass: false,

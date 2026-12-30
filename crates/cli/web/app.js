@@ -98,6 +98,11 @@ let board = null, ahead = 0, trouble = '', live = false;
 let view = 'work', chosen = null, computer = null;
 const now = () => Date.now() + ahead;
 const by = (id) => board?.agents.find((a) => a.id === id);
+// A held session has another id once its agent registered with FleetOS, and again when that ends.
+// What is open stays with the session: its holder's name for it is kept here by every id it had.
+const heldAs = new Map();
+/** The id of today of what was `id`. */
+const nowOf = (id) => (!id || by(id) ? id : board?.agents.find((a) => a.held && a.held === (id.startsWith('held:') ? id : heldAs.get(id)))?.id ?? id);
 // 'claude.site@laptop' is claude.site, on laptop: said once, not in every name.
 const at = (id) => { const i = id.lastIndexOf('@'), host = id.slice(i + 1); return i > 0 && board?.computers.some((c) => c.id === host) ? [id.slice(0, i), host] : [id, '']; };
 /** What the person calls the computer `id`; '' is the one this page is of. */
@@ -106,6 +111,8 @@ const pc = (id) => { const c = board?.computers.find((x) => x.id === (id || boar
 function short(id) {
   // A session by the title its agent gave it (R-029).
   const s = by(id);
+  if (s?.program) return s.title || `${cap(s.who)} in ${s.project}`;
+  if (id.startsWith('held:')) return 'A session that ended';
   if (s?.session) return s.title || (s.project ? `Session in ${s.project}` : 'Session');
   const [own] = at(id), kind = kindOf(own), rest = kind ? own.slice(kind.length + 1) : own;
   const made = rest.match(/^(.+)\.w(\d+)$/), session = rest.match(/^(.+)\.(\d+)$/);
@@ -153,7 +160,10 @@ async function read() {
     const got = await api('/api/board');
     ahead = got.now - Date.now();
     board = got;
+    for (const a of board.agents) if (a.held) heldAs.set(a.id, a.held);
+    chosen = nowOf(chosen);
     trouble = '';
+    learnAll();
   } catch (e) {
     trouble = e.message;
   }
@@ -171,6 +181,8 @@ async function follow() {
       if (res.status === 401) { read(); return; }
       if (!res.ok) throw new Error(String(res.status));
       live = true; wait = 500;
+      // What changed while it was not connected is not told.
+      here.clear();
       read();
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       for (let rest = ''; ;) {
@@ -189,6 +201,7 @@ async function follow() {
   }
 }
 function heard(got) {
+  if (typeof got.agents === 'string') here.delete(got.agents);
   for (const w of windows.values()) if (w.task && (got.tasks || []).includes(w.task)) w.load();
   windows.get('history')?.heard?.(got.events);
   read();
@@ -228,7 +241,7 @@ const LEAD_FIRST = 60000;
 const needing = () => (board?.needs || []).filter((n) => n.type !== 'approval' || n.mine || now() - n.asked > LEAD_FIRST);
 const NEED = {
   approval: ['Wants to run', 'wait'], proposed: ['New automation', 'wait'], failing: ['Failed', 'fail'],
-  failed: ['Failed', 'fail'], review: ['To review', 'ready'], connect: ['Not connected', 'wait'],
+  failed: ['Failed', 'fail'], review: ['To review', 'ready'], connect: ['Not connected', 'wait'], says: ['Asks you', 'wait'],
   plan_ready: ['Plan to look at', 'wait'], plan_failed: ['No plan', 'fail'], plan_stuck: ['Step failed', 'fail'], plan_done: ['Plan done', 'ready'],
 };
 /** Where what `n` asks for is decided: a page of the list of work. */
@@ -241,6 +254,7 @@ function fillNeed(item, n) {
   if (n.type === 'approval') {
     const answer = (allow, more = {}) => (e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow, ...more }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`);
     said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text));
+    if (n.words) said.push(h('p', {}, `These are ${agentName(kindOf(n.agent))}'s own words. It did not send the command or file itself, so FleetOS cannot check them.`));
     if (!n.mine) said.push(h('p', {}, `${short(n.lead)}, its lead, can answer this too. It has waited ${time(now() - n.asked)}.`));
     const no = () => {
       item.writing = true;
@@ -252,19 +266,23 @@ function fillNeed(item, n) {
       why.focus();
     };
     acts = [btn(n.question ? 'Yes' : 'Allow', answer(true), 'ds-btn-primary'), btn(n.question ? 'No' : 'Deny', no),
-      !n.question && btn(`Allow every ${n.tool} call in this task`, answer(true, { for_task: true }), 'ds-btn-ghost')];
+      !n.question && !n.unnamed && btn(`Allow every ${['execute', 'Bash'].includes(n.tool) ? 'command' : `${n.tool} call`} in this task`, answer(true, { for_task: true }), 'ds-btn-ghost')];
   } else if (n.type === 'failing') {
     said.push(h('p', {}, `${n.count > 1 ? `The last ${n.count} runs failed` : 'The last run failed'}: ${n.text}`));
     if (/\/login|not logged in/i.test(n.text)) said.push(h('p', {}, 'Log in to that agent in a terminal first, then run it again.'));
     acts = [btn('Run it again', (e) => act(e.currentTarget, () => call('schedule', { op: 'run', name: n.schedule }), `${short(n.schedule)} is running`), 'ds-btn-primary'),
       btn('Dismiss', (e) => act(e.currentTarget, () => call('handle', { schedule: n.schedule }), 'Dismissed'))];
+  } else if (n.type === 'says') {
+    // Answered where it asks: in its terminal, by a key.
+    said.push(h('p', { class: 'asks' }, n.text || 'It waits for you.'));
+    acts = [btn('Answer in its terminal', () => [...windows.values()].find((w) => w.el.contains(item.el))?.show('Terminal'), 'ds-btn-primary')];
   } else {
     const failed = n.type === 'failed';
     const done = async () => { for (const task of n.tasks) await call('handle', { task }); };
     said.push(h('p', {}, failed ? `It could not do it: ${n.text}` : 'It is finished. Look at what it reported and changed, then accept it or tell it what to do differently.'));
     acts = [btn(failed ? 'Dismiss' : 'Accept', (e) => act(e.currentTarget, done, 'Moved to History'), 'ds-btn-primary')];
   }
-  const title = n.type === 'approval' ? (n.question ? 'It asks you' : 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
+  const title = n.type === 'says' ? 'It asks you' : n.type === 'approval' ? (n.question ? 'It asks you' : n.words ? 'It asks to do this' : 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
   item.el.dataset.tone = NEED[n.type][1];
   item.el.replaceChildren(h('h3', {}, title), ...said, h('div', { class: 'acts' }, acts.filter(Boolean)));
 }

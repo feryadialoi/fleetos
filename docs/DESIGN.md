@@ -2200,3 +2200,63 @@ what to do (`specs/web-console.md`).
   `session_changed`, which only the page follows. `session_opened` and `session_closed` are followed again:
   the page did not hear them in 0.1.45.
 - The list is Needs you, Working now, Your turn, Quiet, and the page opens on what works.
+
+### 16.47 Held sessions, step 1: the holder and the window (built 2026-12-30)
+
+- `crates/holder` keeps the terminals of sessions the person opens with `fleetos hold <program>`
+  (specs/held-sessions.md). `serve.rs` is the holder: one thread, one `poll` over all PTYs and viewers, no timer
+  unless a viewer is behind or a session is ending. `window.rs` is the person's window, raw bytes both ways.
+  `client.rs` finds or starts a holder, `proto.rs` is the wire (kinds are only ever added, since a holder of an
+  older build runs until its last session ends).
+- Sockets are `<home>/held/<build>.sock`, `<build>` a hash of the version and the binary, so a new build starts its
+  own holder. `-ssh` is added for a login over ssh on macOS, whose keychain differs.
+- The holder keeps the last 1 MB of a program's output and its first 16 KB, where it sets its terminal up. A viewer
+  that joins or a window that is used again draws the screen from them with vt100. vt100 has no REP, which Claude Code
+  uses where the terminal has it: `repeat.rs` writes the characters out.
+- `run.rs` is a process between holder and program. A process group with no parent in its session but outside it is
+  orphaned, and SIGTSTP does nothing there: Claude Code said it was suspended and hung.
+- The daemon is in none of this. `fleetos hold` runs before clap and any runtime: its arguments are the program's.
+- Measured on 兴来大人's Mac, release build: a key 62 against 26 microseconds (99 of 100), start 18 against 3 ms with a
+  holder and 84 ms without one, 20 full sessions 17 MB, 100 MB of output 1.00 against 0.92 s in Rex. Run again with
+  `cargo test --release -p fleetos --test held_speed -- --ignored --test-threads 1 --nocapture`.
+
+### 16.48 Agents are definitions (built 2026-12-30)
+
+- What FleetOS knows of an agent is a file, `crates/proto/agents/<id>.toml`, read into `Agent` (`proto/src/agent.rs`,
+  specs/own-agents.md, step 1): its name, mark, driver, tiers, efforts, and what it can do. `AgentKind` is its id, no
+  longer an enum, and `AgentKind::all` lists them. An agent of a person's own comes in step 2.
+- `workers/src/acp.rs` runs every ACP agent and names none; what differs is in `[acp]` of the definition.
+- Code of its own is left where a CLI has a form of its own: the claude, codex and pi drivers, one-shot turns and their
+  usage (`adapters`), model lists (`models.rs`), the person's MCP servers (`user_mcp.rs`) and hooks (`hook.rs`). The
+  page's names and logos are still in `web/lists.js` and `web.rs`.
+
+### 16.49 Agents of the person's own (built 2026-12-30)
+
+- `agents/<id>.toml` in the FleetOS home is a definition like the built-in ones (`daemon/src/agents.rs`,
+  specs/own-agents.md, step 2). The folder's file events load it at once. A broken file is listed with its line and
+  why, and nothing else stops. A built-in id changes only the fields the file has.
+- `fleetos agent add|list|check|remove`, and "Turn on" on a computer's page, which takes an id and never a command.
+  `check` (`agent_check.rs`) does a real task in an empty folder and keeps the result for that command in
+  `agents/checked/<id>.json`. One that never asked before a command works only with `auto` or `bypass`; what else it
+  lacks is said to who starts it.
+- A question shows the command, path or address of the request's own data. Without it the agent's words are shown as
+  its words, and no allow rule matches them.
+- Checked for real: Gemini CLI 0.38.1 does tasks and asks, and does not take up a session after a restart (its own
+  fault). Copilot and MiMo start, but no task was done with them: the first is refused by its organization's policy, the
+  second needs `mimo auth login`.
+- Logos of Gemini, Copilot, Qwen, Kimi and Cursor: `@lobehub/icons-static-svg` 1.107.0 (MIT).
+
+### 16.50 Held sessions, step 2: joined from everywhere (built 2026-12-30)
+
+- The holder tells who sends `WATCH` of every change (`CHANGED`): its sessions, whether each writes, and what it said of
+  itself. fleetosd (`server/held.rs`) listens to every holder and finds a new one by the file events of `<home>/held`,
+  so nothing asks by a timer. It keeps none of it: after a restart it hears it again.
+- A program writes when its output goes on for 300 ms and is quiet after 700 ms without any; the echo of a key does not
+  count. An agent with a `fleetos mcp` is its session on the page, which says itself whether it works. Another program is a card
+  `held:<name>[@computer]`.
+- `attach` takes a held session like a terminal worker, also over the mesh. fleetosd draws the screen (vt100) and sends
+  that first, not the megabyte the holder kept. Only the person may join: a process under a held session is refused.
+- `fleetos report working|waiting|done` finds its session from its process and is kept by the holder, so a restart of
+  fleetosd loses nothing. `waiting` is under "Needs you" until the person types to it.
+- The page shows the screen in the size it has, smaller when it does not fit; typing fits it to the page.
+- A holder of a build before this one knows no `WATCH`: its sessions can be joined, but are not on the page.

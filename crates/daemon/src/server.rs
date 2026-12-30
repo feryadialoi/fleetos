@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fleetos_adapters as adapters;
-use fleetos_proto::{Address, AgentKind, Envelope, MessageKind, ModelChoice, Tier};
+use fleetos_proto::{Address, AgentKind, Envelope, MessageKind, ModelChoice, Permissions, Tier};
 use fleetos_store::{NewEndpoint, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,6 +28,8 @@ mod identity;
 mod live;
 mod mesh;
 mod nudge;
+mod held;
+mod own_agents;
 mod owner;
 mod page;
 mod policy;
@@ -46,7 +48,7 @@ mod user_mcp;
 
 pub use page::{Page, PageHost};
 
-pub use policy::{Parsed, Subject, parse, subject};
+pub use policy::{Parsed, Subject, is_unnamed, only_words, parse, subject};
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -98,6 +100,8 @@ struct Daemon {
     nudges: nudge::NudgeState,
     /// Follows Claude Code's own list of running sessions (sessions.rs).
     sessions: Mutex<Option<notify::RecommendedWatcher>>,
+    own_agents: Mutex<own_agents::Own>,
+    held: Mutex<held::Holders>,
     /// Woken agents kept up between asks (DESIGN.md section 16.9).
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
@@ -244,6 +248,8 @@ pub async fn serve_with_page(
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     }
 
+    // Before the config, which can name them.
+    crate::agents::load(&paths.home);
     let cfg = Config::load(&paths.config()).map_err(ServeError::Config)?;
     let live = live::LiveConfig::new(paths.config(), live::Live::from_config(&cfg));
     let exe = std::env::current_exe()?;
@@ -284,6 +290,8 @@ pub async fn serve_with_page(
         mesh,
         nudges: nudge::NudgeState::default(),
         sessions: Mutex::default(),
+        own_agents: Mutex::default(),
+        held: Mutex::default(),
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
         answering: exchange::Answering::default(),
@@ -300,6 +308,9 @@ pub async fn serve_with_page(
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
     });
+    // Before the workers, which may be of an agent of the person's.
+    daemon.follow_agents();
+    daemon.follow_held();
     // Before the mesh, which must know from its first call whether this computer is standalone.
     daemon.restore_page();
     daemon.start_mesh()?;
@@ -594,8 +605,8 @@ impl Daemon {
                 // From a good answer on, the connection carries a terminal worker's PTY.
                 Ok((req, Ok(()))) if req.method == "attach" => {
                     let id = req.id.clone();
-                    match self.attach_target(req.params) {
-                        Ok((term, p)) => {
+                    match self.attach_target(req.params).await {
+                        Ok((target, p)) => {
                             let mut buf = serde_json::to_vec(&response(id, Ok(json!({ "ok": true }))))
                                 .map_err(std::io::Error::other)?;
                             buf.push(b'\n');
@@ -605,7 +616,7 @@ impl Daemon {
                             // who types a prompt (specs/typed-prompt.md R-001).
                             let person = caller.as_ref().is_some_and(identity::Caller::is_person);
                             return self
-                                .attached(term, p, person, lines.into_inner(), write)
+                                .attached(target, p, person, lines.into_inner(), write)
                                 .await;
                         }
                         Err(e) => response(id, Err(e)),
@@ -655,6 +666,7 @@ impl Daemon {
             "ping" => Ok(json!("pong")),
             "register" => self.register(params(req.params)?, registered),
             "peers" => self.peers(params(req.params)?).await,
+            "held" => self.held_list(&req.params),
             "hosts" => self.hosts(),
             "pair" => self.pair(req.params),
             "unpair" => self.unpair(req.params),
@@ -688,6 +700,7 @@ impl Daemon {
             "trigger" => self.trigger(&req.params),
             "github" => self.github(&req.params),
             "hook" => self.hook(&req.params),
+            "settings" if req.params["op"] == json!("try_agent") => self.try_agent(&req.params).await,
             "settings" => self.settings(&req.params),
             "github_connect" => self.github_connect(&req.params).await,
             "plan" => self.plan(params(req.params)?).await,
@@ -1057,6 +1070,11 @@ impl Daemon {
         to: &Address,
         caller: Option<&str>,
     ) -> Result<WakeJob, RpcError> {
+        // A woken agent answers without tools that need approval, so it has to ask for them.
+        let cannot = |kind: AgentKind| match crate::agents::no_work(kind, Permissions::Ask) {
+            Some(why) => Err(RpcError::app("agent_cannot", why)),
+            None => Ok(()),
+        };
         let me = match caller {
             Some(c) => Some(store.endpoint(c).map_err(store_err)?.ok_or_else(|| {
                 RpcError::app("unknown_caller", format!("no endpoint named {c}"))
@@ -1071,6 +1089,7 @@ impl Daemon {
                 let cwd = ep.cwd.clone().ok_or_else(|| {
                     RpcError::app("no_cwd", format!("{name} has no known working directory"))
                 })?;
+                cannot(ep.kind)?;
                 let fresh = ep.session.is_none() && adapters::accepts_session_id(ep.kind);
                 Ok(WakeJob {
                     endpoint: ep.name,
@@ -1085,6 +1104,7 @@ impl Daemon {
                 project,
                 host: None,
             } => {
+                cannot(*kind)?;
                 let (project, cwd) = match (&me, project) {
                     // A local sender: its own project unless it names one.
                     (Some(me), project) => {

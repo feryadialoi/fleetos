@@ -838,3 +838,50 @@ fn a_standalone_computer_is_controlled_by_no_other() {
     let got = a.tool("fleetos_status", ask);
     assert!(got["isError"] != json!(true), "allowed again without pairing anew: {got}");
 }
+
+// spec: own-agents.AC-012
+// spec: own-agents.AC-014
+#[test]
+fn a_computer_says_which_agent_it_lacks_and_runs_no_command_of_another() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stays = dir.path().join("stays.sh");
+    common::write_script(&stays, "#!/bin/sh\nwhile read -r line; do :; done\n");
+    let (a_home, b_home, a_fp) = paired(dir.path(), &format!("[programs]\nclaude = \"{}\"\n", stays.display()));
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    fleetos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&fleetos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    // Only `a` has this agent.
+    std::fs::create_dir_all(a_home.join("agents")).expect("folder");
+    std::fs::write(a_home.join("agents/goose.toml"), "run = \"/bin/cat\"\n").expect("file");
+
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
+    b.tool("fleetos_whoami", json!({}));
+    let sent = a.tool("fleetos_ask", json!({ "to": "goose@@vps", "text": "hello" }));
+    let back = a.tool("fleetos_wait", json!({ "thread": sent["thread"], "timeout_s": 20 }));
+    let said = back["messages"][0]["text"].as_str().unwrap_or_default();
+    assert_eq!(back["messages"][0]["kind"], json!("error"), "{back}");
+    assert!(said.contains("has no agent called goose"), "{back}");
+    a.tool("fleetos_send", json!({ "to": "pi@@vps", "text": "still there?" }));
+    let got = b.tool("fleetos_wait", json!({ "timeout_s": 20 }));
+    assert_eq!(got["messages"][0]["text"], json!("still there?"), "{got}");
+
+    // A command sent along is no part of what a spawn takes.
+    let marker = dir.path().join("ran");
+    let command = format!("touch {}", marker.display());
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let client = fleetos_daemon::Client::new(fleetos_daemon::Paths::new(&a_home));
+    let spawn = |kind: &str| {
+        rt.block_on(client.call("spawn", json!({ "as": "human", "host": "vps", "kind": kind, "cwd": dir.path(),
+            "program": command, "run": command, "acp": command, "env": { "PATH": dir.path() } })))
+    };
+    assert!(spawn("goose").is_err(), "an agent only the other computer has");
+    spawn("claude").expect("its own claude");
+    until("the worker being up", 20, || {
+        fleetos(&b_home, &["status"]).as_array().is_some_and(|w| w.len() == 1)
+    });
+    assert!(!marker.exists(), "a command of another computer ran");
+}

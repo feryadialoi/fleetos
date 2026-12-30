@@ -7,9 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23"
 fleetos-adapters.workspace = true
 fleetos-proto.workspace = true
 fleetos-store.workspace = true
+fleetos-holder.workspace = true
 fleetos-workers.workspace = true
 fleetos-rex-api.workspace = true
 fleetos-mesh.workspace = true
@@ -28,6 +30,7 @@ toml_edit.workspace = true
 time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["process", "signal"] }
 uuid.workspace = true
+vt100 = "0.16"
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }

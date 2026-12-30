@@ -1,0 +1,14 @@
+name = "Pi"
+run = "pi"
+driver = "pi"
+mark = "π"
+color = 220
+efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+models = ["--list-models"]
+tools = "own"
+asks = false
+steers = true
+own_model = false
+one_shot = true
+warm = false
+on_page = false

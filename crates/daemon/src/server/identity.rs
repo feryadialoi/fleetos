@@ -190,13 +190,20 @@ impl Daemon {
             "attach" => {
                 let worker = req.params.get("worker").and_then(Value::as_str).unwrap_or("");
                 // On a computer that joined this one, only its owner acts.
-                let there = req.params.get("host").is_some();
+                let there = req.params.get("host").is_some_and(|h| !h.is_null());
+                let held = self.held_named(worker).is_some();
                 let allowed = match &who {
-                    Caller::Free => true,
+                    // A program in a held session that never said it is an agent may be one.
+                    Caller::Free => !(held || there) || !self.under_held(peer),
+                    // Only the person joins what they opened themselves.
+                    _ if held => false,
                     _ if there => false,
                     Caller::Worker(w) => self.is_above(w, worker),
                     Caller::Agent(names) => names.iter().any(|n| self.is_above(n, worker)),
                 };
+                if !allowed && (held || matches!(who, Caller::Free)) {
+                    return Err(refused(format!("only the person joins {worker}, from a terminal of their own")));
+                }
                 if !allowed {
                     return Err(refused(format!(
                         "{} is not above {worker}, so it may not join its terminal",

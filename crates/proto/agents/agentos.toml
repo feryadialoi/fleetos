@@ -1,0 +1,17 @@
+name = "AgentOS"
+run = "agentos"
+driver = "acp"
+mark = "■"
+color = 63
+models = ["models", "list"]
+tools = "none"
+one_shot = true
+warm = false
+
+# Checked on 2026-12-29 with 0.1.43. It always asks before changes and commands, and has no flag for
+# bypass, so its requests are allowed by FleetOS then.
+[acp]
+args = ["acp"]
+set_model = "option"
+# Its titles hold text the model wrote; the name of the tool is beside them.
+tool = "name"

@@ -1,0 +1,9 @@
+# Tried on 2026-12-30 with 0.38.1: a whole task, asking before a command and a file. Its requests
+# have no input: the command is only in the title.
+name = "Gemini CLI"
+run = "gemini"
+acp = "gemini --acp"
+provider = "Google"
+mark = "✦"
+color = 75
+sign_in = "run `gemini` once"

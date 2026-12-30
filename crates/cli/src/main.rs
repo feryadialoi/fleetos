@@ -1,8 +1,10 @@
 //! The `fleetos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod agent;
 mod attach;
 mod bench;
 mod events;
+mod hold;
 mod hook;
 mod login;
 mod models;
@@ -12,6 +14,7 @@ mod run;
 mod version;
 mod schedule;
 mod script;
+mod shell;
 mod stats;
 mod top;
 mod update;
@@ -58,6 +61,32 @@ struct Cli {
     /// None: the console, in a terminal; the help, elsewhere (DESIGN.md 16.33).
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum HeldCmd {
+    /// End a session, as closing its terminal used to.
+    End { name: String },
+}
+
+#[derive(Subcommand)]
+enum ShellCmd {
+    /// Add a function for each agent to your zsh, bash or fish start file, after showing it.
+    Install {
+        /// Agents by their id, such as `gemini` (fleetos agent list).
+        #[arg(default_value = "claude")]
+        agents: Vec<String>,
+    },
+    /// Take them out again, or only those of these agents.
+    Remove { agents: Vec<String> },
+}
+
+/// What a program says of itself.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Says {
+    Working,
+    Waiting,
+    Done,
 }
 
 #[derive(Subcommand)]
@@ -180,7 +209,8 @@ enum Cmd {
     /// its supervisor. Other kinds run headless and show only in `fleetos console`.
     #[command(display_order = 2)]
     Spawn {
-        #[arg(long)]
+        /// One of `fleetos agent list`. With --host, one of that computer.
+        #[arg(long, value_parser = AgentKind::stored)]
         kind: AgentKind,
         /// Working directory; defaults to the current one. Required with --host.
         #[arg(long)]
@@ -513,8 +543,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Join a terminal worker's live screen from this terminal: watch it, type to it, answer
-    /// its dialogs. Ctrl-] detaches and leaves it running.
+    /// Join a session of yours (`fleetos held`) or a terminal worker from this terminal: watch
+    /// it, type to it, answer its dialogs. Ctrl-] detaches and leaves it running. `name@computer`
+    /// is one on a computer that joined this one.
     #[command(display_order = 12)]
     Attach { worker: String },
     /// Start Claude Code with FleetOS messages pushed into it the moment they arrive (a Claude
@@ -523,6 +554,59 @@ enum Cmd {
     Claude {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Run an agent in this window so that it can be joined from elsewhere and goes on when the
+    /// window is closed. `fleetos shell install` does it for every `claude` you type.
+    #[command(display_order = 13)]
+    Hold {
+        program: std::ffi::OsString,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Your own sessions that can be joined with `fleetos attach`.
+    #[command(display_order = 13)]
+    Held {
+        #[command(subcommand)]
+        cmd: Option<HeldCmd>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The agents FleetOS can use here: add one, take it away, or check what works with it.
+    #[command(display_order = 12)]
+    Agent {
+        #[command(subcommand)]
+        cmd: agent::AgentCmd,
+    },
+    /// For an agent in a terminal: what its card in FleetOS says. Called by the agent, or by one
+    /// of its hooks. Does nothing outside `fleetos hold`.
+    #[command(display_order = 14)]
+    Report {
+        state: Says,
+        /// What it works on. Stays until another is given.
+        #[arg(long, default_value = "")]
+        title: String,
+        /// What it asks or tells the person.
+        #[arg(long, default_value = "")]
+        message: String,
+        /// The command that opens this session again after it ended.
+        #[arg(long, value_name = "COMMAND", default_value = "")]
+        resume: String,
+    },
+    /// Make the `claude`, or another agent, that you type a session that can be joined from
+    /// elsewhere.
+    #[command(display_order = 13)]
+    Shell {
+        #[command(subcommand)]
+        cmd: ShellCmd,
+    },
+    /// Keeps the terminals of `fleetos hold`, which starts it.
+    #[command(hide = true)]
+    Holder {
+        #[arg(long)]
+        serve: bool,
+        /// Be the parent of this program in its terminal.
+        #[arg(last = true)]
+        run: Vec<std::ffi::OsString>,
     },
     /// Print a terminal worker's screen as it is now.
     #[command(hide = true)]
@@ -599,7 +683,34 @@ enum ConfigCmd {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // A held program's arguments are its own: `--help` and `--` among them are not for clap.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "hold")
+        && let Some(program) = args.next().filter(|p| !p.to_string_lossy().starts_with('-'))
+    {
+        return hold::hold(program, args.collect());
+    }
+    // The person's own agents, which an argument can name.
+    fleetos_daemon::agents::start();
+    let mut cli = Cli::parse();
+    // In the way of every `claude`, so before anything else is set up.
+    match cli.cmd {
+        Some(Cmd::Hold { program, args }) => return hold::hold(program, args),
+        Some(Cmd::Holder { serve, run }) => return hold::holder(serve, run),
+        Some(Cmd::Held { cmd: Some(HeldCmd::End { name }), .. }) => return hold::end(&name),
+        Some(Cmd::Held { json, .. }) => return hold::list(json),
+        Some(Cmd::Report { state, title, message, resume }) => {
+            let state = match state {
+                Says::Working => "working",
+                Says::Waiting => "waiting",
+                Says::Done => "done",
+            };
+            return hold::report(state, title, message, resume);
+        }
+        Some(Cmd::Shell { cmd: ShellCmd::Install { agents } }) => return shell::install(&agents),
+        Some(Cmd::Shell { cmd: ShellCmd::Remove { agents } }) => return shell::remove(&agents),
+        other => cli.cmd = other,
+    }
     // Read while the process has one thread, as it can only be read safely then. The daemon's
     // day of the token budget starts at this zone's midnight.
     let zone = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
@@ -614,7 +725,7 @@ fn main() -> ExitCode {
     };
     match cmd {
         Cmd::Kinds => {
-            for k in AgentKind::ALL {
+            for k in AgentKind::all() {
                 println!("{k}");
             }
             ExitCode::SUCCESS
@@ -979,6 +1090,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             events::run(Client::new(paths), follow, worker, kinds, json).await
         }
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Agent { cmd } => agent::run(cmd).await,
         Cmd::Models { kind, json } => {
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);
@@ -1070,7 +1182,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
         }
         Cmd::Attach { worker } => match attach::attach(&paths, &worker).await {
             Ok(attach::Ended::Detached) => {
-                println!("detached from {worker}; it keeps running");
+                println!("Detached from {worker}; it keeps running.");
                 ExitCode::SUCCESS
             }
             Ok(attach::Ended::WorkerGone) => {
@@ -1132,7 +1244,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             )
             .await
         }
-        Cmd::Kinds
+        Cmd::Hold { .. }
+        | Cmd::Held { .. }
+        | Cmd::Holder { .. }
+        | Cmd::Shell { .. }
+        | Cmd::Report { .. }
+        | Cmd::Kinds
         | Cmd::Remark
         | Cmd::Parse { .. }
         | Cmd::Console { .. }

@@ -2,6 +2,7 @@
 //! worker, a task, a steer, a note or a schedule, and the calls they make. The drawing is
 //! pure, as in `view`, so a test reads a frame without a terminal.
 
+use fleetos_proto::AgentKind;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -201,7 +202,10 @@ pub struct Form {
     models: Option<Value>,
 }
 
-const KINDS: &[&str] = &["claude", "codex", "agy", "opencode", "pi", "agentos"];
+fn kinds() -> Vec<&'static str> {
+    AgentKind::workers().into_iter().map(AgentKind::as_str).collect()
+}
+
 const TIERS: &[&str] = &["standard", "fast", "deep"];
 /// How often a schedule runs, as fleetosd reads plain words (`cron::to_cron`).
 const REPEATS: &[&str] = &[
@@ -231,7 +235,7 @@ impl Form {
         Form {
             title: "New worker".into(),
             fields: vec![
-                pick("kind", KINDS, "claude"),
+                pick("kind", &kinds(), "claude"),
                 pick("tier", TIERS, "standard"),
                 model_field(),
                 effort_field(),
@@ -327,7 +331,7 @@ impl Form {
                     "command: an agent's prompt when it fails (optional)",
                     false,
                 ),
-                pick("kind", KINDS, "claude"),
+                pick("kind", &kinds(), "claude"),
                 pick("tier", TIERS, "fast"),
                 model_field(),
                 effort_field(),
@@ -373,7 +377,7 @@ impl Form {
         self.models_for = Some(kind.clone());
         self.models = None;
         let effort_at = self.fields.iter().position(|f| f.label == "effort");
-        match (matches!(kind.as_str(), "opencode" | "agentos"), effort_at) {
+        match (kind.parse::<AgentKind>().is_ok_and(|k| k.agent().efforts.is_empty()), effort_at) {
             (true, Some(i)) => {
                 self.fields.remove(i);
                 if self.at > i {
@@ -449,6 +453,15 @@ impl Form {
                 Some("command") if empty("run") => at("run"),
                 _ => None,
             })
+    }
+
+    /// An agent of another computer, which this one may not have.
+    pub fn offer_kind(&mut self, kind: &str) {
+        if let Some(f) = self.fields.iter_mut().find(|f| f.label == "kind")
+            && !f.choices.iter().any(|c| c == kind)
+        {
+            f.choices.push(kind.to_owned());
+        }
     }
 
     /// Fill the field `label`; a choice takes only one of its choices.

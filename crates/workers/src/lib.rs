@@ -18,12 +18,14 @@ mod codex;
 mod pi;
 #[cfg(unix)]
 pub mod terminal;
+pub mod probe;
 
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use fleetos_proto::AgentKind;
+use fleetos_proto::agent::Driver;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -72,6 +74,8 @@ pub struct Spec {
     /// Existing agent session to continue after a daemon restart.
     pub resume: Option<String>,
     pub mcp: Option<Mcp>,
+    /// Variables the agent needs that fleetosd's own environment lacks.
+    pub env: Vec<(String, String)>,
     /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
@@ -279,11 +283,12 @@ impl Turn {
 }
 
 pub fn protocol(spec: &Spec) -> Box<dyn Protocol> {
-    match spec.kind {
-        AgentKind::Agy | AgentKind::Opencode | AgentKind::Agentos => Box::new(acp::Acp::new(spec)),
-        AgentKind::Claude => Box::new(claude::Claude::new(spec)),
-        AgentKind::Codex => Box::new(codex::Codex::new(spec)),
-        AgentKind::Pi => Box::new(pi::Pi::new(spec)),
+    match spec.kind.agent().driver {
+        // One that is only held is refused before it gets here.
+        Driver::Acp | Driver::Held => Box::new(acp::Acp::new(spec)),
+        Driver::Claude => Box::new(claude::Claude::new(spec)),
+        Driver::Codex => Box::new(codex::Codex::new(spec)),
+        Driver::Pi => Box::new(pi::Pi::new(spec)),
     }
 }
 
@@ -300,20 +305,13 @@ pub(crate) fn go_on_after_denial(why: &str) -> String {
 
 /// Whether `Command::Steer` changes the running turn in place rather than interrupting it.
 pub fn native_steer(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Codex | AgentKind::Pi)
+    kind.agent().steers
 }
 
 /// Whether the agent asks its host before risky tool calls. pi runs tools without asking a
 /// host; opencode asks for shell commands and edits because its driver configures it to.
 pub fn asks_approval(kind: AgentKind) -> bool {
-    matches!(
-        kind,
-        AgentKind::Claude
-            | AgentKind::Codex
-            | AgentKind::Agy
-            | AgentKind::Opencode
-            | AgentKind::Agentos
-    )
+    kind.agent().asks
 }
 
 /// A running worker: send commands, receive events. Dropping `commands` or calling `kill`
@@ -401,14 +399,12 @@ pub fn provider(kind: AgentKind, model: Option<&str>) -> String {
         "google" => Some("Google"),
         _ => None,
     };
-    match kind {
-        AgentKind::Claude => "Anthropic".into(),
-        AgentKind::Codex => "OpenAI".into(),
-        AgentKind::Agy => match model {
-            Some(m) if m.to_ascii_lowercase().starts_with("claude") => "Anthropic".into(),
-            _ => "Google".into(),
-        },
-        _ => match model.and_then(|m| m.split_once('/')).map(|(p, _)| p) {
+    let agent = kind.agent();
+    let lower = model.unwrap_or_default().to_ascii_lowercase();
+    let of_model = agent.provider_of.iter().find(|(start, _)| lower.starts_with(start.as_str()));
+    match of_model.map(|(_, p)| p).or(agent.provider.as_ref()) {
+        Some(p) => p.clone(),
+        None => match model.and_then(|m| m.split_once('/')).map(|(p, _)| p) {
             Some(p) if !p.is_empty() => known(p).unwrap_or(p).into(),
             _ => "unknown".into(),
         },
@@ -419,6 +415,7 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(proto.args())
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
@@ -831,6 +828,7 @@ mod tests {
             effort: None,
             resume: None,
             mcp: None,
+            env: Vec::new(),
             user_mcp: UserMcp::default(),
             bypass: false,
         }

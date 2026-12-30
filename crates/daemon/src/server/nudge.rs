@@ -140,7 +140,7 @@ impl Pane {
 /// Agents whose hooks cannot start a turn while the session is idle, so an ask needs a pane
 /// nudge. Claude (`asyncRewake`), pi and opencode (their extensions) wake themselves.
 pub(super) fn needs_pane_nudge(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Agy)
+    kind.agent().pane_nudge
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,6 +202,14 @@ impl NudgeState {
             }
         }
         out
+    }
+
+    /// Each registered endpoint with the processes above its `fleetos mcp`, the latest first.
+    pub(super) fn chains(&self) -> Vec<(String, Vec<u32>)> {
+        let map = lock(&self.lineage);
+        let mut all: Vec<_> = map.iter().collect();
+        all.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        all.into_iter().map(|(name, (_, pids))| (name.clone(), pids.clone())).collect()
     }
 
     /// The endpoint went away: forget it and end its watch.

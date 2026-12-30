@@ -159,10 +159,18 @@ fn parse_login_path(out: &str) -> Option<String> {
 /// absolute path, the shell fails, prints nothing usable, or takes longer than the bound (it is
 /// then killed with its process group). Blocking: run it off the async threads.
 pub fn login_shell_path() -> Option<String> {
+    login_shell_var("PATH")
+}
+
+/// The same for any variable. `name` is the name of one: letters, digits and `_`.
+pub fn login_shell_var(name: &str) -> Option<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
     use std::os::unix::process::CommandExt;
     let shell = std::env::var_os("SHELL").filter(|s| Path::new(s).is_absolute())?;
     let mut child = Command::new(shell)
-        .args(["-l", "-c", &format!("printf '\\n{MARKER}%s\\n' \"$PATH\"")])
+        .args(["-l", "-c", &format!("printf '\\n{MARKER}%s\\n' \"${name}\"")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

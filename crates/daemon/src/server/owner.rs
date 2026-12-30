@@ -24,8 +24,8 @@ pub(super) const COMPUTER: &str = "computer";
 
 /// What the owner may call on a joined computer: what the console calls. Pairing, login and
 /// standalone are not among them: who controls a computer is decided on that computer.
-const CALLS: [&str; 31] = [
-    "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "handle", "handled",
+const CALLS: [&str; 32] = [
+    "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "handle", "handled", "held",
     "kill", "limits", "github_connect", "models", "peers", "plan", "result", "schedule", "screen", "script_run", "scripts", "settings",
     "send", "spawn", "stats", "status", "steer", "tasks", "trigger", "usage", "watch",
 ];
@@ -71,7 +71,7 @@ pub(super) struct SessionParams {
 /// How long a joined computer has to open a terminal.
 const OPEN_WITHIN: Duration = Duration::from_secs(10);
 /// Kind of the frame that says why a terminal closes.
-const WHY: u8 = 2;
+pub(super) const WHY: u8 = 2;
 
 /// Carry the terminal of a worker on a joined computer between it and the viewer here, until
 /// either side ends it. Whole frames, so that the last one can say that the connection was lost.
@@ -157,7 +157,7 @@ impl Daemon {
         self.is_joined(label)?;
         let lost = |why: String| RpcError::app("host_unreachable", why);
         let conn = self.mesh.connection(label).ok_or_else(|| lost(format!("{label} is not connected")))?;
-        let req = json!({ "op": "terminal", "worker": params["worker"], "rows": params["rows"], "cols": params["cols"] });
+        let req = json!({ "op": "terminal", "worker": params["worker"], "rows": params["rows"], "cols": params["cols"], "from": params["from"] });
         let (answer, stream) = tokio::time::timeout(OPEN_WITHIN, fleetos_mesh::open(&conn, &req))
             .await
             .map_err(|_| lost(format!("{label} did not answer")))?
@@ -175,9 +175,12 @@ impl Daemon {
     pub(super) async fn on_terminal(self: &Arc<Self>, from: &str, conn: &Connection, req: Value, stream: Open) {
         let Open { mut send, recv } = stream;
         // Only these: the pane and server of a Rex are this computer's own to name.
-        let wanted = json!({ "worker": req["worker"], "rows": req["rows"], "cols": req["cols"] });
+        let wanted = json!({ "worker": req["worker"], "rows": req["rows"], "cols": req["cols"], "from": req["from"] });
         let got = if req["op"] == json!("terminal") {
-            self.owner_may(from, conn).and_then(|()| self.attach_target(wanted))
+            match self.owner_may(from, conn) {
+                Ok(()) => self.attach_target(wanted).await,
+                Err(e) => Err(e),
+            }
         } else {
             Err(RpcError::method_not_found(req["op"].as_str().unwrap_or("")))
         };
@@ -185,9 +188,9 @@ impl Daemon {
         if send.write_all(format!("{answer}\n").as_bytes()).await.is_err() {
             return;
         }
-        if let Ok((term, p)) = got {
+        if let Ok((target, p)) = got {
             // Their keys are a person's, as typed in a terminal of this computer.
-            let _ = self.attached(term, p, true, recv, send).await;
+            let _ = self.attached(target, p, true, recv, send).await;
         }
     }
 
