@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
-use common::{DaemonGuard, stop_daemon, write_script};
+use common::{DaemonGuard, Mcp, stop_daemon, write_script};
 
 /// Answers every task at once, as `claude -p` with stream-json does.
 const CLAUDE: &str = r#"#!/bin/sh
@@ -81,6 +81,8 @@ impl Fleet {
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         c.env("FLEETOS_HOME", &self.home)
+            // Not the sessions of whoever runs the tests.
+            .env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude"))
             .env_remove("FLEETOS_ENDPOINT")
             .env_remove("FLEETOS_WORKER")
             .stderr(Stdio::null());
@@ -471,4 +473,35 @@ fn another_website_cannot_use_the_standalone_page() {
     };
     assert_eq!(socket("https://evil.example"), 403);
     assert_eq!(socket(&format!("http://{host}")), 101);
+}
+
+// spec: web-console.AC-034
+#[test]
+fn a_session_has_the_title_and_turn_its_agent_gives() {
+    let f = Fleet::new();
+    let sessions = f.dir.path().join("claude/sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions");
+    // This process plays Claude Code: the session's `fleetos mcp` is its child. So a page started
+    // here would be an agent's and get no board; board.rs tests what it makes of this.
+    let file = sessions.join(format!("{}.json", std::process::id()));
+    let write = |v: Value| std::fs::write(&file, v.to_string()).expect("write");
+    write(json!({ "name": "home-3f", "nameSource": "derived", "status": "idle", "statusUpdatedAt": 1 }));
+    let _daemon = f.daemon();
+    let _mcp = Mcp::start(&f.home, "claude", "home", f.cwd());
+    let session = || f.call("peers", json!({})).expect("peers")[0].clone();
+    wait_for("the session", || session()["working"] == json!(false));
+    assert_eq!((&session()["title"], &session()["since"]), (&json!(null), &json!(null)));
+    let told = json!({ "name": "Alibaba migration", "nameSource": "auto", "status": "busy",
+        "statusUpdatedAt": 1_798_600_000_000_i64, "promptedAt": 1_798_600_000_000_i64 });
+    write(told.clone());
+    wait_for("its title and turn", || session()["working"] == json!(true));
+    assert_eq!((&session()["title"], &session()["since"]), (&json!("Alibaba migration"), &json!("2026-12-30T03:06:40Z")));
+    let mut ended = told;
+    ended["status"] = json!("idle");
+    ended["statusUpdatedAt"] = json!(1_798_600_060_000_i64);
+    write(ended);
+    wait_for("the end of its turn", || session()["working"] == json!(false));
+    assert_eq!(session()["since"], json!("2026-12-30T03:07:40Z"));
+    let got = f.call("events", json!({ "kinds": ["session_changed"], "timeout_s": 0 })).expect("events");
+    assert!(got["events"].as_array().is_some_and(|l| l.len() >= 3), "{got}");
 }

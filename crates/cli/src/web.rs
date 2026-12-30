@@ -1304,6 +1304,9 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
             .iter()
             .filter(|k| !crate::top::KINDS.contains(k)),
     );
+    // Sessions that open, close, or get a title or a turn.
+    kinds.extend(events::SESSIONS);
+    kinds.push("session_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,

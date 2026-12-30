@@ -48,7 +48,7 @@ function placePicker({ changed }) {
   function draw() {
     if (!board) return;
     const all = places(), several = all.length > 1;
-    const known = board.projects.map((p) => `new:${p.host || ''}|${p.cwd}`).sort((a, b) => all.findIndex((p) => p.id === split(a)[0]) - all.findIndex((p) => p.id === split(b)[0]));
+    const known = [...board.projects].sort((a, b) => b.used - a.used).map((p) => `new:${p.host || ''}|${p.cwd}`);
     const last = [...new Set([...used.filter(holds), ...known.filter(holds)])].slice(0, LAST);
     // The order of the chips stays while one goes from one to the other.
     if (value && holds(value) && !last.includes(value)) last[last.length < LAST ? last.length : LAST - 1] = value;
@@ -105,7 +105,9 @@ function placePicker({ changed }) {
       const now = JSON.stringify([board.projects, board.computers.map((c) => [c.id, c.name, c.joined, c.away])]);
       if (now === key) return;
       key = now;
-      const first = places().map((p) => board.projects.find((q) => (q.host || '') === p.id)).find(Boolean);
+      // The folder used last; on a server's page that of a laptop, when one joined.
+      const offered = [...board.projects].filter((p) => holds(`new:${p.host || ''}|${p.cwd}`)).sort((a, b) => b.used - a.used);
+      const first = (board.me && offered.find((p) => p.host)) || offered[0];
       if (holds(wanted)) value = wanted;
       // Also when the first laptop joins while work still aims at the server.
       else if (!holds(value) || (!busy && board.me && !host() && first?.host)) value = first ? `new:${first.host || ''}|${first.cwd}` : '';

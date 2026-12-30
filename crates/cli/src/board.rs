@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::events::call_text;
-use crate::top::view::{self, Activity, Fleet, Row, Standing, WorkerRow, first_line, ms, text};
+use crate::top::view::{self, Activity, Fleet, Row, Standing, WorkerRow, asked, first_line, ms, text};
 
 /// How far ahead the week shows due times, and how many of one schedule at most.
 const AHEAD: time::Duration = time::Duration::days(4);
@@ -115,9 +115,38 @@ fn asked_at(id: &str) -> Option<i64> {
     i64::from_str_radix(&hex, 16).ok()
 }
 
+/// The text of `key` in a JSON object that may be cut anywhere.
+fn in_json(cut: &str, key: &str) -> Option<String> {
+    let from = cut.split_once(&format!("\"{key}\":\""))?.1;
+    let mut end = from.len();
+    let mut escaped = false;
+    for (i, c) in from.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => { end = i; break; }
+            _ => {}
+        }
+    }
+    let said = &from[..end];
+    let whole = serde_json::from_str::<String>(&format!("\"{said}\"")).unwrap_or_else(|_| said.to_owned());
+    Some(whole.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
 /// What an agent does now: "Running cargo test" for the step "Bash cargo test".
 fn step(note: &str) -> String {
     let (tool, rest) = note.split_once(' ').unwrap_or((note, ""));
+    // The whole call as JSON, often cut: its own words for it say more than the command.
+    if rest.starts_with('{') {
+        if let Some(said) = in_json(rest, "description") {
+            return said;
+        }
+        let what = ["command", "cmd", "file_path", "path", "pattern", "query", "url"].iter().find_map(|k| in_json(rest, k));
+        return match what {
+            Some(what) => step(&format!("{tool} {}", first_line(&what))),
+            None => format!("Using {tool}"),
+        };
+    }
     let does = match crate::work::verb(tool) {
         "ran" => "Running",
         "wrote" => "Writing",
@@ -385,12 +414,21 @@ impl Desk<'_> {
 
     fn session(&self, name: &str, p: &Value) -> Value {
         let cwd = text(p, "cwd");
+        let at = |k: &str| Some(ms(p[k].as_str())).filter(|t| *t > 0);
+        let used = at("since");
+        // One with an older FleetOS, or that was not asked anything yet, is only open.
+        let (state, word) = match p["working"].as_bool() {
+            Some(true) => ("working", "Working"),
+            Some(false) if used.is_some() => ("turn", "Your turn"),
+            _ => ("open", "Open"),
+        };
         json!({
-            "id": name, "under": null, "state": "open", "word": "Open", "session": true,
-            "who": format!("Your session, {}", who(&text(p, "kind"), &text(p, "model"))),
+            "id": name, "under": null, "state": state, "word": word, "session": true,
+            "title": text(p, "title"), "opened": at("registered_at"),
+            "who": who(&text(p, "kind"), &text(p, "model")),
             "remote": host_of(name).is_some(),
             "doing": format!("In {}", if cwd.is_empty() { text(p, "project") } else { folder(&cwd) }),
-            "project": text(p, "project"), "cwd": cwd, "host": host_of(name).unwrap_or(self.host), "since": null,
+            "project": text(p, "project"), "cwd": cwd, "host": host_of(name).unwrap_or(self.host), "since": used,
         })
     }
 
@@ -565,7 +603,7 @@ impl Desk<'_> {
                     "type": if failed { "failed" } else { "review" },
                     "id": format!("task:{}", text(t, "id")), "agent": worker, "task": t["id"],
                     "tasks": tasks.iter().map(|t| &t["id"]).collect::<Vec<_>>(),
-                    "goal": first_line(&text(t, "prompt")),
+                    "goal": asked(&text(t, "prompt")),
                     "text": if failed { reason(&text(t, "result")) } else { first_line(&text(t, "result")) },
                     "since": ms(t["updated_at"].as_str()),
                 }))
@@ -652,6 +690,9 @@ impl Desk<'_> {
             out.push(json!({ "id": label, "state": state, "note": note, "joined": link == "computer",
                 "name": kept(&label).map(|k| &k["name"]), "agent": kept(&label).map(|k| &k["agent"]),
                 "away": link == "computer" && (!connected || why.is_some()),
+                // Its FleetOS cannot tell what its sessions are called.
+                "nameless": self.fleet.peers.iter()
+                    .any(|p| host_of(&text(p, "name")) == Some(label.as_str()) && p.get("working").is_none()),
                 "seen": h["seen_at"].as_i64().map(|s| s * 1000) }));
         }
         out
@@ -667,7 +708,7 @@ impl Desk<'_> {
             .map(|t| {
                 json!({
                     "task": t["id"], "agent": t["worker"], "state": t["state"],
-                    "goal": first_line(&text(t, "prompt")),
+                    "goal": asked(&text(t, "prompt")),
                     "text": first_line(&text(t, "result")),
                     "by": t["supervisor"], "at": ms(t["updated_at"].as_str()),
                 })
@@ -675,7 +716,7 @@ impl Desk<'_> {
             .collect()
     }
 
-    /// The directories work was done in, for new work.
+    /// The directories work was done in, for new work; those of a computer by their last use.
     fn projects(&self) -> Vec<Value> {
         let mut seen = HashSet::new();
         // Where one may start work: here, and on the computers that joined.
@@ -683,20 +724,33 @@ impl Desk<'_> {
             None => Some((None, cwd)),
             Some(h) => self.zones.get_key_value(h).map(|(h, _)| (Some(h.as_str()), cwd)),
         };
-        let mut all: Vec<(Option<&str>, String)> = Vec::new();
-        for list in [&self.fleet.peers, &self.fleet.workers] {
-            all.extend(list.iter().filter_map(|v| place(v, "name", text(v, "cwd"))));
+        let mut all: Vec<((Option<&str>, String), i64)> = Vec::new();
+        let last = |v: &Value, keys: &[&str]| keys.iter().map(|k| ms(v[*k].as_str())).max().unwrap_or(0);
+        all.extend(self.fleet.peers.iter().filter_map(|v| {
+            Some((place(v, "name", text(v, "cwd"))?, last(v, &["registered_at", "since"])))
+        }));
+        // When each worker last had work.
+        let mut worked: HashMap<String, i64> = HashMap::new();
+        for t in &self.fleet.tasks {
+            let at = worked.entry(text(t, "worker")).or_default();
+            *at = last(t, &["created_at", "updated_at"]).max(*at);
         }
-        all.extend(self.fleet.schedules.iter().filter_map(|s| place(s, "name", text(&s["what"], "cwd"))));
+        all.extend(self.fleet.workers.iter().filter_map(|v| {
+            let used = worked.get(&text(v, "name")).copied().unwrap_or(0);
+            Some((place(v, "name", text(v, "cwd"))?, used.max(last(v, &["started_at"]))))
+        }));
+        all.extend(self.fleet.schedules.iter().filter_map(|s| Some((place(s, "name", text(&s["what"], "cwd"))?, 0))));
+        // The last used first, so that a folder is kept with its latest use.
+        all.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
         let mut out: Vec<Value> = all
             .iter()
-            .map(|(host, c)| (host, home_of(c).trim_end_matches('/').to_owned()))
-            .filter(|(host, c)| !c.is_empty() && !passing(c) && seen.insert((*host, c.clone()))
+            .map(|((host, c), used)| (host, home_of(c).trim_end_matches('/').to_owned(), used))
+            .filter(|(host, c, _)| !c.is_empty() && !passing(c) && seen.insert((*host, c.clone()))
                 // Whether a folder is still there is known only for this computer's.
                 && (host.is_some() || std::path::Path::new(c).is_dir()))
-            .map(|(host, c)| json!({ "name": folder(&c), "cwd": c, "host": host }))
+            .map(|(host, c, used)| json!({ "name": folder(&c), "cwd": c, "host": host, "used": used }))
             .collect();
-        out.sort_by_key(|p| (text(p, "host"), text(p, "name")));
+        out.sort_by_key(|p| text(p, "host"));
         out
     }
 }
@@ -970,6 +1024,46 @@ mod tests {
         json!({ "id": id, "worker": "claude.x", "supervisor": by, "state": state,
                 "prompt": "Do it", "result": "It works.",
                 "created_at": "2026-12-29T01:00:00Z", "updated_at": "2026-12-29T02:00:00Z" })
+    }
+
+    // spec: web-console.AC-031 web-console.AC-033
+    #[test]
+    fn sessions_and_steps_are_said_in_words() {
+        let peer = |name: &str, more: Value| {
+            let mut p = json!({ "name": name, "kind": "claude", "project": "home", "cwd": "/Users/x", "live": true,
+                "registered_at": "2026-12-28T10:00:00Z", "working": null });
+            p.as_object_mut().expect("object").extend(more.as_object().expect("object").clone());
+            p
+        };
+        let b = board(json!({ "peers": [
+            peer("claude.home.1", json!({ "title": "Alibaba migration", "working": true, "since": "2026-12-29T01:00:00Z" })),
+            peer("claude.home.2", json!({ "title": "Rex plugin", "working": false, "since": "2026-12-29T01:00:00Z" })),
+            peer("claude.home.3", json!({ "working": false })),
+        ] }), &[]);
+        let of = |id: &str| b["agents"].as_array().expect("agents").iter().find(|a| a["id"] == json!(id)).expect(id).clone();
+        assert_eq!((&of("claude.home.1")["title"], &of("claude.home.1")["state"]), (&json!("Alibaba migration"), &json!("working")));
+        assert_eq!(of("claude.home.2")["word"], json!("Your turn"));
+        // Only opened: nobody waits for anything.
+        assert_eq!((&of("claude.home.3")["state"], &of("claude.home.3")["since"]), (&json!("open"), &json!(null)));
+        assert!(of("claude.home.3")["opened"].as_i64().is_some_and(|t| t > 0));
+
+        assert_eq!(step(r#"Bash {"timeout":120000,"description":"Run validate.sh offline","command":"A=/priv..."#), "Run validate.sh offline");
+        assert_eq!(step(r#"Bash {"command":"cargo test \"a b\"\nls"#), "Running cargo test \"a b\"");
+        assert_eq!(step(r#"mcp__x__y {"n":1}"#), "Using mcp__x__y");
+        assert_eq!(step("Bash cargo test"), "Running cargo test");
+        assert_eq!(asked("FleetOS mail. A message from another agent is ...\n\nMessage from claude.a.1. No answer needed.\nFix the build"), "Fix the build");
+    }
+
+    // spec: web-console.AC-032
+    #[test]
+    fn folders_come_by_their_last_use() {
+        let peer = |name: &str, cwd: &str, at: &str| json!({ "name": name, "kind": "claude", "cwd": cwd, "live": true, "registered_at": at });
+        let b = board(json!({ "peers": [
+            peer("claude.a.1", "/bin", "2026-12-20T10:00:00Z"), peer("claude.b.1", "/usr", "2026-12-28T10:00:00Z"),
+            peer("claude.c.1", "/etc", "2026-12-24T10:00:00Z"),
+        ] }), &[]);
+        let names: Vec<&str> = b["projects"].as_array().expect("projects").iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(names, ["usr", "etc", "bin"]);
     }
 
     // spec: plans.AC-017

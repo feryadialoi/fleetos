@@ -90,15 +90,16 @@ async fn take(
         return ExitCode::SUCCESS;
     }
     let explicit = clean_model(model.as_deref());
+    let mut title = None;
     let model = if explicit.is_some() {
         // Agents write the hook's input JSON to stdin; drain it so their write never fails with a
         // broken pipe.
         std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
         explicit
     } else if matches!(kind, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy) {
-        read_stdin_json()
-            .await
-            .and_then(|v| model_from_input(kind, &v))
+        let input = read_stdin_json().await;
+        title = input.as_ref().and_then(|v| title_from_input(kind, v));
+        input.and_then(|v| model_from_input(kind, &v))
     } else {
         std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
         None
@@ -111,6 +112,9 @@ async fn take(
     let mut params = json!({ "pids": pids, "event": event.name(), "timeout_s": timeout_s });
     if let Some(model) = model {
         params["model"] = json!(model);
+    }
+    if let Some(title) = title {
+        params["title"] = json!(title);
     }
     let started = Instant::now();
     let answer = loop {
@@ -193,6 +197,18 @@ async fn read_stdin_json() -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The title Claude Code gave the session, from its transcript.
+fn title_from_input(kind: AgentKind, input: &Value) -> Option<String> {
+    let path = input["transcript_path"].as_str().filter(|_| kind == AgentKind::Claude)?;
+    let title = |line: &str| {
+        // The person's own title is written after the one Claude made.
+        let key = ["customTitle", "aiTitle"].into_iter().find(|k| line.contains(&format!("\"{k}\"")))?;
+        let v: Value = serde_json::from_str(line).ok()?;
+        clean_model(v[key].as_str())
+    };
+    last_in_transcript(Path::new(path), TRANSCRIPT_TAIL, title)
+}
+
 /// Find the session's model from the hook's stdin JSON.
 fn model_from_input(kind: AgentKind, input: &Value) -> Option<String> {
     match kind {
@@ -217,6 +233,11 @@ fn model_from_transcript(path: &Path, kind: AgentKind) -> Option<String> {
 }
 
 fn model_from_transcript_tail(path: &Path, kind: AgentKind, max_bytes: u64) -> Option<String> {
+    last_in_transcript(path, max_bytes, |line| model_from_line(kind, line))
+}
+
+/// What `find` gets of the last line it finds something in, within the last `max_bytes`.
+fn last_in_transcript(path: &Path, max_bytes: u64, find: impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let start = len.saturating_sub(max_bytes);
@@ -236,8 +257,8 @@ fn model_from_transcript_tail(path: &Path, kind: AgentKind, max_bytes: u64) -> O
         if line.is_empty() {
             continue;
         }
-        if let Some(model) = model_from_line(kind, line) {
-            return Some(model);
+        if let Some(found) = find(line) {
+            return Some(found);
         }
     }
     None

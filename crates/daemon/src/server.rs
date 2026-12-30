@@ -12,6 +12,7 @@ use fleetos_store::{NewEndpoint, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, Semaphore};
@@ -38,6 +39,7 @@ mod settings;
 mod stats;
 mod steps;
 mod terminal;
+mod sessions;
 mod trigger;
 mod warm;
 mod user_mcp;
@@ -94,6 +96,8 @@ struct Daemon {
     mesh: mesh::MeshState,
     /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
     nudges: nudge::NudgeState,
+    /// Follows Claude Code's own list of running sessions (sessions.rs).
+    sessions: Mutex<Option<notify::RecommendedWatcher>>,
     /// Woken agents kept up between asks (DESIGN.md section 16.9).
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
@@ -279,6 +283,7 @@ pub async fn serve_with_page(
         workers: Mutex::default(),
         mesh,
         nudges: nudge::NudgeState::default(),
+        sessions: Mutex::default(),
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
         answering: exchange::Answering::default(),
@@ -733,6 +738,9 @@ impl Daemon {
         eprintln!("fleetosd: {} registered", ep.name);
         self.nudges.registered(&ep.name, p.pids, p.pane);
         self.event(None, &ep.name, "session_opened", json!({}));
+        if p.kind == AgentKind::Claude {
+            self.follow_session(&ep.name);
+        }
         *registered = Some(ep.name.clone());
         to_value(ep)
     }
@@ -745,7 +753,19 @@ impl Daemon {
             .store()
             .endpoints(p.kind, p.project.as_deref())
             .map_err(store_err)?;
-        to_value(eps)
+        let mut out = to_value(eps)?;
+        for ep in out.as_array_mut().into_iter().flatten() {
+            let about = self.nudges.about(ep["name"].as_str().unwrap_or(""));
+            if let Some(title) = about.title {
+                ep["title"] = json!(title);
+            }
+            // Null when nothing told it; a FleetOS that cannot know leaves it out.
+            ep["working"] = json!(about.working);
+            if let Some(since) = about.since.and_then(|t| t.format(&Rfc3339).ok()) {
+                ep["since"] = json!(since);
+            }
+        }
+        Ok(out)
     }
 
     /// The caller must be a live endpoint: that is how replies find their way back.

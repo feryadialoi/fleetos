@@ -1,0 +1,139 @@
+//! What a session is called and whether its agent works now (specs/web-console.md R-029).
+//!
+//! Claude Code keeps a file for each running session, `sessions/<pid>.json` in its config folder,
+//! with the title it gave the session and its status. It is read when a session registers and on
+//! each change of the folder, never by a timer. Other agents, and an older Claude Code, say it
+//! through their hooks. Kept in memory: a session tells it again after a restart.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
+
+use super::Daemon;
+
+/// What is known of one session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct About {
+    pub title: Option<String>,
+    /// `None` until something told it.
+    pub working: Option<bool>,
+    /// When the turn started, or the last one ended.
+    pub since: Option<OffsetDateTime>,
+}
+
+/// `<config>/sessions`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`.
+fn folder() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+        .map(|c| c.join("sessions"))
+}
+
+/// The process a file of that folder is about. The folder has other files too, which are private.
+fn pid_of(path: &Path) -> Option<u32> {
+    (path.extension()? == "json").then(|| path.file_stem()?.to_str()?.parse().ok())?
+}
+
+/// What a session file says. A name Claude Code made of the folder (`fleetos-aa`) is no title.
+fn about(v: &Value) -> About {
+    let at = |k: &str| {
+        let ms = v[k].as_i64()?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+    };
+    let title = v["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && v["nameSource"] != json!("derived"))
+        .map(str::to_owned);
+    let working = v["status"].as_str().map(|s| s == "busy");
+    // A session that was only opened has done nothing yet.
+    let since = match working {
+        Some(true) => at("promptedAt").or_else(|| at("statusUpdatedAt")),
+        _ => at("promptedAt").and_then(|p| Some(p.max(at("statusUpdatedAt")?))),
+    };
+    About { title, working, since }
+}
+
+impl Daemon {
+    /// Read the file of the session `name`, whose agent just registered, and follow the folder.
+    pub(super) fn follow_session(self: &Arc<Self>, name: &str) {
+        let Some(dir) = folder().filter(|d| d.is_dir()) else { return };
+        let mut watch = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if watch.is_none() {
+            *watch = self.watch_sessions(&dir).map_err(|e| eprintln!("fleetosd: {}: {e}", dir.display())).ok();
+        }
+        drop(watch);
+        let pid = self.nudges.agents().into_iter().find(|(_, names)| names.iter().any(|n| n == name));
+        if let Some((pid, _)) = pid {
+            self.read_session(&dir.join(format!("{pid}.json")));
+        }
+    }
+
+    fn watch_sessions(self: &Arc<Self>, dir: &Path) -> notify::Result<notify::RecommendedWatcher> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+        let mut watcher = notify::recommended_watcher(move |got: notify::Result<notify::Event>| {
+            let Ok(e) = got else { return };
+            if !matches!(e.kind, EventKind::Access(_) | EventKind::Remove(_)) {
+                for p in e.paths {
+                    let _ = tx.send(p);
+                }
+            }
+        })?;
+        watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        // Weak: a daemon that ends is not held by what it watches.
+        let d = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(path) = rx.recv().await {
+                let Some(d) = d.upgrade() else { return };
+                d.read_session(&path);
+            }
+        });
+        Ok(watcher)
+    }
+
+    fn read_session(self: &Arc<Self>, path: &Path) {
+        let Some(pid) = pid_of(path) else { return };
+        let Some(name) = self.nudges.agents().remove(&pid).and_then(|n| n.into_iter().next()) else { return };
+        // Half written: its next event reads it whole.
+        let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+        self.session_told(&name, about(&v));
+    }
+
+    /// Keep what a session told, and say so when it is new.
+    pub(super) fn session_told(self: &Arc<Self>, name: &str, got: About) {
+        if self.nudges.told(name, got) {
+            self.event(None, name, "session_changed", json!({}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_file_says_title_and_turn() {
+        // The shape of a real file of Claude Code 2.1.358.
+        let mut v = json!({ "pid": 1, "name": "Alibaba migration", "nameSource": "auto", "status": "busy",
+            "statusUpdatedAt": 2_000, "promptedAt": 1_000 });
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).ok();
+        assert_eq!(about(&v), About { title: Some("Alibaba migration".into()), working: Some(true), since: at(1) });
+        v["status"] = json!("idle");
+        assert_eq!((about(&v).working, about(&v).since), (Some(false), at(2)));
+        // Only opened, nothing asked: no title of its own and never used.
+        let v = json!({ "name": "fleetos-aa", "nameSource": "derived", "status": "idle", "statusUpdatedAt": 2_000 });
+        assert_eq!(about(&v), About { title: None, working: Some(false), since: None });
+    }
+
+    #[test]
+    fn only_the_files_of_sessions_are_read() {
+        assert_eq!(pid_of(Path::new("/x/22474.json")), Some(22474));
+        assert_eq!(pid_of(Path::new("/x/22474.e2bc.key")), None);
+        assert_eq!(pid_of(Path::new("/x/other.json")), None);
+    }
+}

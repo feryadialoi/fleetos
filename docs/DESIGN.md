@@ -2190,3 +2190,13 @@ what to do (`specs/web-console.md`).
   the page (`computers`), not on that computer.
 - `[workers] close_idle_s` closes an idle worker, never one whose work was not looked at or whose terminal
   is open. It sleeps until the next one is due, and wakes on a change.
+
+### 16.46 Sessions by their names (built 2026-12-30)
+
+- A session's title and turn come from Claude Code's `~/.claude/sessions/<pid>.json`, read when its
+  `fleetos mcp` registers and on each file event of that folder (`server/sessions.rs`). Only `<pid>.json` is
+  read: the folder also holds keys. Older versions and other agents tell them through `fleetos hook`.
+- They are kept in memory and given by `peers` (`title`, `working`, `since`); a change is the event
+  `session_changed`, which only the page follows. `session_opened` and `session_closed` are followed again:
+  the page did not hear them in 0.1.45.
+- The list is Needs you, Working now, Your turn, Quiet, and the page opens on what works.

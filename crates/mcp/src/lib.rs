@@ -487,7 +487,10 @@ fn lean(tool: &str, mut v: Value) -> Value {
         "fleetos_peers" => {
             if let Some(peers) = v.as_array_mut() {
                 for p in peers {
-                    remove(p, &["registered_at", "last_seen", "session"]);
+                    remove(p, &["registered_at", "last_seen", "session", "since"]);
+                    if p["working"].is_null() {
+                        remove(p, &["working"]);
+                    }
                 }
             }
         }
