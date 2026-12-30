@@ -33,3 +33,11 @@ use, so a task of it shows none.
   is not reported again as new. This holds for every kind that is run over ACP.
   - AC-006: Given a session that tells its past while it loads, when it is ready, then no tool call
     or text of it was reported.
+- R-007: `install.sh` connects the AgentOS a person opens: when it finds `agentos`, it writes the
+  extension `fleetos.jsonc` beside AgentOS's configuration, with the MCP server and the channel that
+  brings mail into an open `agentos code` (AgentOS 0.1.44 or newer). The plain `agentos` chat takes no
+  channel: it has the tools, and reads its mail with `fleetos_inbox`. An extension that names fleetos
+  already is left as it is.
+  - AC-007: Given a computer with AgentOS and no extension, when the installer runs, then the
+    extension starts this fleetos with `mcp --kind agentos` and has the channel; and when it runs
+    again after the person changed the file, then the file is the same.
