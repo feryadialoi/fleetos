@@ -66,6 +66,14 @@ message said it came from a peer, even one 兴来大人 sent.
   - AC-013: Given such an ask the worker answered itself, when the task ends, then the asker
     gets no second reply.
 
+- R-012: `fleetos events --sessions` shows only which agent sessions open and close, and with
+  `--follow` each one as it happens. The feed without it and the consoles stay as they are.
+  Why: a program that talks to other agents (AgentOS) can then say who came and went without
+  asking for the list again and again; in the feed of the work these lines would be noise.
+  - AC-014: Given a follower with `--sessions --json`, when an agent's `fleetos mcp` starts and
+    then ends, then the follower prints one `session_opened` and one `session_closed` event with
+    the agent's name, and `fleetos events` prints neither.
+
 ## Assumptions
 
 - AS-001: Every worker kind accepts a steer (in place, or by interrupt), as `fleetos_steer` does.
