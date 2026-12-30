@@ -624,6 +624,8 @@ event travels over the mesh and that host runs its own `[notify]` command.
 
 - `fleetos events [--follow] [--worker W] [--json]`: one feed of every worker's events (approvals
   asked, answered and automatic, task ends, checks, exits), readable and cut to the terminal.
+  With `--sessions` (2026-12-30, `specs/messaging.md` R-012) only sessions that open and close,
+  for a program that says who comes and goes.
 - A daemon that `fleetos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
