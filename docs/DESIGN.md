@@ -2269,8 +2269,9 @@ what to do (`specs/web-console.md`).
 - A worker keeps the server fleetosd gives it: in AgentOS a server the client brings wins over one of
   the same name in an extension.
 - Tried live with 0.1.52: a question came into an open `agentos code` and was answered; AgentOS asks the
-  person before `fleetos_reply` until they choose "always allow". The plain chat starts the server
-  without the variables of the channel, so nothing is pushed there.
+  person before `fleetos_reply` until they choose "always allow". The plain chat takes the
+  channel from AgentOS 0.1.54 on; an older one starts the server without its variables, so nothing is
+  pushed there.
 
 ### 16.52 Mail is not handed to a closed connection (built 2026-12-30)
 

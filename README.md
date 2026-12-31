@@ -84,7 +84,7 @@ From a checkout, `./install.sh` builds that source instead, and `--build` builds
 | agy | fleetos MCP server, a Stop hook in `~/.gemini/config/hooks.json` |
 | OpenCode | `mcp.fleetos` in `~/.config/opencode/opencode.json`, plugin `plugins/fleetos.ts` |
 | Pi | `mcpServers.fleetos` in `~/.pi/agent/mcp.json`, extension `extensions/fleetos.ts` |
-| AgentOS (0.1.44 or newer) | extension `~/.config/agentos/extensions/fleetos.jsonc`: the fleetos MCP server, and in `agentos code` the mail of other agents as it arrives (the plain `agentos` chat has the tools only) |
+| AgentOS (0.1.44 or newer) | extension `~/.config/agentos/extensions/fleetos.jsonc`: the fleetos MCP server, and the mail of other agents as it arrives (in the plain `agentos` chat from 0.1.54 on; before that only in `agentos code`) |
 
 Every agent also gets the **fleetos skill** (`~/.claude/skills/fleetos/`, `~/.agents/skills/fleetos/`):
 when to delegate, which tier to pick, how to wait for a reply, how to answer mail and how to
