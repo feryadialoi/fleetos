@@ -392,7 +392,7 @@ setup_pi() {
     fi
 }
 
-# An extension of AgentOS: the MCP server, and the channel that brings mail into an open `agentos code`.
+# An extension of AgentOS: the MCP server, and the channel that brings mail into an open conversation.
 # FleetOS's own workers get the server from fleetosd, which wins over this one.
 setup_agentos() {
     dir="$(dirname "${AGENTOS_USER_CONFIG:-$HOME/.config/agentos/agentos.jsonc}")/extensions"
