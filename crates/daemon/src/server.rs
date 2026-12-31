@@ -624,7 +624,14 @@ impl Daemon {
                 }
                 Ok((req, Ok(()))) => {
                     let id = req.id.clone();
-                    let out = self.dispatch(req, &mut registered).await;
+                    // A push takes mail when there is some, perhaps an hour from now: a session
+                    // that closed meanwhile would lose it (specs/messaging.md R-013).
+                    let waits = req.method == "push";
+                    let out = tokio::select! {
+                        biased;
+                        () = closed(lines.get_mut()), if waits => break,
+                        out = self.dispatch(req, &mut registered) => out,
+                    };
                     if let Err(refusal) = &out {
                         self.measure_refusal(refusal);
                     }
@@ -1533,6 +1540,13 @@ fn json_request(ask: &Envelope, how: &str) -> String {
         .map(|s| format!(", shaped like {s}"))
         .unwrap_or_default();
     format!(" The sender wants the answer as a JSON value{shape}: {how}.")
+}
+
+/// Ends when the other side is gone. What it sends instead stays to be read.
+async fn closed(from: &mut (impl tokio::io::AsyncBufRead + Unpin)) {
+    if from.fill_buf().await.is_ok_and(|sent| !sent.is_empty()) {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn response(id: Value, out: RpcResult) -> Response {

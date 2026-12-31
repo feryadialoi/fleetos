@@ -59,6 +59,30 @@ fn a_channel_session_gets_a_tell_pushed_at_once() {
     assert!(!inbox.to_string().contains("PUSH-1"), "{inbox}");
 }
 
+// spec: messaging.AC-015
+#[test]
+fn mail_never_goes_to_a_connection_that_is_gone() {
+    let (dir, home, _guard) = setup();
+    let on = ("FLEETOS_CHANNEL", "1");
+    let mut me = Mcp::start_with_env(&home, "agentos", "p", dir.path(), &[on]);
+    let my_name = name(&mut me);
+    // It waits for mail when it is stopped.
+    std::thread::sleep(Duration::from_millis(500));
+    drop(me);
+    let again = [on, ("FLEETOS_ENDPOINT", my_name.as_str())];
+    let mut me = Mcp::start_with_env(&home, "agentos", "p", dir.path(), &again);
+    assert_eq!(name(&mut me), my_name);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut peer = Mcp::start(&home, "codex", "q", dir.path());
+    // Twice: each of them could take one.
+    for text in ["PUSH-3", "PUSH-4"] {
+        peer.tool("fleetos_send", json!({ "to": my_name, "text": text }));
+        let note = me.notification(CHANNEL, Duration::from_secs(2));
+        let note = note.unwrap_or_else(|| panic!("{text} is lost"));
+        assert!(note.to_string().contains(text), "{note}");
+    }
+}
+
 // spec: messaging.AC-009
 #[test]
 fn a_session_without_channels_is_never_pushed_to() {
