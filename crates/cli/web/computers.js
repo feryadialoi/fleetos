@@ -28,23 +28,31 @@ function runThis(command) {
 
 // --- What a check of each agent said --------------------------------------------------------------
 
-// By `<computer>|<agent>`: `{state: 'looking' | 'ready' | 'off' | 'out' | 'wrong', why}`. Signing in changes it when it
+// By `<computer>|<agent>`: `{state: 'looking' | 'ready' | 'out' | 'wrong', why}`. Signing in changes it when it
 // is checked again, and it stays while the console is open.
 const checks = new Map(), checkWatch = new Set();
 const checkOf = (host, id) => checks.get(`${host}|${id}`);
+// Each check starts a program there, and a browser has few connections to one server: two at a time.
+const checkQueue = [];
+let checksNow = 0;
+function checkNext() {
+  while (checksNow < 2 && checkQueue.length) {
+    checksNow++;
+    checkQueue.shift()().finally(() => { checksNow--; checkNext(); });
+  }
+}
 /** Ask the computer whether its agent can work. It uses no model. */
-async function checkAgent(host, a) {
+function checkAgent(host, a) {
   const key = `${host}|${a.id}`, had = checks.get(key), tell = (c) => { checks.set(key, c); for (const f of [...checkWatch]) f(); };
   if (had?.state === 'looking') return;
-  tell({ ...had, state: 'looking', was: had?.state });
-  try {
-    if (a.on) await api(`/api/models?${new URLSearchParams({ kind: a.id, host })}`);
-    else await call('settings', { op: 'try_agent', id: a.id, ...(host ? { host } : {}) });
-    tell({ state: a.on ? 'ready' : 'off', why: '' });
-  } catch (e) {
-    // The computer went away meanwhile: that says nothing of the agent.
-    tell({ state: SIGNED_OUT.test(e.message) ? 'out' : 'wrong', why: whyNot(e.message, a.name) });
-  }
+  tell({ state: 'looking', was: had?.state });
+  checkQueue.push(async () => {
+    try {
+      await api(`/api/models?${new URLSearchParams({ kind: a.id, host })}`);
+      tell({ state: 'ready', why: '' });
+    } catch (e) { tell({ state: SIGNED_OUT.test(e.message) ? 'out' : 'wrong', why: whyNot(e.message, a.name) }); }
+  });
+  checkNext();
 }
 /** The agents of the computer `host` worth a line: installed, or turned on by the person. */
 function agentsAt(host) {
@@ -149,8 +157,8 @@ function openComputer(id, tab) {
     c.draw = () => {
       const is = checkOf(host, a.id), lacks = Object.keys(LACKS).filter((k) => a.checked?.[k] === false).map((k) => LACKS[k]);
       const [text, tone] = !a.found ? [`Not installed: no ${a.run} on that computer`, ''] : !a.works ? ['Only opens in a terminal: its file names no way to give it work', '']
-        : !is || is.state === 'looking' ? ['Looking', ''] : is.state === 'out' ? ['Signed out', 't-wait'] : is.state === 'wrong' ? [is.why, 't-wait']
-          : is.state === 'off' ? ['Installed, turned off', ''] : lacks.length ? [`Ready, but it ${lacks.join(', and ')}`, 't-wait'] : ['Ready', 't-ready'];
+        : !a.on ? ['Installed, turned off', ''] : !is || is.state === 'looking' ? ['Looking', ''] : is.state === 'out' ? ['Signed out', 't-wait'] : is.state === 'wrong' ? [is.why, 't-wait']
+          : lacks.length ? [`Ready, but it ${lacks.join(', and ')}`, 't-wait'] : ['Ready', 't-ready'];
       set(said, text);
       said.className = tone;
     };
@@ -165,7 +173,7 @@ function openComputer(id, tab) {
       l.draw();
       if (kit.children[i] !== l.el) kit.insertBefore(l.el, kit.children[i] || null);
     });
-    for (const a of all) if (a.found && a.works && !checkOf(host, a.id)) checkAgent(host, a);
+    for (const a of all) if (a.on && a.found && a.works && !checkOf(host, a.id)) checkAgent(host, a);
   }
   function draw() {
     const c = find();

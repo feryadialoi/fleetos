@@ -164,7 +164,7 @@ function drawSum() {
   set(sumNeeds, need === 1 ? ' needs you' : ' need you');
   summary.firstElementChild.classList.toggle('hot', need > 0);
   set(sumWork, String(work));
-  set(sumWorks, work === 1 ? ' works' : ' work');
+  set(sumWorks, ' at work');
   set(sumDone, String(board.done_today));
 }
 

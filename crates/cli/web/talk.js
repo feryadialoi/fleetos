@@ -314,11 +314,22 @@ function openAgent(id, at = {}) {
   const facts = factsBox(me), tell = tellBox(me, () => { if (w.tab === 'Conversation') w.view?.end?.(); else w.show('Conversation'); });
   const names = () => {
     const live = by(w.agent);
-    return isSession ? ['About', ...(live?.terminal ? ['Terminal'] : [])] : ['Conversation', 'Tool calls', 'Changes', ...agentTabs(w.agent), ...(live?.terminal ? ['Terminal'] : [])];
+    const terminal = live?.terminal ? ['Terminal'] : [];
+    return isSession ? ['About', ...terminal] : ['Conversation', 'Tool calls', 'Changes', ...agentTabs(w.agent), ...terminal, ...(slim() ? ['About'] : [])];
   };
+  // With no room for a column beside the work, what is known about it is a tab.
+  const slim = () => $('pane').clientWidth < 860;
+  function placeFacts() {
+    w.el.classList.toggle('slim', slim());
+    const into = slim() && w.tab === 'About' ? w.body : cols;
+    if (facts.el.parentNode !== into) into.append(facts.el);
+  }
   const bar = h('div', { class: 'ds-tabs talk-tabs', role: 'tablist' }), top = h('div'), bottom = h('div');
   const main = h('div', { class: 'talk-main' }, bar, top, w.body, bottom, tell.el);
-  w.el.append(h('div', { class: 'talk-cols' }, main, facts.el));
+  const cols = h('div', { class: 'talk-cols' }, main, facts.el);
+  w.el.append(cols);
+  const room = new ResizeObserver(() => { if (slim() !== w.el.classList.contains('slim')) w.draw(); });
+  room.observe($('pane'));
   let had = '';
   function tabsNow() {
     const list = names(), sig = list.join();
@@ -369,7 +380,7 @@ function openAgent(id, at = {}) {
     const live = by(w.agent), sig = JSON.stringify([live?.terminal, live?.says, live?.resume, live?.state, w.agent]);
     if (w.tab !== 'About' || (said === sig && w.body.firstChild?.className === 'talk-about')) return;
     said = sig;
-    w.body.replaceChildren(h('div', { class: 'talk-about' }, live ? aboutSession(live) : []));
+    w.body.replaceChildren(h('div', { class: 'talk-about' }, live && isSession ? aboutSession(live) : []));
   }
   w.tick = () => {
     const live = by(w.agent);
@@ -391,9 +402,10 @@ function openAgent(id, at = {}) {
     facts.draw(data);
     tell.draw();
     about();
+    placeFacts();
   };
   w.heard = (got) => { if (data && !data.watched() && got.talks?.includes(w.agent)) data.load(); w.view?.heard?.(got); };
-  w.closed = () => { w.view?.close?.(); tell.close(); };
+  w.closed = () => { room.disconnect(); w.view?.close?.(); tell.close(); };
   w.show(at.tab || names()[0], { seq: at.seq, task: at.task, still: true });
 }
 

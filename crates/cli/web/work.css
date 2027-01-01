@@ -60,6 +60,7 @@
 .talk-main{display:flex;flex-direction:column;min-width:0}.talk-main>.window-body{flex:1 0 auto}.talk-main>.screen{flex:1 1 0!important;min-height:420px}
 .with-terminal .talk-cols{grid-template-columns:minmax(0,1fr)}.with-terminal .talk-facts{display:none}
 .talk-tabs{align-self:flex-start;margin-top:18px;max-width:100%;overflow-x:auto;scrollbar-width:none}.talk-tabs .ds-tab{flex:none}
+.talk-main .talk-box>.prose{margin-top:18px}.talk-main>.window-body>div>.prose:first-child{margin-top:18px}
 .talk-first{display:flex;justify-content:center}.talk-first:has(.ds-btn:not([hidden])){margin-top:16px}
 .talk{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:18px;font-size:14px}
 .talk-say{max-width:88%;justify-self:start;min-width:0}.talk-say>small{display:block;margin:0 2px 3px;font-size:12.5px;color:var(--ds-subtle)}
@@ -78,7 +79,7 @@
 .talk-tell .talk-acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}.talk-tell .send{margin-left:0}.talk-model{margin-right:auto;min-width:0}.talk-model .pick{max-width:min(300px,60vw)}
 .talk-facts{min-width:0;padding-top:20px;font-size:13.5px}.talk-facts dl{margin:0}.talk-facts dt{font-size:12.5px;color:var(--ds-subtle)}.talk-facts dd{margin:1px 0 13px;overflow-wrap:anywhere}.talk-facts dd .ds-btn{height:auto;min-height:28px;padding-block:4px;white-space:normal;text-align:left;line-height:1.3}
 .talk-facts .team-page{margin-bottom:22px}.talk-facts .team-page h3{margin-top:0}.talk-facts .hand{grid-template-columns:20px minmax(0,1fr);padding:10px 12px}.talk-facts .hand .state{grid-column:2}.talk-facts .hand small{grid-column:1/3;display:block}.talk-facts .hand em{margin-right:5px}
-.as-graph .talk-cols{grid-template-columns:minmax(0,1fr)}.as-graph .talk-facts{padding-top:6px;order:-1}.as-graph .talk-facts dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 14px}.as-graph .talk-facts dd{margin:0}
+.slim .talk-cols{grid-template-columns:minmax(0,1fr)}.slim .talk-cols>.talk-facts{display:none}.talk-main>.window-body>:is(.prose,div>.prose:first-child){margin-top:18px}
 .as-graph .page{padding:18px 22px}.as-graph .page:has(.talk-tell){padding-bottom:0}.as-graph .page>h2{font-size:21px}
 
 /* A tool call. */
@@ -117,9 +118,7 @@
 .hands>.hand small{display:block}
 
 @media(max-width:1180px){
-  .as-graph #main{grid-template-columns:280px minmax(0,1fr)}.as-graph.inside #main{grid-template-columns:minmax(0,1fr) 420px}.as-graph.inside #side{display:none}
-  .talk-cols{grid-template-columns:minmax(0,1fr)}.talk-facts{padding-top:10px;order:-1}.talk-facts dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 14px}.talk-facts dd{margin:0}
-}
+  .as-graph #main{grid-template-columns:280px minmax(0,1fr)}.as-graph.inside #main{grid-template-columns:minmax(0,1fr) 420px}.as-graph.inside #side{display:none}}
 @media(max-width:900px){
   #top nav .ds-btn{height:34px}.views .ds-tab{flex:1;padding-inline:6px;text-align:center;justify-content:center}
   .nav{display:flex}.nav .back{display:inline-flex!important}.nav .shut{display:none!important}.nav .ds-btn{min-height:38px}
@@ -128,7 +127,7 @@
   .as-graph #graph{flex:1}.as-graph.inside :is(#graph,#side){display:none}.as-graph.inside #main{display:block}
   .g-says{display:none}.g-bar .ds-tabs{flex:1}.g-bar .ds-tab{flex:1;justify-content:center}.g-tools{display:none}
   .as-graph .page,.page{padding:14px 16px 20px}.talk-say{max-width:94%}.talk-tabs .ds-tab{padding-inline:11px}
-  .talk-facts{order:2}.talk-tell{padding-bottom:12px}.talk-tell textarea{font-size:16px}.talk-tell .talk-acts .ds-btn{height:38px;padding-inline:16px}
+  .talk-tell{padding-bottom:12px}.talk-tell textarea{font-size:16px}.talk-tell .talk-acts .ds-btn{height:38px;padding-inline:16px}
   .call-top{flex-wrap:wrap}.call-top b{flex-basis:calc(100% - 160px)}
   .kit>div{grid-template-columns:20px minmax(0,1fr) auto}.kit small{grid-column:2/4;grid-row:2;text-align:left}.sets{grid-template-columns:minmax(0,1fr);gap:0}.sets dd{margin-bottom:12px}.pick-one{flex:1 1 140px}.set>div:last-child{min-width:0}
   .note-num{min-width:40px}.note-form,.note-card{margin-left:14px}
