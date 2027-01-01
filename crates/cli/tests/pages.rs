@@ -1,6 +1,7 @@
 //! Pages made by agents (specs/pages.md), over real daemons: what is kept and how, who may do
 //! what with it, and what is served (the policy, and that a page cannot reach the console).
 
+#[path = "chrome/mod.rs"]
 mod browser;
 mod common;
 mod google_stub;
@@ -779,6 +780,7 @@ fn a_page_in_the_console_cannot_touch_it_move_the_window_or_reach_outside() {
         b.go(&format!("http://127.0.0.1:{}/set", outside.port)).await;
         b.go(&format!("{base}/")).await;
         b.until("the console", "typeof pageView === 'function' && typeof board !== 'undefined' && board !== null").await;
+        let was = b.until("the place it opens on", "location.hash && location.href").await;
         // The console's own page shows it, in its frame.
         b.eval(&format!(
             "window.__said = []; addEventListener('message', (e) => window.__said.push({{ data: e.data, origin: e.origin }})); \
@@ -789,7 +791,7 @@ fn a_page_in_the_console_cannot_touch_it_move_the_window_or_reach_outside() {
         assert_sealed_results(&said["data"], true);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         // The window is where it was, and the frame too.
-        assert_eq!(b.eval("location.href").await, json!(format!("{base}/")));
+        assert_eq!(b.eval("location.href").await, was);
         let frame = b.eval("document.querySelector('iframe.pages-frame').getAttribute('src')").await;
         assert!(frame.as_str().is_some_and(|s| s.starts_with(&format!("/page/{id}"))), "{frame}");
         // The person sees the page, and the console still works beside it.

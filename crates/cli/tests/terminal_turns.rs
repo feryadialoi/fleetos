@@ -19,7 +19,7 @@ use common::DaemonGuard;
 /// background command running for 1.5 s or 6 s, anything else ends normally. Every prompt is
 /// appended to the file `prompts` in its working directory.
 const TUI: &str = r#"#!/usr/bin/env python3
-import json, subprocess, sys, threading, time
+import json, os, subprocess, sys, threading, time
 running = []
 args = sys.argv[1:]
 hooks = json.loads(args[args.index("--settings") + 1])["hooks"]
@@ -28,7 +28,7 @@ def hook(event, data):
     return subprocess.run(cmd, shell=True, input=json.dumps({"hook_event_name": event, **data}), text=True, capture_output=True).stdout
 def report(state):
     sys.stdout.write("\x1b]7501;state=" + state + ":app=claude-code\x07"); sys.stdout.flush()
-hook("SessionStart", {"session_id": "s1"})
+hook("SessionStart", {"session_id": "s1", "transcript_path": os.path.abspath("said.jsonl")})
 report("idle")
 pasted = ""
 for raw in sys.stdin:
@@ -124,6 +124,16 @@ for raw in sys.stdin:
         hook("StopFailure", {"error": "server_error", "last_assistant_message": "API Error: Connection refused"})
         # What Claude Code 2.1.346 reported after an API error: error, not idle.
         report("error")
+    elif "LATE-WORDS" in line:
+        # Claude Code runs the hook of a call, and writes the words before it a moment after.
+        call = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "t1"}
+        hook("PreToolUse", call)
+        with open("said.jsonl", "a") as f:
+            for block in [{"type": "text", "text": "I will look."}, {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]:
+                f.write(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [block]}}) + "\n")
+        hook("PostToolUse", {**call, "tool_response": {"stdout": "a.rs"}})
+        hook("Stop", {"last_assistant_message": "Seen.", "background_tasks": []})
+        report("idle")
     else:
         hook("Stop", {"last_assistant_message": "did: " + line[:40], "background_tasks": list(running)})
         report("idle")
@@ -408,6 +418,20 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+// spec: conversation.AC-013
+#[test]
+fn words_written_after_their_call_say_which_call_it_was() {
+    let d = Daemon::start();
+    let w = d.worker();
+    let done = d.ended(&d.dispatch(&w, "LATE-WORDS please"));
+    assert_eq!(done["state"], "done", "{done}");
+    let got = d.call("events", json!({ "kinds": ["said", "tool"], "timeout_s": 0 }));
+    let of = |kind: &str| got["events"].as_array().and_then(|l| l.iter().find(|e| e["kind"] == json!(kind))).unwrap_or_else(|| panic!("no {kind}: {got}")).clone();
+    let (said, tool) = (of("said"), of("tool"));
+    assert_eq!(said["data"]["text"], json!("I will look."), "{said}");
+    assert_eq!((&said["data"]["before"], &tool["data"]["call"]), (&json!("t1"), &json!("t1")), "{said} {tool}");
 }
 
 // spec: api-error-turn.AC-001

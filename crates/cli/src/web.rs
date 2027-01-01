@@ -1593,6 +1593,7 @@ fn router(web: Arc<Web>) -> Router {
 mod tests {
     use super::*;
 
+    // spec: conversation.AC-014
     #[test]
     fn a_drawing_that_comes_in_pieces_is_shown_whole() {
         let (mut g, start, ms) = (Gathered::default(), tokio::time::Instant::now(), Duration::from_millis);

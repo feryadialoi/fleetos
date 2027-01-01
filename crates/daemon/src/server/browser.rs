@@ -158,10 +158,11 @@ pub(super) fn address(typed: &str) -> Result<String, String> {
 pub(super) fn find_chrome() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path = std::env::var("PATH").unwrap_or_default();
-    locate(std::env::var_os("FLEETOS_CHROME").map(PathBuf::from), &home, &path)
+    let apps = [PathBuf::from("/Applications"), home.join("Applications")];
+    locate(std::env::var_os("FLEETOS_CHROME").map(PathBuf::from), &apps, &path)
 }
 
-fn locate(asked: Option<PathBuf>, home: &Path, path: &str) -> Option<PathBuf> {
+fn locate(asked: Option<PathBuf>, apps: &[PathBuf], path: &str) -> Option<PathBuf> {
     const MAC: [&str; 3] = [
         "Google Chrome.app/Contents/MacOS/Google Chrome",
         "Chromium.app/Contents/MacOS/Chromium",
@@ -181,7 +182,6 @@ fn locate(asked: Option<PathBuf>, home: &Path, path: &str) -> Option<PathBuf> {
     if let Some(p) = asked {
         return Some(p).filter(is_file);
     }
-    let apps = [PathBuf::from("/Applications"), home.join("Applications")];
     let mac = apps.iter().flat_map(|a| MAC.iter().map(move |m| a.join(m)));
     let named = path
         .split(':')
@@ -1328,15 +1328,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("bin");
-        assert_eq!(locate(None, dir.path(), &bin.display().to_string()), None);
+        let apps = [dir.path().join("Applications")];
+        assert_eq!(locate(None, &apps, &bin.display().to_string()), None);
         std::fs::write(bin.join("chromium-browser"), "").expect("file");
-        assert_eq!(locate(None, dir.path(), &bin.display().to_string()), Some(bin.join("chromium-browser")));
+        assert_eq!(locate(None, &apps, &bin.display().to_string()), Some(bin.join("chromium-browser")));
+        // An installed app goes before a name on the path.
+        let app = apps[0].join("Chromium.app/Contents/MacOS/Chromium");
+        std::fs::create_dir_all(app.parent().expect("parent")).expect("app");
+        std::fs::write(&app, "").expect("file");
+        assert_eq!(locate(None, &apps, &bin.display().to_string()), Some(app));
         // Asked for by name, it wins.
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").expect("file");
-        assert_eq!(locate(Some(mine.clone()), dir.path(), &bin.display().to_string()), Some(mine));
+        assert_eq!(locate(Some(mine.clone()), &apps, &bin.display().to_string()), Some(mine));
         // Not a file: not used.
-        assert_eq!(locate(Some(dir.path().join("none")), dir.path(), ""), None);
+        assert_eq!(locate(Some(dir.path().join("none")), &apps, ""), None);
     }
 
     // spec: browser.R-008

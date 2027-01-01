@@ -7,6 +7,14 @@
 
 const talks = new Map(), TALKS = 12;
 
+/** A conversation in its order. Words can be told of after the call that followed them: they stand before it. */
+function inOrder(list) {
+  const calls = new Map();
+  for (const i of list) if (i.call?.call) calls.set(i.call.call, i.id);
+  const at = (i) => { const c = i.said?.before && calls.get(i.said.before); return c && c < i.id ? c - 0.5 : i.id; };
+  return list.sort((a, b) => at(a) - at(b) || a.id - b.id);
+}
+
 /** The conversation with `id` as far as it was read. `watch` is called after each change. */
 function talkOf(id) {
   let d = talks.get(id);
@@ -18,11 +26,7 @@ function talkOf(id) {
   const ask = (q) => api(`/api/talk?${new URLSearchParams({ agent: id, cwd: by(id)?.cwd || '', ...q })}`);
   function take(got) {
     for (const i of got.items) items.set(i.id, i);
-    // Words can be told of after the call that followed them: they stand before it.
-    const calls = new Map();
-    for (const i of items.values()) if (i.call?.call) calls.set(i.call.call, i.id);
-    const at = (i) => { const c = i.said?.before && calls.get(i.said.before); return c && c < i.id ? c - 0.5 : i.id; };
-    d.list = [...items.values()].sort((a, b) => at(a) - at(b) || a.id - b.id);
+    d.list = inOrder([...items.values()]);
     d.first = Math.min(...items.keys());
     d.newest = Math.max(0, ...items.keys());
   }
@@ -168,7 +172,9 @@ function talkView(box, d, scroller, back_) {
     if (d.loaded) first = false;
   }
   function tick() {
-    const a = by(d.id), works = a && (a.running || a.state === 'starting') && !asksYou(a);
+    const a = by(d.id), asks = Boolean(a) && asksYou(a), works = a && (a.running || a.state === 'starting') && !asks;
+    // A call that waits for the person stands in its request, and here once it is answered.
+    for (const i of d.list) if (i.call) { const r = rows.get(i.id); if (r) r.el.hidden = asks && Boolean(i.call.asks); }
     nowLine.hidden = !works;
     if (works) { set(does, a.state === 'starting' ? 'Starting up' : doing(a) || 'Working'); set(since, a.since ? time(now() - a.since) : ''); }
     for (const i of d.list.slice(-40)) if (i.call?.state === 'running') rows.get(i.id)?.tick();

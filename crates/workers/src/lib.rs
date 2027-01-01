@@ -503,14 +503,9 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
         loop {
             flush_out(&mut out, &mut stdin, &ev_tx).await;
             tokio::select! {
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
-                            proto.on_line(v, &mut out);
-                        }
-                    }
-                    _ => break,
-                },
+                // In this order: a task given just before the kill is begun, so that it is
+                // cancelled and not left without an end.
+                biased;
                 cmd = cmd_rx.recv(), if commands_open => match cmd {
                     Some(c) => proto.on_command(c, &mut out),
                     None => commands_open = false,
@@ -519,6 +514,14 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
                     killed = true;
                     break;
                 }
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                            proto.on_line(v, &mut out);
+                        }
+                    }
+                    _ => break,
+                },
             }
         }
         if killed && proto.is_busy() {

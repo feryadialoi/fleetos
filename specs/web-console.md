@@ -3,7 +3,7 @@
 The page of `fleetos console --web`, redone from the mockup 兴来大人 approved on 2026-12-30: a list of
 the work on the left, and what is chosen in it, or new work, on the right. It replaces the map with
 floating windows of 2026-12-29, which showed who is connected to whom but not what to do. R-032 to R-048 are
-from the mockup approved on 2027-01-01 (Work page, graph, going back, Computers), and are not built yet.
+from the mockup approved on 2027-01-01 (Work page, graph, going back, Computers).
 An agent's page is `specs/conversation.md`, pages agents make are `specs/pages.md`.
 
 ```mermaid
