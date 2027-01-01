@@ -34,6 +34,18 @@ fn folder() -> Option<PathBuf> {
         .map(|c| c.join("sessions"))
 }
 
+/// Whether a Claude Code that runs now has the session `id` open, started with FleetOS or not.
+pub(super) fn claude_has_open(id: &str) -> bool {
+    let files = folder().and_then(|d| std::fs::read_dir(d).ok());
+    files.into_iter().flatten().flatten().any(|f| {
+        let path = f.path();
+        let Some(pid) = pid_of(&path) else { return false };
+        let says = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        // A file may stay behind: its process, which has a group, says that it runs.
+        says.is_some_and(|v| v["sessionId"] == json!(id)) && crate::lineage::chain_of(pid).is_some_and(|(_, group)| group.is_some())
+    })
+}
+
 /// The process a file of that folder is about. The folder has other files too, which are private.
 fn pid_of(path: &Path) -> Option<u32> {
     (path.extension()? == "json").then(|| path.file_stem()?.to_str()?.parse().ok())?

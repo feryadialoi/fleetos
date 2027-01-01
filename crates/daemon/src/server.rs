@@ -717,6 +717,8 @@ impl Daemon {
             "handle" => self.handle(params(req.params)?),
             "changes" => self.changes(params(req.params)?).await,
             "talk" => self.talk(&params(req.params)?),
+            "model" => self.change_model(params(req.params)?),
+            "resume" => self.resume_session(params(req.params)?),
             "handled" => self.handled(),
             "usage" => self.usage(),
             "computer" => self.computer(),

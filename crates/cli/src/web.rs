@@ -52,7 +52,8 @@ const FEED_KEPT: usize = 500;
 const FEED_WAIT_S: u64 = 30;
 
 /// The daemon methods the page may call by name, besides reading.
-const CALLS: [&str; 8] = ["approve", "cancel", "handle", "kill", "plan", "schedule", "settings", "unpair"];
+const CALLS: [&str; 10] =
+    ["approve", "cancel", "handle", "kill", "model", "plan", "resume", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -373,6 +374,9 @@ impl Web {
         let agents = (got.len() < before).then(|| label.unwrap_or(""));
         // The tasks these events are of: an open work view of one reads it again.
         let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(Value::is_string).collect();
+        // The agents whose conversation went on.
+        let mut talks: Vec<Value> = got.iter().map(|e| e["worker"].clone()).filter(Value::is_string).collect();
+        talks.dedup();
         let mut shown = Vec::new();
         if let Ok(mut live) = self.live.lock() {
             for e in got {
@@ -387,7 +391,7 @@ impl Web {
             }
         }
         // No page open is no error.
-        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "agents": agents }));
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "talks": talks, "agents": agents }));
     }
 
     /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
@@ -723,6 +727,20 @@ impl Web {
         if let Some(task) = worker["current_task"].as_str()
             && matches!(worker["state"].as_str(), Some("busy" | "awaiting_approval"))
         {
+            // It waits for an answer, and this is one: no, with what to do instead.
+            let open = match host {
+                None => call("approvals", json!({})).await?,
+                Some(_) => Value::Null,
+            };
+            let asked: Vec<&Value> =
+                open.as_array().into_iter().flatten().filter(|r| r["worker"] == json!(name)).collect();
+            for (i, r) in asked.iter().enumerate() {
+                let note = (i == 0).then_some(said);
+                call("approve", json!({ "as": "human", "request_id": r["request_id"], "allow": false, "note": note })).await?;
+            }
+            if !asked.is_empty() {
+                return Ok(format!("{agent} was told to do this instead"));
+            }
             call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said })).await?;
             return Ok(format!("{agent} was told"));
         }
@@ -910,6 +928,36 @@ async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>
     }
 }
 
+#[derive(Deserialize)]
+struct TalkQuery {
+    agent: String,
+    /// What was before this event.
+    #[serde(default)]
+    before: Option<i64>,
+    /// What is new or changed from this event on.
+    #[serde(default)]
+    from: Option<i64>,
+    /// Its folder, to name files from there.
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The conversation with one agent (specs/conversation.md).
+async fn talk(State(web): Shared, headers: HeaderMap, Query(q): Query<TalkQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    let (client, worker, _) = web.at(&q.agent).await;
+    let params = json!({ "as": "human", "worker": worker, "before": q.before, "from": q.from });
+    match client.call("talk", params).await {
+        Ok(v) => {
+            let events = v["events"].as_array().map(Vec::as_slice).unwrap_or_default();
+            Json(crate::talk::talk(events, v["more"] == json!(true), q.cwd.as_deref())).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
 /// One script run with its code and steps (DESIGN.md 16.34).
 async fn script(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>) -> Response {
     if let Err(code) = web.check(&headers, None, true).await {
@@ -1051,14 +1099,15 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
         }
     }
     let mut client = web.client.clone();
-    // The settings of a joined computer are its own daemon's.
-    if r.method == "settings" && let Some(host) = params.remove("host") {
+    // These name the computer: its settings are its own daemon's, and a session is where it was.
+    let of_computer = matches!(r.method.as_str(), "settings" | "resume");
+    if of_computer && let Some(host) = params.remove("host") {
         client = match web.on(host.as_str()).await {
             Ok((there, _)) => there,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
     }
-    let about = if r.method == "settings" { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
+    let about = if of_computer { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
     if let Some(key) = about {
         let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
         if joined.is_some() {
@@ -1333,6 +1382,8 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     kinds.push("session_changed");
     kinds.push("held_changed");
     kinds.push("agents_changed");
+    // What a conversation has and the feed does not.
+    kinds.extend(["tool_end", "went_back", "mail_delivered", "approval_blocked", "model_changed", "page"].iter().filter(|k| !kinds.contains(k)).copied().collect::<Vec<_>>());
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,
@@ -1399,6 +1450,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/stream", get(stream))
         .route("/api/stats", get(stats))
         .route("/api/task", get(task))
+        .route("/api/talk", get(talk))
         .route("/api/script", get(script))
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))

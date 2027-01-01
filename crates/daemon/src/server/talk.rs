@@ -37,11 +37,23 @@ impl Daemon {
     }
 }
 
-/// Take out what only the person reads: what a call gave, and its whole input.
+/// How much of one thing an agent said others than the person get.
+const SAID_MAX: usize = 2000;
+
+/// Take out what only the person reads: what a call gave, its whole input, the mail of another
+/// agent, and the rest of long words.
 pub(super) fn without_results(event: &mut fleetos_store::TaskEvent) {
     let secret: &[&str] = match event.kind.as_str() {
         "tool" => &["full"],
         "tool_end" => &["text", "diff"],
+        "mail_delivered" => &["text"],
+        "said" => {
+            if let Some((end, _)) = event.data["text"].as_str().and_then(|t| t.char_indices().nth(SAID_MAX)) {
+                let cut = event.data["text"].as_str().map(|t| t[..end].to_owned());
+                event.data["text"] = json!(cut);
+            }
+            return;
+        }
         _ => return,
     };
     if let Value::Object(data) = &mut event.data {

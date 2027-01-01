@@ -15,6 +15,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
+mod again;
+pub(super) use again::Again;
+
 /// What a worker is told when it asks for approval and no turn of a task is running.
 const NO_TASK_TO_ASK_FOR: &str = "No task is running and no person typed this turn, so nobody \
     is asked. End your turn now. If this action is still needed, it goes in a task from your \
@@ -61,6 +64,10 @@ pub(super) struct WorkerSlot {
     wrapping: Option<Uuid>,
     /// Set once it is to be stopped, which may be after the workers under it.
     stopping: bool,
+    /// It is to start again with this once it is idle.
+    again: Option<Again>,
+    /// What it ran before it started again, until the new process is ready.
+    former: Option<Again>,
     /// Turns of the current task tried again after a transient failure.
     retries: u32,
     /// Tool calls of the current task since its last file change (DESIGN.md 16.14).
@@ -380,6 +387,12 @@ enum Under {
 /// tool's error is only the message.
 fn refused(reason: &str, why: String) -> RpcError {
     RpcError::app(reason, format!("{reason}: {why}"))
+}
+
+/// The session `row` can go on with. A claude session that was never sent a message has no
+/// transcript, and `claude --resume` of it exits at once: such a worker starts anew.
+fn resumable(row: &fleetos_store::Worker) -> Option<String> {
+    row.session.clone().filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s))
 }
 
 /// Whether claude wrote a transcript for `session`: `<config>/projects/<project>/<session>.jsonl`,
@@ -888,8 +901,8 @@ pub(super) fn classify_failure(text: &str) -> Failure {
     Failure::Other
 }
 
-/// Longest narration line kept in a `said` event, in characters.
-const SAID_MAX: usize = 2000;
+/// The most kept of one thing said, in characters: the person reads it whole on the page.
+const SAID_MAX: usize = 20_000;
 
 /// What a worker is told when its turn is tried again.
 const RETRY_PROMPT: &str = "Your last turn stopped on an API or network error. Carry on with \
@@ -1563,15 +1576,7 @@ impl Daemon {
                 )));
             }
         };
-        let effort = p.effort.filter(|e| !e.trim().is_empty());
-        if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
-            let form = p.kind.agent().variant_id.as_deref();
-            let instead = form.map(|f| format!("; put the variant in the model id ({f})")).unwrap_or_default();
-            return Err(RpcError::invalid_params(format!(
-                "effort: {} takes no effort of its own{instead}",
-                p.kind
-            )));
-        }
+        let effort = again::effort_of(p.kind, p.effort)?;
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model.filter(|m| !m.trim().is_empty()),
@@ -1611,7 +1616,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all, None)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = crate::agents::notes(kind);
         if unmapped {
@@ -1677,6 +1682,7 @@ impl Daemon {
         named: Option<String>,
         terminal: Option<bool>,
         mcp_all: bool,
+        session: Option<String>,
     ) -> Result<WorkerInfo, RpcError> {
         if let Some(why) = crate::agents::no_work(kind, mode.permissions) {
             return Err(RpcError::app("agent_cannot", why));
@@ -1719,7 +1725,7 @@ impl Daemon {
             mcp_all,
             supervisor,
             lineage,
-            session: None,
+            session,
             worktree: None,
             branch: None,
             exited: false,
@@ -1877,7 +1883,7 @@ impl Daemon {
         // A statement of its own, so the store is unlocked before the launch.
         let inserted = self.store().insert_worker(&row).map_err(store_err);
         let started = inserted.and_then(|()| {
-            self.launch_worker(&row, None, choice).inspect_err(|_| {
+            self.launch_worker(&row, row.session.clone(), choice).inspect_err(|_| {
                 let _ = self.store().delete_worker(&row.name);
             })
         });
@@ -1907,13 +1913,7 @@ impl Daemon {
                 model: row.model.clone(),
                 effort: row.effort.clone(),
             };
-            // A claude session that was never sent a message has no transcript, and
-            // `claude --resume` of it exits at once: start such a worker anew.
-            let resume = row
-                .session
-                .clone()
-                .filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s));
-            match self.launch_worker(&row, resume, choice) {
+            match self.launch_worker(&row, resumable(&row), choice) {
                 Ok(_) => {
                     // Its total so far lived in the daemon that ended: sum it again.
                     let usage = self.stored_usage(&row);
@@ -2111,6 +2111,8 @@ impl Daemon {
                 task_tools: Default::default(),
                 wrapping: None,
                 stopping: false,
+                again: None,
+                former: None,
                 retries: 0,
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
@@ -2151,6 +2153,7 @@ impl Daemon {
             Event::Ready { session, model } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
+                    w.former = None;
                     if session.is_some() {
                         w.info.session = session.clone();
                     }
@@ -2506,6 +2509,11 @@ impl Daemon {
                 }
             }
             Event::Exited { code, stderr } => {
+                let stderr = match self.went_again(name, &stderr) {
+                    Ok(true) => return,
+                    Ok(false) => stderr,
+                    Err(e) => format!("it could not start again: {e}"),
+                };
                 let exiting = self.mark_exited(name);
                 // However it ended, the workers under it have lost their supervisor.
                 self.stop_tree(name, "fleetosd");
@@ -2781,6 +2789,7 @@ impl Daemon {
             None,
             Some(terminal),
             mcp_all,
+            None,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -2940,12 +2949,13 @@ impl Daemon {
         let from: Vec<String> = msgs.iter().map(|m| m.envelope.from.to_string()).collect();
         match way {
             Way::Steer(commands, task) => {
+                let words: String = text.chars().take(SAID_MAX).collect();
                 let _ = commands.send(Command::Steer(text));
                 self.event(
                     Some(task),
                     name,
                     "mail_delivered",
-                    json!({ "how": "steer", "from": from }),
+                    json!({ "how": "steer", "from": from, "text": words }),
                 );
             }
             Way::Task(supervisor) => {
@@ -2994,6 +3004,12 @@ impl Daemon {
                 return;
             };
             if !w.ready || w.info.state != "idle" {
+                return;
+            }
+            if w.again.is_some() {
+                // Its queue waits for the process that takes its place.
+                drop(workers);
+                self.ends_to_go_again(name);
                 return;
             }
             let Some(task) = w.queue.pop_front() else {
@@ -3897,7 +3913,7 @@ impl Daemon {
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all, None)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -4485,6 +4501,8 @@ pub(super) mod tests {
             task_tools: Default::default(),
             wrapping: None,
             stopping: false,
+            again: None,
+            former: None,
             retries: 0,
             steps: steps::StepGuard::default(),
             background_waits: 0,

@@ -376,6 +376,48 @@ fn an_idle_agent_is_closed_but_not_before_its_work_was_looked_at() {
     wait_for("closing it once accepted", || !up(&mine));
 }
 
+/// Asks before it runs a command, and reports what it was answered.
+const ASKS: &str = r#"#!/bin/sh
+read -r line
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
+while read -r line; do
+  printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"git push"}}]}}'
+  printf '%s\n' '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"c1","input":{"command":"git push"}}}'
+  read -r answer
+  case "$answer" in *'"deny"'*"Commit it only"*) say=told;; *) say=allowed;; esac
+  printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$say\"}"
+done
+"#;
+
+// spec: conversation.AC-002
+#[test]
+fn words_to_an_agent_that_asks_are_a_no_with_what_to_do_instead() {
+    let fleet = Fleet::new();
+    write_script(&fleet.dir.path().join("claude.sh"), ASKS);
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    let w = fleet
+        .call("spawn", json!({ "as": "human", "kind": "claude", "name": "shop", "cwd": fleet.cwd(), "permissions": "ask" }))
+        .expect("spawn")["name"]
+        .clone();
+    let task = fleet.call("dispatch", json!({ "as": "human", "worker": w, "prompt": "Ship it" })).expect("dispatch")["task"].clone();
+    wait_for("its question", || page.need("approval").is_some());
+    let (status, got) = page.ask("/api/tell", Some(json!({ "agent": w, "text": "Commit it only" })));
+    assert_eq!(status, 200, "{got}");
+    let end = || fleet.call("result", json!({ "task": task })).expect("task");
+    wait_for("its end", || end()["state"] == json!("done"));
+    assert_eq!(end()["result"], json!("told"));
+
+    let (status, talk) = page.ask("/api/talk?agent=claude.shop", None);
+    assert_eq!(status, 200, "{talk}");
+    let items = talk["items"].as_array().expect("items");
+    assert_eq!(items[0]["told"]["text"], json!("Ship it"), "{talk}");
+    assert_eq!(items[1]["call"]["how"], json!("You did not allow it"), "{talk}");
+    assert_eq!(items[2]["told"]["text"], json!("Commit it only"), "{talk}");
+    assert_eq!(items[3]["end"]["state"], json!("done"), "{talk}");
+}
+
 #[test]
 fn the_page_needs_its_key() {
     let fleet = Fleet::new();

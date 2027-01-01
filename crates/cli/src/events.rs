@@ -495,7 +495,7 @@ pub(crate) fn call_text(data: &Value) -> String {
 }
 
 /// `path` relative to the worker's `cwd`, or as it is when it is not inside.
-fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
+pub(crate) fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
     let Some(cwd) = cwd else {
         return path;
     };

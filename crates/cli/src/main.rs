@@ -16,6 +16,7 @@ mod schedule;
 mod script;
 mod shell;
 mod stats;
+mod talk;
 mod top;
 mod update;
 mod web;
