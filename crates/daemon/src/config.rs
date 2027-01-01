@@ -382,6 +382,12 @@ pub struct WorkersConfig {
     /// join with `fleetos attach`, rather than headless: `claude` and `agy` can.
     #[serde(deserialize_with = "agents")]
     pub terminal: Vec<AgentKind>,
+    /// Options of the agent's own program for every worker of a kind (specs/agent-args.md).
+    #[serde(deserialize_with = "by_agent")]
+    pub args: HashMap<AgentKind, Vec<String>>,
+    /// Those for a worker that runs its real screen in a terminal only.
+    #[serde(deserialize_with = "by_agent")]
+    pub terminal_args: HashMap<AgentKind, Vec<String>>,
 }
 
 impl Default for WorkersConfig {
@@ -396,6 +402,8 @@ impl Default for WorkersConfig {
             schedule_keep_s: 3600,
             close_idle_s: 0,
             terminal: Vec::new(),
+            args: HashMap::new(),
+            terminal_args: HashMap::new(),
         }
     }
 }

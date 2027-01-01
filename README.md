@@ -282,6 +282,27 @@ A kept server's tool calls arrive as approval requests named `mcp__<server>__<to
 by name with `[policy] allow_tools`, or set `mcp_allow = true` under `[workers]` to let claude
 call every tool of the kept servers without asking (default false).
 
+A worker's program can be given options of its own. Put them after `--` (`fleetos_spawn` takes
+them as `args`, a list of strings), or name in config.toml those every worker of a kind gets:
+
+```sh
+fleetos spawn --kind agentos --interactive -- --mascot red --nickname Long
+```
+
+```toml
+[workers.args]            # every worker of the kind
+claude = ["--add-dir", "/home/me/notes"]
+[workers.terminal_args]   # only one that runs its real screen in a terminal
+agentos = ["--mascot", "red"]  # `agentos chat` knows it, `agentos acp` does not
+```
+
+Each reaches the program as one argument, never through a shell, after FleetOS's own, config.toml's
+first. The worker keeps them: after a restart, a model change or a fresh session it starts with them
+again, and `fleetos status` shows them. What FleetOS sets itself is refused (the model, effort,
+session, settings, MCP configuration, output format), and so is anything that skips the asking:
+use `permissions`. At most 40, each at most 4096 bytes. A program that does not know an option ends
+the spawn with its own words, and no worker stays. `fleetos config check` checks the lists.
+
 A supervisor controls every worker below it, not only the ones it spawned itself: if your worker's
 worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
 control its siblings or anyone above it.

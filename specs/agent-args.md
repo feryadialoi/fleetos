@@ -46,7 +46,8 @@ flowchart LR
   - AC-004: Given `--dangerously-skip-permissions`, `--model=x` or `--settings`, when a worker is spawned with it, then it is refused and the
     answer names `permissions`, `model` or that FleetOS sets it.
 - R-005: An option the program does not know ends the start with what the program said, for the person and for the agent that
-  spawned it, and no worker stays behind.
+  spawned it, and no worker stays behind. For that, a spawn with options answers only once the program is ready or
+  has ended, after 20 seconds at the latest.
   - AC-005: Given a program that ends with "unexpected argument '--mascot'", when it is spawned with it, then the spawn or its first
     task fails with these words.
 - R-006: They are shown with the worker in `fleetos_status` and recorded with its start. A spawn on another computer sends them there;
@@ -56,5 +57,8 @@ flowchart LR
 ## API
 
 - RPC `spawn` and MCP tool `fleetos_spawn`: `args: [string]`, at most 40, each at most 4096 bytes, without NUL. A worker in `status` has `args` when it
-  has some.
+  has some: config.toml's, then those given.
+- A client asks for a spawn with options as `spawn_args`, also between computers. A fleetosd from before options does
+  not know that method and refuses, where it would start the agent without them under `spawn`.
+- `POST /api/start` refuses options for a plan or a schedule, which start their workers later.
 - `POST /api/start`: `args: [string]`. The page splits its field as a shell would split words with quotes, and expands nothing.

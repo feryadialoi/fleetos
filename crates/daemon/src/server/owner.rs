@@ -27,7 +27,7 @@ pub(super) const COMPUTER: &str = "computer";
 const CALLS: &[&str] = &[
     "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "files", "handle", "handled", "held",
     "kill", "limits", "github_connect", "model", "models", "peers", "plan", "result", "resume", "rewind", "schedule", "screen", "script_run", "scripts",
-    "search", "settings", "send", "sessions", "ship", "spawn", "stats", "status", "steer", "talk", "tasks", "trigger", "usage", "watch",
+    "search", "settings", "send", "sessions", "ship", "spawn", crate::agent_args::SPAWN, "stats", "status", "steer", "talk", "tasks", "trigger", "usage", "watch",
 ];
 
 /// How long a browser stays signed in.

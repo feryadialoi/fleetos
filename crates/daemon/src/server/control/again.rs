@@ -173,7 +173,7 @@ impl Daemon {
         let named = p.name.as_deref().map(name_part).transpose()?;
         let mode = Mode { permissions: self.live.get().default.unwrap_or_default(), hold: true };
         let under = Under::Supervisor(p.caller);
-        to_value(self.start_worker(p.kind, p.cwd, choice, under, false, None, mode, named, None, true, Some(session))?)
+        to_value(self.start_worker(p.kind, p.cwd, choice, under, false, None, mode, named, None, true, Some(session), Vec::new())?)
     }
 
     /// Who has `session` open now, in a sentence: two programs that write one session spoil it.

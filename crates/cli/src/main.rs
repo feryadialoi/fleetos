@@ -281,6 +281,11 @@ enum Cmd {
         /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
         #[arg(long)]
         json: bool,
+        /// After `--`: options of the agent's own program, each passed on as it is, such as
+        /// `-- --mascot red --nickname Long`. `[workers.args]` in config.toml names those every
+        /// worker of a kind gets.
+        #[arg(last = true, value_name = "OPTIONS")]
+        args: Vec<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     #[command(hide = true)]
@@ -1005,6 +1010,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             task,
             check,
             json,
+            args,
         } => {
             let interactive = if interactive {
                 Some(true)
@@ -1022,7 +1028,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "effort": effort, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "effort": effort, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp, "args": (!args.is_empty()).then_some(args) });
             // A spawn needs fleetosd: the first one on a machine starts it (DESIGN.md 16.33).
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);

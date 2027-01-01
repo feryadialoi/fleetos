@@ -80,6 +80,9 @@ pub struct Spec {
     /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
+    /// Options of the program's own, after every argument of FleetOS's, each as it is
+    /// (specs/agent-args.md).
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +431,7 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(proto.args())
+        .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .envs(proto.env())
         .current_dir(&spec.cwd)
@@ -844,6 +848,7 @@ mod tests {
             env: Vec::new(),
             user_mcp: UserMcp::default(),
             bypass: false,
+            args: Vec::new(),
         }
     }
 

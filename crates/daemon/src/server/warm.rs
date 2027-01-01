@@ -306,6 +306,7 @@ impl Daemon {
                 .unwrap_or_default();
                 let spec = Spec {
                     mcp_all: true,
+                    args: Vec::new(),
                     user_mcp,
                     name: job.endpoint.clone(),
                     kind: job.kind,
