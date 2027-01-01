@@ -564,6 +564,9 @@ pub(super) struct DispatchParams {
     pr: Option<String>,
     /// `implementer` or `reviewer`: whose the pull request is, for the task.
     role: Option<String>,
+    /// Files that go with the prompt (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -655,6 +658,8 @@ pub(super) struct SteerParams {
     caller: String,
     task: Uuid,
     text: String,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -667,6 +672,9 @@ pub(super) struct ApproveParams {
     /// With `allow`: allow the same tool for the rest of this task without asking.
     #[serde(default)]
     for_task: bool,
+    /// Files that go with the note.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2247,6 +2255,14 @@ impl Daemon {
                     self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
+                // Reading what the person sent with a message asks nobody.
+                if self.reads_sent_file(name, &tool, &full) {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer { request, allow: true, note: None });
+                    }
+                    self.event(Some(task), name, "approval_auto", json!({ "tool": tool, "detail": detail, "rule": "a file you sent" }));
+                    return;
+                }
                 // Its supervisor allowed this tool for the rest of the task.
                 let for_task = self.workers().get(name).and_then(|w| {
                     (w.task_tools.contains(&tool) && !policy::is_unnamed(&tool)).then(|| (w.commands.clone(), w.info.cwd.clone()))
@@ -2443,6 +2459,11 @@ impl Daemon {
                 let Some((cwd, commands, worker_mode)) = ctx else {
                     return;
                 };
+                if self.reads_sent_file(name, &tool, &full) {
+                    let _ = commands.send(Command::Answer { request, allow: true, note: None });
+                    self.event(None, name, "approval_auto", json!({ "tool": tool, "detail": detail, "rule": "a file you sent" }));
+                    return;
+                }
                 let live = self.live.get();
                 let verdict = approval_verdict(
                     effective_mode(worker_mode, None),
@@ -3154,6 +3175,7 @@ impl Daemon {
 
     pub(super) fn dispatch_task(self: &Arc<Self>, mut p: DispatchParams) -> RpcResult {
         self.actor(&p.caller)?;
+        let files = self.files_of(&p.caller, &p.files)?;
         // A new session for this task: the context the worker carries is not read again.
         let replaced = if p.fresh {
             let old = p.worker.clone();
@@ -3259,7 +3281,7 @@ impl Daemon {
             id: Uuid::now_v7(),
             worker: p.worker.clone(),
             supervisor: p.caller.clone(),
-            prompt: p.prompt.clone(),
+            prompt: super::files::with_paths(&p.prompt, &files),
             approvals,
             policy: p.policy.clone(),
             hold: p.hold,
@@ -3280,11 +3302,12 @@ impl Daemon {
             updated_at: now,
         };
         self.insert_task(&task, &root)?;
+        self.sent(&files, &p.worker, Some(task.id));
         self.event(
             Some(task.id),
             &p.worker,
             "dispatched",
-            json!({ "by": p.caller, "prompt": p.prompt }),
+            super::files::add_to(json!({ "by": p.caller, "prompt": p.prompt }), &files),
         );
         if let Some(w) = &ownership {
             self.event(
@@ -3504,7 +3527,9 @@ impl Daemon {
         let in_place = self.workers().get(&task.worker).is_some_and(|w| {
             fleetos_workers::native_steer(w.info.kind, w.terminal.is_some())
         });
-        let _ = commands.send(Command::Steer(p.text.clone()));
+        let files = self.files_of(&p.caller, &p.files)?;
+        self.sent(&files, &task.worker, Some(task.id));
+        let _ = commands.send(Command::Steer(super::files::with_paths(&p.text, &files)));
         let how = if in_place {
             "in place"
         } else {
@@ -3514,7 +3539,7 @@ impl Daemon {
             Some(task.id),
             &task.worker,
             "steered",
-            json!({ "by": p.caller, "text": p.text, "how": how }),
+            super::files::add_to(json!({ "by": p.caller, "text": p.text, "how": how }), &files),
         );
         Ok(json!({ "ok": true, "how": how }))
     }
@@ -3553,6 +3578,8 @@ impl Daemon {
                 "this task's approvals go to the human: `fleetos approve` on the CLI",
             ));
         }
+        let files = self.files_of(&p.caller, &p.files)?;
+        self.sent(&files, &worker, Some(task));
         let for_task = p.allow && p.for_task;
         if let Some(w) = self.workers().get_mut(&worker) {
             w.approvals.remove(&p.request_id);
@@ -3569,7 +3596,7 @@ impl Daemon {
         let _ = commands.send(Command::Answer {
             request,
             allow: p.allow,
-            note: note.clone(),
+            note: (!files.is_empty()).then(|| super::files::with_paths(note.as_deref().unwrap_or(""), &files)).or_else(|| note.clone()),
         });
         let _ = self
             .store()
@@ -3583,6 +3610,7 @@ impl Daemon {
         if for_task {
             data["for_task"] = json!(true);
         }
+        let data = super::files::add_to(data, &files);
         self.event(Some(task), &worker, "approval_answered", data);
         Ok(json!({ "ok": true }))
     }
@@ -4121,6 +4149,7 @@ impl Daemon {
                 pruned.push(name);
             }
         }
+        self.sweep_files()?;
         self.notify.notify_waiters();
         Ok(json!({ "pruned": pruned, "tasks": tasks, "events": events }))
     }
@@ -4448,6 +4477,7 @@ pub(super) mod tests {
             None,
             None,
             false,
+            None,
         )
             .map(|w| w.name)
     }

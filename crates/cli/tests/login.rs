@@ -657,3 +657,32 @@ fn a_session_held_on_a_joined_computer_is_joined_from_the_page() {
         b["agents"].as_array().is_some_and(|l| l.iter().all(|a| a["held"].is_null()))
     });
 }
+
+// spec: message-files.AC-003
+#[test]
+fn a_file_for_an_agent_on_a_joined_computer_is_kept_there() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", ASKS, "[workers]\nterminal = []\n");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let label = w.call(&server, "hosts", json!({})).expect("hosts")["hosts"][0]["label"].as_str().expect("a label").to_owned();
+    let spawn = json!({ "as": "human", "kind": "claude", "tier": "standard", "name": "site", "cwd": laptop.home });
+    w.call(&laptop, "spawn", spawn).expect("spawn");
+    let bytes = vec![3u8; 1_200_000];
+    let req = w.http.post(format!("{}/api/file?agent=claude.site@{label}&name=trace.log", w.url));
+    let got = w.send(req.header("cookie", &session).header("x-fleetos-ui", "page").body(bytes.clone()));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let id = got.json()["id"].as_str().expect("an id").to_owned();
+    wait_for("the agent on the board", || {
+        w.get("/api/board", &session).json()["agents"].as_array().is_some_and(|a| !a.is_empty())
+    });
+    let told = w.post("/api/tell", &session, json!({ "agent": format!("claude.site@{label}"), "text": "Read this", "files": [id] }));
+    assert_eq!(told.status, 200, "{}", told.body);
+    let there = laptop.home.join("files").join(&id).join("trace.log");
+    assert_eq!(std::fs::read(&there).expect("kept on that computer"), bytes);
+    assert!(!server.home.join("files").exists(), "nothing of it stayed on the server");
+    let tasks = w.call(&laptop, "tasks", json!({})).expect("tasks");
+    assert!(tasks[0]["prompt"].as_str().is_some_and(|p| p.contains(&there.display().to_string())), "{tasks}");
+}
