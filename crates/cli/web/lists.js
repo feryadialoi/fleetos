@@ -13,6 +13,8 @@ function h(tag, attrs = {}, ...kids) {
   return el;
 }
 const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+const btn = (label, onclick, look = '') => h('button', { type: 'button', class: `ds-btn ds-btn-sm ${look}`, onclick }, label);
+const phone = () => innerWidth <= 900;
 
 // Each kind of agent: its name and its mark. One without a mark of its own shows its first letter.
 // The agents a person brings are added to it as their computers tell of them (`learn`).

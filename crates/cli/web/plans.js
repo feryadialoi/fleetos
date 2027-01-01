@@ -207,7 +207,7 @@ function readStep(p, s) {
       st.note && [h('h3', {}, st.state === 'failed' ? 'Why it failed' : 'How it ended'), h('div', { class: 'prose' }, st.note)],
       again && [word, h('div', { class: 'acts' }, btn('Try again', retry, 'ds-btn-primary'), btn('Skip it', (e) => act(e.currentTarget, () => planCall(p, 'skip', { step: s.id }), `${s.title}: skipped`)))],
       st.report && [h('h3', {}, 'What it reported'), reported(st.report)],
-      [h('div', { class: 'acts' }, st.task && btn('Show its work', () => openWork(st.worker, st.task, by(st.worker))), st.commit && btn('Show its changes', () => openPlanChanges(p.id, s.id)))],
+      [h('div', { class: 'acts' }, st.task && btn('Show its work', () => openAt({ worker: st.worker, task: st.task })), st.commit && btn('Show its changes', () => openPlanChanges(p.id, s.id)))],
       [h('h3', {}, 'What it was asked'), h('div', { class: 'prose' }, st.prompt)],
       st.check && [h('h3', {}, 'What must pass'), h('div', { class: 'diff' }, h('div', {}, st.check))],
     ].filter(Boolean).flat().filter(Boolean));

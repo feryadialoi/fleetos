@@ -20,8 +20,6 @@ function prose(el, text) {
   }
   el.replaceChildren(...out);
 }
-const btn = (label, onclick, look = '') => h('button', { type: 'button', class: `ds-btn ds-btn-sm ${look}`, onclick }, label);
-const phone = () => innerWidth <= 900;
 
 // --- Talking to the server -------------------------------------------------------------------
 
@@ -31,12 +29,11 @@ function takeToken() {
   const m = location.hash.match(/t=([0-9a-f]{64})/);
   if (m) {
     sessionStorage.setItem('fleetos-token', m[1]);
-    history.replaceState(null, '', location.pathname);
+    history.replaceState(history.state, '', location.pathname);
   }
   return sessionStorage.getItem('fleetos-token') || '';
 }
 let TOKEN = takeToken();
-addEventListener('hashchange', () => { TOKEN = takeToken(); location.reload(); });
 
 const headers = () => ({ 'x-fleetos-ui': 'page', 'x-fleetos-token': TOKEN, 'x-fleetos-zone': String(-new Date().getTimezoneOffset()), 'content-type': 'application/json' });
 async function api(path, options = {}) {
@@ -94,8 +91,8 @@ function sure(label, question, doIt, look = 'ds-btn-danger') {
 // --- State -----------------------------------------------------------------------------------
 
 let board = null, ahead = 0, trouble = '', live = false;
-// The view ('work', 'week' or 'hosts'), and what is chosen in the list of work and of computers.
-let view = 'work', chosen = null, computer = null;
+// The view that is shown and what is chosen in it: of `place`, set by `arrive`.
+let view = 'work', chosen = null;
 const now = () => Date.now() + ahead;
 const by = (id) => board?.agents.find((a) => a.id === id);
 // A held session has another id once its agent registered with FleetOS, and again when that ends.
@@ -159,11 +156,14 @@ async function read() {
   try {
     const got = await api('/api/board');
     ahead = got.now - Date.now();
+    const first = !board;
     board = got;
     for (const a of board.agents) if (a.held) heldAs.set(a.id, a.held);
     chosen = nowOf(chosen);
+    if (chosen !== place.id) { place = { ...place, id: chosen }; history.replaceState(history.state, '', addressOf(place)); }
     trouble = '';
     learnAll();
+    if (first) { arrive(place, { inside: document.body.classList.contains('inside') }); takeSeat(); }
   } catch (e) {
     trouble = e.message;
   }
@@ -183,6 +183,8 @@ async function follow() {
       live = true; wait = 500;
       // What changed while it was not connected is not told.
       here.clear();
+      talksHeard();
+      pagesHeard();
       read();
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       for (let rest = ''; ;) {
@@ -202,14 +204,18 @@ async function follow() {
 }
 function heard(got) {
   if (typeof got.agents === 'string') here.delete(got.agents);
-  for (const w of windows.values()) if (w.task && (got.tasks || []).includes(w.task)) w.load();
-  windows.get('history')?.heard?.(got.events);
+  talksHeard(got.talks || []);
+  for (const w of windows.values()) {
+    if (w.task && (got.tasks || []).includes(w.task)) w.load();
+    w.heard?.(got);
+  }
+  if (got.pages) pagesHeard();
   read();
 }
 
 // --- Top -------------------------------------------------------------------------------------
 
-const VIEWS = [['work', 'Work'], ['week', 'Automations'], ['hosts', 'Computers']];
+const VIEWS = [['work', 'Work'], ['pages', 'Pages'], ['week', 'Automations'], ['hosts', 'Computers']];
 const status = h('span', { class: 'status', role: 'status' });
 const tabsTop = h('div', { class: 'ds-tabs views', role: 'radiogroup', 'aria-label': 'View' },
   VIEWS.map(([k, t]) => h('button', { type: 'button', class: 'ds-tab', role: 'radio', 'data-view': k, onclick: () => show(k) }, t)));
@@ -223,15 +229,23 @@ dress(localStorage.getItem('fleetos-theme') || (matchMedia('(prefers-color-schem
 // Only on a page with a sign-in.
 const account = btn('Account', () => openAccount());
 account.hidden = true;
-$('top').append(h('h1', {}, h('img', { src: '/logo/fleetos.svg', alt: '' }), 'FleetOS'), tabsTop, status,
-  h('nav', { 'aria-label': 'More' }, btn('History', () => openHistory()), btn('Usage', () => openUsage()), theme, account));
+const wholes = { search: btn('Search', () => show('search')), history: btn('History', () => show('history')) };
+// What is used now and then.
+const more = h('div', { class: 'pop more-menu', id: 'more-menu', popover: 'auto', onclick: (e) => { if (e.target.closest('button') && e.target !== theme) more.hidePopover(); } },
+  btn('Usage', () => openUsage()), btn('Alerts', () => openAlerts()), theme, account);
+const moreBtn = btn('More', () => {});
+moreBtn.setAttribute('popovertarget', 'more-menu');
+more.addEventListener('toggle', (e) => { moreBtn.setAttribute('aria-pressed', String(e.newState === 'open')); });
+more.addEventListener('beforetoggle', () => { const r = moreBtn.getBoundingClientRect(); more.style.top = `${r.bottom + 6}px`; more.style.right = `${Math.max(8, innerWidth - r.right)}px`; });
+$('top').append(h('h1', {}, h('img', { src: '/logo/fleetos.svg', alt: '' }), 'FleetOS'), tabsTop, status, h('nav', { 'aria-label': 'More' }, wholes.search, wholes.history, moreBtn, more));
 
 function drawTop() {
   set(status, trouble && board ? 'Not connected' : !live && board ? 'Connecting again' : '');
   account.hidden = !board?.me;
-  const n = needing().length;
-  document.title = n ? `${n} need${n > 1 ? '' : 's'} you, FleetOS` : 'FleetOS';
+  const n = needing().length, here_ = board && place.id ? placeName(place) : VIEWS.find(([k]) => k === view)?.[1] || cap(view);
+  document.title = `${n ? `${n} need${n > 1 ? '' : 's'} you. ` : ''}${here_}, FleetOS`;
   for (const b of tabsTop.children) b.setAttribute('aria-checked', String(b.dataset.view === view));
+  for (const [k, b] of Object.entries(wholes)) b.setAttribute('aria-pressed', String(k === view));
 }
 
 // --- What needs you --------------------------------------------------------------------------
@@ -244,8 +258,7 @@ const NEED = {
   failed: ['Failed', 'fail'], review: ['To review', 'ready'], connect: ['Not connected', 'wait'], says: ['Asks you', 'wait'],
   plan_ready: ['Plan to look at', 'wait'], plan_failed: ['No plan', 'fail'], plan_stuck: ['Step failed', 'fail'], plan_done: ['Plan done', 'ready'],
 };
-/** Where what `n` asks for is decided: a page of the list of work. */
-const placeOf = (n) => (n.plan ? `plan:${n.plan}` : n.schedule ? `auto:${n.schedule}` : by(n.agent) ? n.agent : `task:${n.task}`);
+const placeOf = (n) => (n.plan ? `plan:${n.plan}` : n.schedule ? `auto:${n.schedule}` : n.agent);
 
 /** The question of `n` with its buttons, at the top of the page of what asks it. */
 function fillNeed(item, n) {
@@ -305,51 +318,85 @@ function needBox(find) {
 
 function draw() {
   document.body.dataset.view = view;
+  document.body.classList.toggle('as-graph', view === 'work' && look === 'graph');
   drawTop();
   if (view === 'week') drawWeek();
   else if (view === 'hosts') drawComputers();
-  else drawList();
-  // What was open is gone, an agent that was closed for example.
-  if (view === 'work' && board && chosen !== 'new' && !(chosen && known(chosen))) select(firstPlace(), false);
+  else if (view === 'pages') drawPages();
+  else if (view === 'work') drawList();
+  if (board && !chosen) {
+    // Beside a list there is always a page. On a phone the list is a page itself, and a graph needs the room.
+    const first = phone() ? null : view === 'work' ? (look === 'list' ? firstPlace() : null) : view === 'hosts' ? firstComputer() : view === 'pages' ? firstPage() : null;
+    if (first) { go({ view, id: first }, { auto: true }); return; }
+  } else if (board && !known(chosen)) {
+    toast(view === 'hosts' ? 'That computer is not in the list any more.' : 'That is done, or it was removed.');
+    go({ view }, { auto: true });
+    return;
+  }
+  if (view === 'work' && look === 'graph') drawGraph();
   if (board) compose.follow();
   for (const w of [...windows.values()]) w.draw?.();
 }
-const known = (id) => (id.startsWith('plan:') ? Boolean(planOf(id.slice(5))) : id.startsWith('auto:') ? board.automations.some((a) => a.name === id.slice(5)) : id.startsWith('task:') || Boolean(by(id)));
+/** Whether what is chosen still is. An agent's page stays when it is closed: it says so itself. */
+const known = (id) => (view === 'hosts' ? id === 'add' || board.computers.some((c) => c.id === id) : id.startsWith('plan:') ? Boolean(planOf(id.slice(5)))
+  : id.startsWith('auto:') || view === 'week' ? board.automations.some((a) => a.name === id.replace(/^auto:/, '')) : true);
 
-/** Open the page of `id` beside the list: an agent, 'plan:', 'auto:', 'task:' or 'new'. */
-function select(id, go = true) {
-  view = 'work';
-  chosen = id;
-  // On a phone the page is in the place of the list.
-  document.body.classList.toggle('inside', go);
-  fillPane();
-  draw();
+/** Open the page of `id` beside the list: an agent, 'plan:', 'auto:', 'ended:' or 'new'. */
+const select = (id) => go({ view: 'work', id });
+const show = (to) => go({ view: to });
+/** Open a place in the conversation of a worker: what a search found, a past run or a finished task. */
+async function openAt({ worker, task, seq, host }) {
+  const from = onPage;
+  try {
+    if (!worker && task) { const got = await api(`/api/task?${new URLSearchParams({ id: host && !task.includes('@') ? `${task}@${host}` : task })}`); worker = got.worker; host ||= at(task)[1]; }
+  } catch (e) { toast(e.message, true); return; }
+  onPage = from;
+  go({ view: 'work', id: host && !worker.endsWith(`@${host}`) ? `${worker}@${host}` : worker, tab: 'conversation' }, { at: { task, seq } });
 }
-function show(to) {
-  view = to;
-  document.body.classList.remove('inside');
+/** Show a place: what `go` and the browser's Back and Forward end in. `inside`: on a phone its page, not the list. */
+function arrive(to, { at: where = {}, inside = false } = {}) {
+  place = to;
+  view = to.view;
+  chosen = nowOf(to.id);
+  document.body.classList.toggle('inside', inside || WHOLE.includes(view));
   closeSheets();
-  if (to === 'hosts') { computer ??= board?.computers[board.me ? 1 : 0]?.id ?? board?.host; }
-  if (to !== 'week') fillPane();
+  fillPane(where || {});
   draw();
 }
-function fillPane() {
+function fillPane(where = {}) {
   emptyPane();
-  if (view === 'hosts') { if (computer) inPane(() => openComputer(computer)); return; }
-  if (chosen === 'new') { $('pane').append(compose.el); if (!phone()) compose.focus(); return; }
-  if (!board || !chosen) return;
+  if (chosen === 'new' && view === 'work') { $('pane').append(compose.el); if (!phone()) compose.focus(); return; }
+  if (!board) return;
+  if (WHOLE.includes(view)) { inPane(view === 'history' ? openHistory : openSearch); return; }
+  if (!chosen || !known(chosen)) return;
+  if (view === 'week') { openAuto(chosen, where.change); return; }
   const [kind, id] = chosen.split(/:(.*)/s);
   inPane(() => {
-    if (kind === 'plan') openPlan(id);
+    if (view === 'hosts') { if (chosen === 'add') openAddComputer(); else openComputer(chosen, place.tab); } else if (view === 'pages') openPage(chosen);
+    else if (kind === 'plan') openPlan(id);
     else if (kind === 'auto') openAuto(id);
-    else if (kind === 'task') { const n = board.needs.find((x) => x.task === id); openWork(n?.agent || board.history.find((t) => t.task === id)?.agent || 'work', id); }
-    else openAgent(by(chosen));
+    else if (kind === 'ended') openEnded(chosen);
+    else openAgent(chosen, { ...where, tab: place.tab });
   });
 }
 
+// --- Pages, search and alerts, each in its own file -------------------------------------------
+
+/** The pages agents made, in the place of the list of work. */
+function drawPages() {
+  sideWork.hidden = sideHosts.hidden = true;
+  sidePages.hidden = false;
+  if (!sidePages.firstChild) pagesView(sidePages, goPage);
+  pagesChosen(chosen);
+}
+function openPage(id) { pageView($('pane').appendChild(h('div')), id, { back }); }
+function openSearch() { searchView(openWindow('search', 'Search', 'Everything your agents were asked, said and did').body); }
+function openAlerts() { const w = openWindow('alerts', 'Alerts', ''); if (w) alertsView(w.body); }
+
 const compose = composer();
-fillPane();
-draw();
+arrive(placeAt(location.hash) || place, { inside: Boolean(placeAt(location.hash)?.id) && !history.state?.auto });
+// The window is made wide enough for a page beside the list, or a phone is turned.
+matchMedia('(max-width: 900px)').addEventListener('change', () => draw());
 follow();
 // Only the clock on the rows and on held back requests: nothing is asked of the server.
 setInterval(() => {

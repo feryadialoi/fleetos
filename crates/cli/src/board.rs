@@ -586,7 +586,7 @@ impl Desk<'_> {
         let cwd = text(info, "cwd");
         json!({
             "id": w.name, "under": supervisor, "state": state, "word": word, "session": false,
-            "who": who(&text(info, "kind"), &text(info, "model")),
+            "who": who(&text(info, "kind"), &text(info, "model")), "model": info["model"], "effort": info["effort"],
             "doing": first_line(&doing), "title": w.title,
             "project": folder(&cwd), "cwd": cwd, "branch": info["branch"],
             "host": host_of(&w.name).unwrap_or(self.host),

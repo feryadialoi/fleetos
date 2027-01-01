@@ -69,6 +69,16 @@ const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
 const TERMINAL_JS: &str = include_str!("../web/terminal.js");
+/// More files of the page, each served under its own name.
+const PAGE: [(&str, &str); 7] = [
+    ("tools.js", include_str!("../web/tools.js")),
+    ("talk.js", include_str!("../web/talk.js")),
+    ("notes.js", include_str!("../web/notes.js")),
+    ("computers.js", include_str!("../web/computers.js")),
+    ("graph.js", include_str!("../web/graph.js")),
+    ("nav.js", include_str!("../web/nav.js")),
+    ("work.css", include_str!("../web/work.css")),
+];
 /// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
 const LOGOS: [(&str, &[u8]); 12] = [
     ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
@@ -487,7 +497,11 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "xterm.js" => asset("text/javascript; charset=utf-8", XTERM_JS),
         "xterm.css" => asset("text/css; charset=utf-8", XTERM_CSS),
         "addon-fit.js" => asset("text/javascript; charset=utf-8", FIT_JS),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => match PAGE.iter().find(|(name, _)| *name == path) {
+            Some((_, text)) if path.ends_with(".css") => asset("text/css; charset=utf-8", *text),
+            Some((_, text)) => asset("text/javascript; charset=utf-8", *text),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
     }
 }
 
@@ -1465,8 +1479,8 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
 }
 
 fn router(web: Arc<Web>) -> Router {
-    Router::new()
-        .route("/", get(index))
+    let page = PAGE.iter().fold(Router::new(), |r, (name, _)| r.route(&format!("/{name}"), get(move |s, h| static_file(s, h, name))));
+    page.route("/", get(index))
         .route("/app.js", get(|s, h| static_file(s, h, "app.js")))
         .route("/views.js", get(|s, h| static_file(s, h, "views.js")))
         .route("/lists.js", get(|s, h| static_file(s, h, "lists.js")))
