@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::{
-    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, result, str_at, text_of,
 };
 
 pub struct Claude {
@@ -316,15 +316,17 @@ impl Protocol for Claude {
                     .unwrap_or_default();
                 for b in blocks {
                     match str_at(&b, "/type") {
-                        Some("tool_use") => out.event(Event::Tool {
-                            name: str_at(&b, "/name").unwrap_or("tool").to_owned(),
-                            detail: b.get("input").map(compact).unwrap_or_default(),
-                        }),
+                        Some("tool_use") => out.event(Event::tool(
+                            str_at(&b, "/id").unwrap_or_default(),
+                            str_at(&b, "/name").unwrap_or("tool"),
+                            b.get("input"),
+                        )),
                         Some("text") => {
                             let text = str_at(&b, "/text").unwrap_or("").trim();
                             if !text.is_empty() {
                                 out.event(Event::Said {
                                     text: text.to_owned(),
+                                    before: None,
                                 });
                             }
                         }
@@ -342,6 +344,9 @@ impl Protocol for Claude {
                         out.event(Event::Context { tokens });
                     }
                 }
+            }
+            Some("user") if msg.get("isReplay") != Some(&Value::Bool(true)) => {
+                result::claude_ends(&msg).into_iter().for_each(|(_, end)| out.event(end));
             }
             Some("system") if str_at(&msg, "/subtype") == Some("background_tasks_changed") => {
                 self.background = msg

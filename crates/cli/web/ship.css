@@ -1,0 +1,31 @@
+/* From work to pull request (specs/ship.md). Every class starts with ship-. */
+.ship{display:flex;flex-direction:column;gap:14px;margin:14px 0 22px}
+.ship[hidden],.ship [hidden]{display:none!important}
+.ship h3{margin:0 0 8px}
+.ship-where{margin:0;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.ship-problem{margin:0;padding:10px 12px;border-radius:12px;background:var(--ds-raised);color:var(--ds-fg);font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.ship-problem.ds-warn{background:color-mix(in srgb,var(--ds-warn) 12%,transparent)}
+.ship-form,.ship-pr{display:grid;gap:12px;padding:14px;border-radius:14px;background:var(--ds-card)}
+.ship-form h3,.ship-pr h3{margin:0}
+.ship-choose{margin:0;padding:0;border:0;min-width:0}
+.ship-choose legend{padding:0;margin-bottom:6px}
+.ship-files{margin:0;padding:0;list-style:none;display:grid;gap:2px}
+.ship-files label,.ship-check{display:flex;align-items:flex-start;gap:9px;padding:6px 0;font-size:14px;line-height:1.4;cursor:pointer}
+.ship-files input,.ship-check input{flex:none;margin:3px 0 0;width:16px;height:16px}
+.ship-files label{flex-wrap:wrap;column-gap:9px}
+.ship-path{overflow-wrap:anywhere;font:13px/1.45 var(--ds-mono);letter-spacing:0;min-width:0;flex:1 1 12ch}
+.ship-said{flex:1 0 100%;padding-left:25px;font-size:12.5px;color:var(--ds-subtle)}
+.ship-secret .ship-said{color:var(--ds-warn)}
+.ship-message{min-height:84px;resize:vertical;font:inherit;line-height:1.5}
+.ship-error{white-space:pre-wrap;overflow-wrap:anywhere}
+.ship-prtitle{margin:0;font-size:14.5px;font-weight:500;overflow-wrap:anywhere}
+.ship-sum{margin:0;font-size:13.5px;color:var(--ds-muted)}
+.ship-checks{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+.ship-checks li{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
+.ship-name{flex:1 1 14ch;min-width:0;overflow-wrap:anywhere;font-size:14px}
+.ship-comment{padding:10px 12px;border-radius:10px;background:var(--ds-panel)}
+.ship-comment+.ship-comment{margin-top:6px}
+.ship-comment .meta{margin:0 0 4px}
+.ship-pr .acts,.ship-form .acts{margin-top:0}
+.ship-pr .acts .ds-btn{white-space:normal;height:auto;min-height:32px;padding-block:6px;line-height:1.3}
+@media (max-width:480px){.ship-form,.ship-pr{padding:12px}}

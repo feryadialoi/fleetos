@@ -5,12 +5,22 @@
 
 use std::path::Path;
 
+mod pages;
+pub use pages::{KEPT_VERSIONS, NewVersion, PageRow, VersionRow};
+
 use fleetos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
+
+mod alerts;
+pub use alerts::Device;
+mod rewind;
+mod search;
+pub use rewind::{Rewind, Turn};
+pub use search::Found;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -41,6 +51,20 @@ pub struct Endpoint {
     pub registered_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub last_seen: OffsetDateTime,
+}
+
+/// A session the person had in a terminal of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnSession {
+    pub session: String,
+    pub kind: String,
+    /// The endpoint it was.
+    pub name: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    /// Unix seconds.
+    pub used_at: i64,
 }
 
 /// What [`Store::take_unread_with`] does with one unread message.
@@ -186,6 +210,10 @@ pub struct Worker {
     /// included, instead of only `[workers] mcp` (spawn `mcp: "all"`, DESIGN.md 16.32).
     #[serde(default)]
     pub mcp_all: bool,
+    /// The options of the agent's own program given at its spawn (specs/agent-args.md); those of
+    /// config.toml are added at each start.
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -479,6 +507,7 @@ CREATE TABLE IF NOT EXISTS events (
     model  TEXT
 );
 CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
+CREATE INDEX IF NOT EXISTS events_worker ON events (worker, seq);
 CREATE TABLE IF NOT EXISTS pruned_usage (
     root     TEXT NOT NULL,
     usage_at INTEGER,
@@ -494,6 +523,15 @@ CREATE TABLE IF NOT EXISTS hosts (
 CREATE TABLE IF NOT EXISTS web_owners (
     email TEXT PRIMARY KEY,
     sub   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS own_sessions (
+    session TEXT PRIMARY KEY,
+    kind    TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    cwd     TEXT NOT NULL,
+    title   TEXT,
+    model   TEXT,
+    used_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS web_sessions (
     hash       TEXT PRIMARY KEY,
@@ -582,6 +620,18 @@ CREATE TABLE IF NOT EXISTS hook_events (
     event TEXT NOT NULL,
     at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alert_devices (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    endpoint    TEXT NOT NULL UNIQUE,
+    p256dh      TEXT NOT NULL,
+    auth        TEXT NOT NULL,
+    added_at    TEXT NOT NULL,
+    last_at     TEXT,
+    front_until INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS alert_sent (key TEXT PRIMARY KEY, at TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS alert_flags (name TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
 /// What the person accepted or dismissed (specs/web-console.md R-002): `task:<id>`, `run:<id>`.
@@ -626,6 +676,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
     add("workers", "terminal", "INTEGER")?;
     add("workers", "mcp_all", "INTEGER")?;
+    add("workers", "args", "TEXT")?;
     add("tasks", "hold", "INTEGER")?;
     for column in ["done_when", "expects", "shape", "result_json"] {
         add("tasks", column, "TEXT")?;
@@ -716,19 +767,25 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
+        search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
+        search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal,mcp_all) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from),w.mcp_all as i64])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold,terminal,mcp_all,args) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64,w.terminal.map(i64::from),w.mcp_all as i64,serde_json::json!(w.args).to_string()])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -843,6 +900,10 @@ impl Store {
                     hold: r.get::<_, i64>("hold")? != 0,
                     terminal: r.get::<_, Option<i64>>("terminal")?.map(|v| v != 0),
                     mcp_all: r.get::<_, Option<i64>>("mcp_all")?.unwrap_or(0) != 0,
+                    args: r
+                        .get::<_, Option<String>>("args")?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -938,6 +999,45 @@ impl Store {
             params![name, session],
         )?;
         Ok(())
+    }
+
+    /// Remember the session the endpoint `name` has in the person's own terminal, used `now`: it can
+    /// go on in FleetOS after it ended there. The endpoint's name may be another session's by then.
+    pub fn own_session_used(&self, name: &str, session: &str, title: Option<&str>, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO own_sessions (session, kind, name, cwd, title, model, used_at)
+             SELECT ?2, kind, name, cwd, ?3, model, ?4 FROM endpoints WHERE name = ?1 AND cwd IS NOT NULL
+             ON CONFLICT (session) DO UPDATE SET name = excluded.name, cwd = excluded.cwd,
+                title = COALESCE(excluded.title, title), model = COALESCE(excluded.model, model), used_at = excluded.used_at",
+            params![name, session, title, now.unix_timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// The last session the endpoint `name` was seen to have in the person's own terminal.
+    pub fn last_own_session(&self, name: &str) -> Result<Option<String>> {
+        let sql = "SELECT session FROM own_sessions WHERE name = ?1 ORDER BY used_at DESC LIMIT 1";
+        Ok(self.conn.query_row(sql, params![name], |r| r.get(0)).optional()?)
+    }
+
+    /// The sessions of the person's own terminals used after `since`, the latest first.
+    pub fn own_sessions(&self, since: OffsetDateTime, limit: u32) -> Result<Vec<OwnSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session, kind, name, cwd, title, model, used_at FROM own_sessions
+             WHERE used_at > ?1 ORDER BY used_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since.unix_timestamp(), limit], |r| {
+            Ok(OwnSession {
+                session: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                cwd: r.get(3)?,
+                title: r.get(4)?,
+                model: r.get(5)?,
+                used_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Record the model an endpoint's hooks last saw it run.
@@ -1152,16 +1252,30 @@ impl Store {
 
     /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
-        // No event records these ends, so their measures are ended here.
+        let why = "fleetosd restarted";
+        // In the conversation too, or its last call would stand there without an end.
+        let cut: Vec<(String, String, Option<String>)> = self
+            .conn
+            .prepare(
+                "SELECT id, worker, (SELECT model FROM events WHERE task = tasks.id ORDER BY seq DESC LIMIT 1)
+                 FROM tasks WHERE state IN ('running', 'awaiting_approval') ORDER BY created_at, id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, worker, model) in cut {
+            let data = serde_json::json!({ "outcome": "failed", "text": why });
+            self.add_event(Uuid::parse_str(&id).ok(), &worker, "turn_ended", &data, model.as_deref(), now)?;
+        }
+        // These events pass no daemon that measures, so their measures are ended here.
         self.conn.execute(
             "UPDATE metrics SET data = json_patch(?1, data) WHERE kind = 'task' AND id IN
                 (SELECT id FROM tasks WHERE state IN ('running', 'awaiting_approval'))",
             params![serde_json::json!({ "ended": unix_ms(now), "outcome": "failed" }).to_string()],
         )?;
         Ok(self.conn.execute(
-            "UPDATE tasks SET state = 'failed', result = 'fleetosd restarted', updated_at = ?1
+            "UPDATE tasks SET state = 'failed', result = ?2, updated_at = ?1
              WHERE state IN ('running', 'awaiting_approval')",
-            params![ts(now)?],
+            params![ts(now)?, why],
         )?)
     }
 
@@ -1229,11 +1343,14 @@ impl Store {
         model: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<i64> {
-        self.conn.execute(
+        // One transaction with its words in the index (specs/search.md).
+        let tx = self.conn.unchecked_transaction()?;
+        let task = task.map(|t| t.to_string());
+        tx.execute(
             "INSERT INTO events (task, worker, kind, data, at, model)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                task.map(|t| t.to_string()),
+                task,
                 worker,
                 kind,
                 data.to_string(),
@@ -1241,7 +1358,10 @@ impl Store {
                 model
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let seq = tx.last_insert_rowid();
+        search::index(&tx, seq, task.as_deref(), worker, kind, data)?;
+        tx.commit()?;
+        Ok(seq)
     }
 
     /// Events of one task after cursor `since`, oldest first.
@@ -1254,6 +1374,28 @@ impl Store {
             .query_map(params![task.to_string(), since, limit], event_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// The latest `limit` events of `worker` from cursor `from` on and before cursor `before`,
+    /// oldest first.
+    pub fn worker_events(&self, worker: &str, from: i64, before: i64, limit: u32) -> Result<Vec<TaskEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, task, worker, kind, data, at, model FROM events
+             WHERE worker = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+        )?;
+        let mut rows: Vec<TaskEvent> =
+            stmt.query_map(params![worker, from, before, limit], event_from_row)?.collect::<rusqlite::Result<_>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Drop what tool calls that ended before `before` gave; that they ran stays.
+    pub fn forget_results(&self, before: OffsetDateTime) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE events SET data = json_remove(data, '$.text', '$.diff')
+             WHERE kind = 'tool_end' AND julianday(at) < julianday(?1) AND json_extract(data, '$.text') IS NOT NULL",
+            params![ts(before)?],
+        )?)
     }
 
     /// Events of all workers and tasks whose kind is in `kinds` (and of `worker` only, if
@@ -1959,6 +2101,17 @@ impl Store {
         )? == 1)
     }
 
+    /// Mark the work of `worker` from the event `seq` on as handled: the person went back to
+    /// before it, so nothing of it waits for them.
+    pub fn mark_handled_from(&self, worker: &str, seq: i64, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO handled (what, at)
+             SELECT DISTINCT 'task:' || task, ?3 FROM events WHERE worker = ?1 AND seq >= ?2 AND task IS NOT NULL",
+            params![worker, seq, ts(now)?],
+        )?;
+        Ok(())
+    }
+
     /// The last `limit` things handled, newest first.
     pub fn handled(&self, limit: u32) -> Result<Vec<String>> {
         let mut st = self
@@ -2475,6 +2628,7 @@ mod tests {
             hold: true,
             terminal: None,
             mcp_all: false,
+            args: vec!["--nickname".into(), "Long Wei".into(), String::new()],
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -2646,6 +2800,7 @@ mod tests {
             hold: false,
             terminal: None,
             mcp_all: false,
+            args: Vec::new(),
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");
@@ -3525,6 +3680,10 @@ mod tests {
         t.state = "queued".into();
         s.insert_task(&t).expect("queued");
         assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        // spec: conversation.AC-015
+        let ends = s.all_events(None, Some(&t.worker), &["turn_ended".into()], 9).expect("events");
+        assert_eq!(ends.len(), 1, "only the one that ran was cut off");
+        assert_eq!(ends[0].data["text"], "fleetosd restarted");
         assert_eq!(
             s.task(t.id).expect("queued row").expect("queued").state,
             "queued"

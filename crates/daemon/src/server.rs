@@ -19,10 +19,13 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod alerts;
+mod browser;
 mod check;
 mod control;
 mod desk;
 mod exchange;
+mod files;
 mod human_ask;
 mod identity;
 mod live;
@@ -32,14 +35,18 @@ mod held;
 mod own_agents;
 mod owner;
 mod page;
+mod pages;
 mod policy;
 mod result;
 mod plan;
 mod schedule;
 mod script;
+mod search;
 mod settings;
+mod ship;
 mod stats;
 mod steps;
+mod talk;
 mod terminal;
 mod sessions;
 mod trigger;
@@ -130,10 +137,18 @@ struct Daemon {
     plans: plan::PlanState,
     /// What automations with a trigger wait for (specs/triggers.md).
     triggers: trigger::TriggerState,
+    /// Pages that look at a pull request, and the default branch of each repository (specs/ship.md).
+    ship: ship::ShipState,
     /// Scripts running now (DESIGN.md section 16.34).
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
     page: page::PageState,
+    /// Pages that arrive in parts (specs/pages.md).
+    uploads: pages::Uploads,
+    /// Keeping the files of turns, and going back to them (specs/rewind.md).
+    rewinding: control::RewindState,
+    /// The browsers of agents open on this computer (specs/browser.md).
+    browsers: browser::Browsers,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -191,7 +206,9 @@ fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
 /// would give, such as a hold rule that does not compile and so holds everything.
 pub fn check_config(path: &std::path::Path) -> Result<Vec<String>, String> {
     let cfg = Config::load(path)?;
-    Ok(live::Live::from_config(&cfg).warnings)
+    let mut warnings = live::Live::from_config(&cfg).warnings;
+    warnings.extend(crate::agent_args::warnings(&cfg.workers));
+    Ok(warnings)
 }
 
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
@@ -272,6 +289,8 @@ pub async fn serve_with_page(
         sock.display()
     );
 
+    // The lock is ours: a browser profile that is left is from a daemon that stopped.
+    browser::sweep(&paths.home);
     let mesh = mesh::MeshState::new(&paths, cfg.mesh.listen)?;
     let daemon = Arc::new(Daemon {
         store: Mutex::new(store),
@@ -305,8 +324,12 @@ pub async fn serve_with_page(
         schedules: schedule::SchedState::default(),
         plans: plan::PlanState::default(),
         triggers: trigger::TriggerState::default(),
+        ship: ship::ShipState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
+        uploads: pages::Uploads::default(),
+        rewinding: Default::default(),
+        browsers: browser::Browsers::default(),
     });
     // Before the workers, which may be of an agent of the person's.
     daemon.follow_agents();
@@ -321,7 +344,9 @@ pub async fn serve_with_page(
     daemon.start_schedules();
     daemon.restore_plans();
     daemon.interrupt_scripts();
+    daemon.ship_reap();
     daemon.start_closing_idle();
+    daemon.backfill_search();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -463,6 +488,9 @@ struct SendParams {
     /// new thread, so asking and collecting the reply is one call.
     #[serde(default)]
     wait_s: u64,
+    /// Files put here with `files`, that go with the message (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -602,6 +630,20 @@ impl Daemon {
                         Err(e) => response(req.id, Err(e)),
                     }
                 }
+                // From a good answer on, the connection carries a browser's pictures (browser.rs).
+                Ok((req, Ok(()))) if req.method == "browser" => {
+                    let id = req.id.clone();
+                    match self.browser_join(req.params).await {
+                        Ok(joined) => {
+                            let mut buf = serde_json::to_vec(&response(id, Ok(json!({ "ok": true }))))
+                                .map_err(std::io::Error::other)?;
+                            buf.push(b'\n');
+                            write.write_all(&buf).await?;
+                            return self.browser_carry(joined, lines.into_inner(), write).await;
+                        }
+                        Err(e) => response(id, Err(e)),
+                    }
+                }
                 // From a good answer on, the connection carries a terminal worker's PTY.
                 Ok((req, Ok(()))) if req.method == "attach" => {
                     let id = req.id.clone();
@@ -668,9 +710,13 @@ impl Daemon {
 
     async fn dispatch(
         self: &Arc<Self>,
-        req: Request,
+        mut req: Request,
         registered: &mut Option<String>,
     ) -> RpcResult {
+        // A spawn with options comes under its own name, which an older fleetosd refuses.
+        if req.method == crate::agent_args::SPAWN {
+            req.method = "spawn".into();
+        }
         match req.method.as_str() {
             "ping" => Ok(json!("pong")),
             "register" => self.register(params(req.params)?, registered),
@@ -715,7 +761,16 @@ impl Daemon {
             "plan" => self.plan(params(req.params)?).await,
             "handle" => self.handle(params(req.params)?),
             "changes" => self.changes(params(req.params)?).await,
+            "ship" => self.ship(params(req.params)?).await,
+            "talk" => self.talk(&params(req.params)?),
+            "files" => self.files(params(req.params)?),
+            "search" => self.search(params(req.params)?).await,
+            "rewind" => self.rewind(params::<control::RewindParams>(req.params)?).await,
+            "model" => self.change_model(params(req.params)?),
+            "resume" => self.resume_session(params(req.params)?),
+            "sessions" => self.ended_sessions(req.params["as"].as_str().unwrap_or("")),
             "handled" => self.handled(),
+            "alerts" => self.alerts(params(req.params)?).await,
             "usage" => self.usage(),
             "computer" => self.computer(),
             "leave" => self.leave(req.params["label"].as_str().unwrap_or("")).await,
@@ -724,6 +779,8 @@ impl Daemon {
             "standalone" => self.standalone(params(req.params)?),
             "script_run" => self.script_run(params(req.params)?).await,
             "scripts" => self.scripts(params(req.params)?).await,
+            "publish" => self.publish(params(req.params)?).await,
+            "pages" => self.pages(params(req.params)?),
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -899,7 +956,14 @@ impl Daemon {
             name: p.caller.clone(),
             host: None,
         };
-        let mut env = Envelope::new(from, to.clone(), p.kind, p.text);
+        let files = self.files_of(&p.caller, &p.files)?;
+        if to.host().is_some() && !files.is_empty() {
+            return Err(RpcError::invalid_params("files: they stay on this computer, so send them to an agent here"));
+        }
+        let mut env = Envelope::new(from, to.clone(), p.kind, files::with_paths(&p.text, &files));
+        if !files.is_empty() {
+            env.data = Some(files::add_to(json!({}), &files));
+        }
         env.body.refs = exchange::checked_refs(p.refs, self.cwd_of(&p.caller).as_deref())?;
         if p.kind == MessageKind::Ask {
             env.expects = p.expects;
@@ -953,6 +1017,7 @@ impl Daemon {
             self.check_caller(&self.store(), &p.caller)?;
         }
         let (to_endpoint, woken) = self.deliver_local(&env, Some(&p.caller))?;
+        self.sent(&files, &to_endpoint, None);
         Ok(
             json!({ "id": env.id, "thread": env.thread, "to_endpoint": to_endpoint, "woken": woken }),
         )

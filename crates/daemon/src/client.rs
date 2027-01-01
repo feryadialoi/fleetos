@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+use crate::agent_args;
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::restart;
@@ -99,13 +100,26 @@ impl Client {
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
         let mut conn = Conn::open(&self.paths).await?;
-        match &self.host {
+        let method = match method {
+            "spawn" if agent_args::given_in(&params) => agent_args::SPAWN,
+            method => method,
+        };
+        let answer = match &self.host {
             None => conn.call(method, params).await,
             Some(host) => {
                 let there = json!({ "as": "human", "host": host, "method": method, "params": params });
                 conn.call("remote", there).await
             }
-        }
+        };
+        answer.map_err(|e| match e {
+            ClientError::Rpc(mut e) => {
+                if let Some(why) = agent_args::older(&e.message, self.host.as_deref()) {
+                    e.message = why;
+                }
+                ClientError::Rpc(e)
+            }
+            e => e,
+        })
     }
 }
 

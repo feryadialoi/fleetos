@@ -15,6 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
+mod again;
+mod starting;
+mod rewind;
+pub(super) use again::Again;
+pub(super) use rewind::{RewindParams, RewindState};
+
 /// What a worker is told when it asks for approval and no turn of a task is running.
 const NO_TASK_TO_ASK_FOR: &str = "No task is running and no person typed this turn, so nobody \
     is asked. End your turn now. If this action is still needed, it goes in a task from your \
@@ -53,6 +59,10 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// It starts every MCP server of the user's session, as [`fleetos_store::Worker::mcp_all`].
     mcp_all: bool,
+    /// The options given at its spawn, as [`fleetos_store::Worker::args`].
+    args: Vec<String>,
+    /// What its process said as it ended.
+    ended: Option<String>,
     /// Tools its supervisor allowed for the rest of the current task (approve `for_task`):
     /// their later requests in this task are allowed without asking. Cleared when a task
     /// starts or ends (DESIGN.md 16.33).
@@ -61,6 +71,10 @@ pub(super) struct WorkerSlot {
     wrapping: Option<Uuid>,
     /// Set once it is to be stopped, which may be after the workers under it.
     stopping: bool,
+    /// It is to start again with this once it is idle.
+    again: Option<Again>,
+    /// What it ran before it started again, until the new process is ready.
+    former: Option<Again>,
     /// Turns of the current task tried again after a transient failure.
     retries: u32,
     /// Tool calls of the current task since its last file change (DESIGN.md 16.14).
@@ -68,6 +82,8 @@ pub(super) struct WorkerSlot {
     /// Counts the waits of the current task on background jobs, so a bound set for an
     /// earlier wait does not end a later one.
     background_waits: u64,
+    /// When each tool call that has not ended began to run, by the CLI's id.
+    calls: HashMap<String, Instant>,
     /// A terminal worker's PTY, which `fleetos attach` joins.
     pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
     /// Its process, which leads its own process group: what runs under it acts as it.
@@ -218,6 +234,9 @@ struct Exiting {
     model: Option<String>,
     /// Its unfinished tasks.
     orphans: Vec<Uuid>,
+    /// How they end: a worker that was told to stop did not fail. The kill can reach it before the
+    /// prompt of a task that just started, so it does not say so itself.
+    outcome: &'static str,
 }
 
 #[derive(Clone)]
@@ -278,6 +297,9 @@ pub(super) struct WorkerInfo {
     /// It runs its real TUI in a terminal fleetosd holds: `fleetos attach` joins it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     terminal: bool,
+    /// The options its program was started with, beside FleetOS's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
 }
 
 impl WorkerInfo {
@@ -380,6 +402,12 @@ fn refused(reason: &str, why: String) -> RpcError {
     RpcError::app(reason, format!("{reason}: {why}"))
 }
 
+/// The session `row` can go on with. A claude session that was never sent a message has no
+/// transcript, and `claude --resume` of it exits at once: such a worker starts anew.
+fn resumable(row: &fleetos_store::Worker) -> Option<String> {
+    row.session.clone().filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s))
+}
+
 /// Whether claude wrote a transcript for `session`: `<config>/projects/<project>/<session>.jsonl`,
 /// the config dir being `CLAUDE_CONFIG_DIR` or `~/.claude`.
 fn claude_transcript_exists(session: &str) -> bool {
@@ -472,6 +500,9 @@ pub(super) struct SpawnParams {
     /// included, instead of only `[workers] mcp` (DESIGN.md section 16.32).
     #[serde(default)]
     mcp: Option<String>,
+    /// Options of the agent's own program (specs/agent-args.md).
+    #[serde(default)]
+    args: Option<Vec<String>>,
 }
 
 /// The longest name a spawn may give, in words.
@@ -549,6 +580,9 @@ pub(super) struct DispatchParams {
     pr: Option<String>,
     /// `implementer` or `reviewer`: whose the pull request is, for the task.
     role: Option<String>,
+    /// Files that go with the prompt (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -640,6 +674,8 @@ pub(super) struct SteerParams {
     caller: String,
     task: Uuid,
     text: String,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -652,6 +688,9 @@ pub(super) struct ApproveParams {
     /// With `allow`: allow the same tool for the rest of this task without asking.
     #[serde(default)]
     for_task: bool,
+    /// Files that go with the note.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -886,8 +925,8 @@ pub(super) fn classify_failure(text: &str) -> Failure {
     Failure::Other
 }
 
-/// Longest narration line kept in a `said` event, in characters.
-const SAID_MAX: usize = 2000;
+/// The most kept of one thing said, in characters: the person reads it whole on the page.
+const SAID_MAX: usize = 20_000;
 
 /// What a worker is told when its turn is tried again.
 const RETRY_PROMPT: &str = "Your last turn stopped on an API or network error. Carry on with \
@@ -1379,7 +1418,7 @@ impl Daemon {
     }
 
     /// Whether `name` is a worker of this daemon that is running or being launched.
-    fn is_worker(&self, name: &str) -> bool {
+    pub(super) fn is_worker(&self, name: &str) -> bool {
         let workers = self.workers();
         let launching = workers.reserved.get(name).is_some_and(Option::is_some);
         launching || workers.get(name).is_some_and(|w| w.info.state != "exited")
@@ -1551,6 +1590,10 @@ impl Daemon {
                 AgentKind::with_terminal()
             )));
         }
+        // Without its screen an ACP agent is another command of its program, which does not know
+        // the options of the one people use (specs/agent-args.md R-007).
+        let screen = p.kind.agent().terminal && p.kind.agent().driver == fleetos_proto::agent::Driver::Acp;
+        let interactive = p.interactive.or((screen && p.args.as_ref().is_some_and(|a| !a.is_empty())).then_some(true));
         // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md).
         let mcp_all = match p.mcp.as_deref() {
             None | Some("") | Some("all") => true,
@@ -1561,15 +1604,7 @@ impl Daemon {
                 )));
             }
         };
-        let effort = p.effort.filter(|e| !e.trim().is_empty());
-        if effort.is_some() && crate::models::efforts(p.kind).is_empty() {
-            let form = p.kind.agent().variant_id.as_deref();
-            let instead = form.map(|f| format!("; put the variant in the model id ({f})")).unwrap_or_default();
-            return Err(RpcError::invalid_params(format!(
-                "effort: {} takes no effort of its own{instead}",
-                p.kind
-            )));
-        }
+        let effort = again::effort_of(p.kind, p.effort)?;
         let choice = ModelChoice {
             tier: p.tier,
             model: p.model.filter(|m| !m.trim().is_empty()),
@@ -1609,7 +1644,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all)?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, interactive, mcp_all, None, p.args.unwrap_or_default())?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = crate::agents::notes(kind);
         if unmapped {
@@ -1675,10 +1710,13 @@ impl Daemon {
         named: Option<String>,
         terminal: Option<bool>,
         mcp_all: bool,
+        session: Option<String>,
+        args: Vec<String>,
     ) -> Result<WorkerInfo, RpcError> {
         if let Some(why) = crate::agents::no_work(kind, mode.permissions) {
             return Err(RpcError::app("agent_cannot", why));
         }
+        crate::agent_args::check_spawn(&self.cfg.workers, kind, self.in_terminal(kind, terminal), &args)?;
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
             Under::Lineage(lineage) => lineage,
@@ -1717,7 +1755,8 @@ impl Daemon {
             mcp_all,
             supervisor,
             lineage,
-            session: None,
+            session,
+            args,
             worktree: None,
             branch: None,
             exited: false,
@@ -1875,7 +1914,7 @@ impl Daemon {
         // A statement of its own, so the store is unlocked before the launch.
         let inserted = self.store().insert_worker(&row).map_err(store_err);
         let started = inserted.and_then(|()| {
-            self.launch_worker(&row, None, choice).inspect_err(|_| {
+            self.launch_worker(&row, row.session.clone(), choice).inspect_err(|_| {
                 let _ = self.store().delete_worker(&row.name);
             })
         });
@@ -1905,13 +1944,7 @@ impl Daemon {
                 model: row.model.clone(),
                 effort: row.effort.clone(),
             };
-            // A claude session that was never sent a message has no transcript, and
-            // `claude --resume` of it exits at once: start such a worker anew.
-            let resume = row
-                .session
-                .clone()
-                .filter(|s| row.kind != AgentKind::Claude || claude_transcript_exists(s));
-            match self.launch_worker(&row, resume, choice) {
+            match self.launch_worker(&row, resumable(&row), choice) {
                 Ok(_) => {
                     // Its total so far lived in the daemon that ended: sum it again.
                     let usage = self.stored_usage(&row);
@@ -1996,6 +2029,11 @@ impl Daemon {
         env
     }
 
+    /// Whether a worker of `kind`, asked for a terminal or not, runs its real screen in one.
+    fn in_terminal(&self, kind: AgentKind, asked: Option<bool>) -> bool {
+        kind.agent().terminal && asked.unwrap_or_else(|| self.cfg.workers.terminal.contains(&kind))
+    }
+
     /// Run the worker process for a persisted row: a new worker, or one resumed after a restart.
     fn launch_worker(
         self: &Arc<Self>,
@@ -2025,7 +2063,11 @@ impl Daemon {
             )
         }
         .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
+        let in_terminal = self.in_terminal(row.kind, row.terminal);
+        let (args, left_out) =
+            crate::agent_args::of_worker(&self.cfg.workers, row.kind, in_terminal, &row.args);
         let spec = Spec {
+            args: args.clone(),
             mcp_all: row.mcp_all,
             user_mcp,
             name: row.name.clone(),
@@ -2046,21 +2088,19 @@ impl Daemon {
                 ],
             }),
         };
-        let in_terminal = row.kind.agent().terminal
-            && row
-                .terminal
-                .unwrap_or_else(|| self.cfg.workers.terminal.contains(&row.kind));
         let started = if in_terminal {
             fleetos_workers::terminal::spawn(&spec, &self.exe, &self.home)
         } else {
             fleetos_workers::spawn(&spec)
         };
-        let handle = started.map_err(|e| {
+        let mut handle = started.map_err(|e| {
             RpcError::app(
                 "spawn_failed",
                 format!("cannot start {}: {e}", spec.program),
             )
         })?;
+        // Its prompts go by way of the task that keeps its files first (specs/rewind.md).
+        handle.commands = self.keeping(row.name.clone(), row.cwd.clone().into(), handle.commands);
         let info = WorkerInfo {
             name: row.name.clone(),
             kind: row.kind,
@@ -2086,6 +2126,7 @@ impl Daemon {
             started_at: row.started_at,
             killed: false,
             terminal: handle.terminal.is_some(),
+            args,
         };
         let mut workers = self.workers();
         // From here the slot holds the name. Released in the same locked step, and before
@@ -2106,12 +2147,17 @@ impl Daemon {
                 lineage: row.lineage.clone(),
                 choice,
                 mcp_all: row.mcp_all,
+                args: row.args.clone(),
+                ended: None,
                 task_tools: Default::default(),
                 wrapping: None,
                 stopping: false,
+                again: None,
+                former: None,
                 retries: 0,
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
+                calls: HashMap::new(),
                 terminal: handle.terminal,
                 pid: handle.pgid,
             },
@@ -2130,11 +2176,15 @@ impl Daemon {
             let text = format!("[workers] mcp for {}: {}", row.kind.as_str(), missing.join("; "));
             self.event(None, &row.name, "note", json!({ "text": text }));
         }
+        for text in left_out {
+            self.event(None, &row.name, "note", json!({ "text": text }));
+        }
         let d = self.clone();
         let mut events = handle.events;
         let worker = row.name.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
+                d.keep_end(&worker, &ev).await;
                 d.clone().on_worker_event(&worker, ev);
             }
             d.activity_ended();
@@ -2148,6 +2198,7 @@ impl Daemon {
             Event::Ready { session, model } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
+                    w.former = None;
                     if session.is_some() {
                         w.info.session = session.clone();
                     }
@@ -2172,31 +2223,50 @@ impl Daemon {
                 );
                 self.start_next(name);
             }
-            Event::Tool { name: tool, detail } => {
-                let alert = match self.workers().get_mut(name) {
-                    Some(w) if current.is_some() && w.check.is_none() => {
-                        w.steps.on_tool(&tool, &detail)
+            Event::Tool { call, name: tool, detail, full } => {
+                let mut alert = None;
+                if let Some(w) = self.workers().get_mut(name) {
+                    w.calls.insert(call.clone(), Instant::now());
+                    if current.is_some() && w.check.is_none() {
+                        alert = w.steps.on_tool(&tool, &detail);
                     }
-                    _ => None,
-                };
-                self.event(
-                    current,
-                    name,
-                    "tool",
-                    json!({ "name": tool, "detail": detail }),
-                );
+                }
+                let mut data = json!({ "name": tool, "detail": detail });
+                if !call.is_empty() {
+                    data["call"] = json!(call);
+                }
+                if let Some(full) = full {
+                    data["full"] = json!(full);
+                }
+                self.event(current, name, "tool", data);
                 if let (Some(task), Some(alert)) = (current, alert) {
                     self.stalled(name, task, alert);
                 }
+            }
+            Event::ToolEnd { call, ok, text, size, left_out, diff } => {
+                let began = self.workers().get_mut(name).and_then(|w| w.calls.remove(&call));
+                let took = began.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                let mut data = json!({ "call": call, "ok": ok, "took_ms": took, "size": size, "text": text });
+                if left_out > 0 {
+                    data["left_out"] = json!(left_out);
+                }
+                if !diff.is_empty() {
+                    data["diff"] = json!(diff);
+                }
+                self.event(current, name, "tool_end", data);
             }
             Event::BackgroundWait { jobs } => {
                 if let Some(task) = current {
                     self.bound_background_wait(name, task, jobs);
                 }
             }
-            Event::Said { text } => {
+            Event::Said { text, before } => {
                 let text: String = text.chars().take(SAID_MAX).collect();
-                self.event(current, name, "said", json!({ "text": text }));
+                let mut data = json!({ "text": text });
+                if let Some(call) = before {
+                    data["before"] = json!(call);
+                }
+                self.event(current, name, "said", data);
             }
             Event::Context { tokens } => {
                 if let Some(w) = self.workers().get_mut(name) {
@@ -2226,6 +2296,14 @@ impl Daemon {
                     self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
+                // Reading what the person sent with a message asks nobody.
+                if self.reads_sent_file(name, &tool, &full) {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer { request, allow: true, note: None });
+                    }
+                    self.event(Some(task), name, "approval_auto", json!({ "tool": tool, "detail": detail, "rule": "a file you sent" }));
+                    return;
+                }
                 // Its supervisor allowed this tool for the rest of the task.
                 let for_task = self.workers().get(name).and_then(|w| {
                     (w.task_tools.contains(&tool) && !policy::is_unnamed(&tool)).then(|| (w.commands.clone(), w.info.cwd.clone()))
@@ -2354,6 +2432,7 @@ impl Daemon {
                 let mut wrapped = false;
                 if let Some(w) = self.workers().get_mut(name) {
                     Usage::merge(&mut w.info.usage, usage.clone());
+                    w.calls.clear();
                     checking = w.check.is_some();
                     if current.is_none() {
                         w.info.state = "idle";
@@ -2421,6 +2500,11 @@ impl Daemon {
                 let Some((cwd, commands, worker_mode)) = ctx else {
                     return;
                 };
+                if self.reads_sent_file(name, &tool, &full) {
+                    let _ = commands.send(Command::Answer { request, allow: true, note: None });
+                    self.event(None, name, "approval_auto", json!({ "tool": tool, "detail": detail, "rule": "a file you sent" }));
+                    return;
+                }
                 let live = self.live.get();
                 let verdict = approval_verdict(
                     effective_mode(worker_mode, None),
@@ -2487,6 +2571,14 @@ impl Daemon {
                 }
             }
             Event::Exited { code, stderr } => {
+                let stderr = match self.went_again(name, &stderr) {
+                    Ok(true) => return,
+                    Ok(false) => stderr,
+                    Err(e) => format!("it could not start again: {e}"),
+                };
+                if let Some(w) = self.workers().get_mut(name) {
+                    w.ended = Some(stderr.clone());
+                }
                 let exiting = self.mark_exited(name);
                 // However it ended, the workers under it have lost their supervisor.
                 self.stop_tree(name, "fleetosd");
@@ -2503,6 +2595,7 @@ impl Daemon {
             return Exiting {
                 model: None,
                 orphans: Vec::new(),
+                outcome: "failed",
             };
         };
         reserved.insert(name.to_owned(), None);
@@ -2516,6 +2609,7 @@ impl Daemon {
         w.info.queued = 0;
         Exiting {
             model: Some(w.info.stamp()),
+            outcome: if w.stopping { "cancelled" } else { "failed" },
             orphans: w
                 .info
                 .current_task
@@ -2549,7 +2643,7 @@ impl Daemon {
         for t in exiting.orphans {
             let _ = self.store().set_task_state(
                 t,
-                "failed",
+                exiting.outcome,
                 Some(&why),
                 OffsetDateTime::now_utc(),
             );
@@ -2558,7 +2652,7 @@ impl Daemon {
                 name,
                 model,
                 "turn_ended",
-                json!({ "outcome": "failed", "text": why }),
+                json!({ "outcome": exiting.outcome, "text": why }),
             );
         }
         eprintln!("fleetosd: {why}");
@@ -2722,7 +2816,7 @@ impl Daemon {
     /// under its supervisor, so the next task starts a new session there. Returns the new
     /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
     fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
-        let (kind, cwd, choice, lineage, mode, terminal, mcp_all) = {
+        let (kind, cwd, choice, lineage, mode, terminal, mcp_all, args) = {
             let workers = self.workers();
             let w = workers
                 .get(old)
@@ -2748,6 +2842,7 @@ impl Daemon {
                 w.info.mode(),
                 w.info.terminal,
                 w.mcp_all,
+                w.args.clone(),
             )
         };
         // A fresh session runs as the old one did: in a terminal or headless.
@@ -2762,6 +2857,8 @@ impl Daemon {
             None,
             Some(terminal),
             mcp_all,
+            None,
+            args,
         )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
@@ -2859,6 +2956,11 @@ impl Daemon {
         self.workers().get(name).map(|w| w.info.state.to_string())
     }
 
+    /// The lead at the top of a worker's chain and the task it runs now, when it is known.
+    pub(super) fn standing_of(&self, name: &str) -> Option<(String, Option<Uuid>)> {
+        self.workers().get(name).map(|w| (w.info.root.clone(), w.info.current_task))
+    }
+
     /// The copy of its repository a worker works in, when it has one.
     pub(super) fn copy_of(&self, name: &str) -> Option<String> {
         self.workers().get(name)?.info.worktree.clone()
@@ -2921,12 +3023,13 @@ impl Daemon {
         let from: Vec<String> = msgs.iter().map(|m| m.envelope.from.to_string()).collect();
         match way {
             Way::Steer(commands, task) => {
+                let words: String = text.chars().take(SAID_MAX).collect();
                 let _ = commands.send(Command::Steer(text));
                 self.event(
                     Some(task),
                     name,
                     "mail_delivered",
-                    json!({ "how": "steer", "from": from }),
+                    json!({ "how": "steer", "from": from, "text": words }),
                 );
             }
             Way::Task(supervisor) => {
@@ -2968,13 +3071,19 @@ impl Daemon {
     }
 
     /// Start the next queued task if the worker is ready and idle.
-    fn start_next(self: &Arc<Self>, name: &str) {
+    pub(super) fn start_next(self: &Arc<Self>, name: &str) {
         let (task, wall, commands) = {
             let mut workers = self.workers();
             let Some(w) = workers.get_mut(name) else {
                 return;
             };
             if !w.ready || w.info.state != "idle" {
+                return;
+            }
+            if w.again.is_some() {
+                // Its queue waits for the process that takes its place.
+                drop(workers);
+                self.ends_to_go_again(name);
                 return;
             }
             let Some(task) = w.queue.pop_front() else {
@@ -3119,6 +3228,7 @@ impl Daemon {
 
     pub(super) fn dispatch_task(self: &Arc<Self>, mut p: DispatchParams) -> RpcResult {
         self.actor(&p.caller)?;
+        let files = self.files_of(&p.caller, &p.files)?;
         // A new session for this task: the context the worker carries is not read again.
         let replaced = if p.fresh {
             let old = p.worker.clone();
@@ -3224,7 +3334,7 @@ impl Daemon {
             id: Uuid::now_v7(),
             worker: p.worker.clone(),
             supervisor: p.caller.clone(),
-            prompt: p.prompt.clone(),
+            prompt: super::files::with_paths(&p.prompt, &files),
             approvals,
             policy: p.policy.clone(),
             hold: p.hold,
@@ -3245,11 +3355,12 @@ impl Daemon {
             updated_at: now,
         };
         self.insert_task(&task, &root)?;
+        self.sent(&files, &p.worker, Some(task.id));
         self.event(
             Some(task.id),
             &p.worker,
             "dispatched",
-            json!({ "by": p.caller, "prompt": p.prompt }),
+            super::files::add_to(json!({ "by": p.caller, "prompt": p.prompt }), &files),
         );
         if let Some(w) = &ownership {
             self.event(
@@ -3378,6 +3489,7 @@ impl Daemon {
                 if p.since != 0 {
                     events.iter_mut().for_each(shorten_prompt);
                 }
+                events.iter_mut().for_each(super::talk::without_results);
                 self.resolve_models(&mut events)?;
                 let mut task = to_value(task)?;
                 if let Some(fields) = task.as_object_mut() {
@@ -3407,6 +3519,7 @@ impl Daemon {
                 .map_err(store_err)?;
             if !events.is_empty() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
+                events.iter_mut().for_each(super::talk::without_results);
                 self.resolve_models(&mut events)?;
                 return Ok(json!({ "events": events, "cursor": cursor }));
             }
@@ -3467,7 +3580,9 @@ impl Daemon {
         let in_place = self.workers().get(&task.worker).is_some_and(|w| {
             fleetos_workers::native_steer(w.info.kind, w.terminal.is_some())
         });
-        let _ = commands.send(Command::Steer(p.text.clone()));
+        let files = self.files_of(&p.caller, &p.files)?;
+        self.sent(&files, &task.worker, Some(task.id));
+        let _ = commands.send(Command::Steer(super::files::with_paths(&p.text, &files)));
         let how = if in_place {
             "in place"
         } else {
@@ -3477,7 +3592,7 @@ impl Daemon {
             Some(task.id),
             &task.worker,
             "steered",
-            json!({ "by": p.caller, "text": p.text, "how": how }),
+            super::files::add_to(json!({ "by": p.caller, "text": p.text, "how": how }), &files),
         );
         Ok(json!({ "ok": true, "how": how }))
     }
@@ -3516,9 +3631,13 @@ impl Daemon {
                 "this task's approvals go to the human: `fleetos approve` on the CLI",
             ));
         }
+        let files = self.files_of(&p.caller, &p.files)?;
+        self.sent(&files, &worker, Some(task));
         let for_task = p.allow && p.for_task;
         if let Some(w) = self.workers().get_mut(&worker) {
             w.approvals.remove(&p.request_id);
+            // It runs from now: the wait for this answer is not its time.
+            w.calls.values_mut().for_each(|began| *began = Instant::now());
             if for_task && w.info.current_task == Some(task) {
                 w.task_tools.insert(tool.clone());
             }
@@ -3530,7 +3649,7 @@ impl Daemon {
         let _ = commands.send(Command::Answer {
             request,
             allow: p.allow,
-            note: note.clone(),
+            note: (!files.is_empty()).then(|| super::files::with_paths(note.as_deref().unwrap_or(""), &files)).or_else(|| note.clone()),
         });
         let _ = self
             .store()
@@ -3544,6 +3663,7 @@ impl Daemon {
         if for_task {
             data["for_task"] = json!(true);
         }
+        let data = super::files::add_to(data, &files);
         self.event(Some(task), &worker, "approval_answered", data);
         Ok(json!({ "ok": true }))
     }
@@ -3849,7 +3969,7 @@ impl Daemon {
                 format!("task {} is being handed over already", old.id),
             ));
         }
-        let (old_kind, old_cwd, choice, lineage, mode, mcp_all) = {
+        let (old_kind, old_cwd, choice, lineage, mode, mcp_all, args) = {
             let workers = self.workers();
             let w = workers.get(&old.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", old.worker))
@@ -3862,19 +3982,20 @@ impl Daemon {
                 w.info.mode(),
                 // The new worker keeps the tools the old one had.
                 w.mcp_all,
+                w.args.clone(),
             )
         };
         let (worker, supervisor, root) = match p.to.parse::<AgentKind>() {
             Ok(kind) => {
-                // Another kind has its own models.
-                let choice = if kind == old_kind {
-                    choice
+                // Another kind has its own models, and its program its own options.
+                let (choice, args) = if kind == old_kind {
+                    (choice, args)
                 } else {
-                    ModelChoice::default()
+                    (ModelChoice::default(), Vec::new())
                 };
                 let under = Under::Lineage(lineage);
                 let info =
-                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all)?;
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode, None, None, mcp_all, None, args)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -4082,6 +4203,7 @@ impl Daemon {
                 pruned.push(name);
             }
         }
+        self.sweep_files()?;
         self.notify.notify_waiters();
         Ok(json!({ "pruned": pruned, "tasks": tasks, "events": events }))
     }
@@ -4145,7 +4267,7 @@ impl Daemon {
         started_at: OffsetDateTime,
         before: Option<OffsetDateTime>,
     ) -> Result<Option<(usize, usize)>, RpcError> {
-        let mut store = self.store();
+        let store = self.store();
         // With an age, only a recorded exit that old will do: just after its name is free,
         // an exit is not recorded yet.
         if let Some(before) = before {
@@ -4157,7 +4279,9 @@ impl Daemon {
         if store.worker_has_successor(name).map_err(store_err)? {
             return Ok(None);
         }
-        store.prune_worker(name, started_at).map(Some).map_err(store_err)
+        drop(store);
+        self.forget_kept(name)?;
+        self.store().prune_worker(name, started_at).map(Some).map_err(store_err)
     }
 }
 
@@ -4341,8 +4465,12 @@ pub(super) mod tests {
             schedules: schedule::SchedState::default(),
             plans: Default::default(),
             triggers: Default::default(),
+            ship: Default::default(),
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
+            uploads: Default::default(),
+            rewinding: Default::default(),
+            browsers: Default::default(),
         })
     }
 
@@ -4409,6 +4537,8 @@ pub(super) mod tests {
             None,
             None,
             false,
+            None,
+            Vec::new(),
         )
             .map(|w| w.name)
     }
@@ -4447,6 +4577,7 @@ pub(super) mod tests {
                 started_at: OffsetDateTime::now_utc(),
                 killed: false,
                 terminal: false,
+                args: Vec::new(),
             },
             commands: mpsc::unbounded_channel().0,
             kill: None,
@@ -4459,12 +4590,17 @@ pub(super) mod tests {
             lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
             mcp_all: false,
+            args: Vec::new(),
+            ended: None,
             task_tools: Default::default(),
             wrapping: None,
             stopping: false,
+            again: None,
+            former: None,
             retries: 0,
             steps: steps::StepGuard::default(),
             background_waits: 0,
+            calls: HashMap::new(),
             terminal: None,
             pid: None,
         }
@@ -4899,6 +5035,7 @@ pub(super) mod tests {
             hold: true,
             terminal: None,
             mcp_all: false,
+            args: Vec::new(),
             supervisor: supervisor.into(),
             lineage: lineage.iter().map(|s| s.to_string()).collect(),
             session: None,

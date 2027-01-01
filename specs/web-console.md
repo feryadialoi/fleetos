@@ -2,13 +2,15 @@
 
 The page of `fleetos console --web`, redone from the mockup 兴来大人 approved on 2026-12-30: a list of
 the work on the left, and what is chosen in it, or new work, on the right. It replaces the map with
-floating windows of 2026-12-29, which showed who is connected to whom but not what to do.
+floating windows of 2026-12-29, which showed who is connected to whom but not what to do. R-032 to R-048 are
+from the mockup approved on 2027-01-01 (Work page, graph, going back, Computers).
+An agent's page is `specs/conversation.md`, pages agents make are `specs/pages.md`.
 
 ```mermaid
 flowchart LR
     list[The list: needs you, working now, your turn, quiet] -->|choose one| page
     list -->|New work| new[What, where, who, when]
-    new -->|Start| page[Its page: work, changes, terminal]
+    new -->|Start| page[Its page: conversation, tool calls, changes, pages, terminal]
     page -->|its lead| lead[The lead: who was asked what, what came back]
     lead -->|a worker| page
 ```
@@ -57,9 +59,37 @@ stateDiagram-v2
     listed as to review.
 - R-005: Only the person may mark work as handled.
   - AC-005: Given an agent's call, when it marks a task as handled, then it is refused.
+- R-032: An open request is called by what the agent says it does ("Run the checkout tests"), with the work
+  it is for, its folder and how long it waits. The page says that these are the agent's own words. An
+  agent that gives no description is called by its command.
+  Why: the row said "Wants to run cd /Users/…" and was cut off, so it had to be opened to be understood.
+  - AC-035: Given a request whose call has a description, when the board is made, then the request has the
+    description and the command, each on its own; without a description it has the command only.
+- R-033: A request can be answered in the list only when its whole command stands there: one line of at most
+  60 characters. Any other says that it is too long to show and is answered on its page, where the whole
+  command is. A question an agent asks is answered on its page.
+  Why: the description is the agent's claim. Nobody should allow a command they could not read.
+  - AC-036: Given a command of 60 characters, one of 61 and one of two lines, when the board is made, then
+    only the first can be answered in the list.
 
 ### The views
 
+- R-034: Above the list one line says how many entries need the person, how many agents work and how much was
+  done today. Today is the day of the browser. "Done" is work that finished well and waits for nobody; it opens
+  History. The number counts all of it, also what History no longer lists.
+  - AC-037: Given 90 tasks done today and one that waits to be reviewed, when the board is made, then it says 90.
+- R-035: A row of working work says what its agent does now and in which folder. The computer is named only when
+  the page shows more than one. A session whose steps FleetOS cannot see says that they show in its own
+  window.
+  Why: with one computer, each row ended in the same computer name and said nothing of the work.
+  - AC-038: Given a session FleetOS does not hold and a worker with a step, when the board is made, then the
+    first is marked as one without steps and the second has its step in words.
+- R-036: The page of an agent shows each thing once: a command that waits for an answer stands in its request
+  and not again under what the agent says or did. Model, folder, who gave the work, what changed and the name
+  in FleetOS stand in a column beside the work, and under it on a narrow page.
+  Why: one long command stood on the page three times.
+  - AC-039: Given a worker with an open request, when its work is read, then the steps do not have that request;
+    once it is answered, they have it with the answer.
 - R-006: "Work" is a list and one page beside it. The list has, in this order and only when there is
   something in them: what needs you, what works now, sessions whose turn ended in the last 12 hours ("Your
   turn"), stopped plans, and what is quiet. Quiet sessions and idle agents are closed at first and say how
@@ -105,6 +135,53 @@ stateDiagram-v2
   the tokens of turns that ended in the last 24 hours.
   Why: "tokens today" was the sum of each worker since it started.
 
+### The graph
+
+- R-038: "Work" is shown as a list or as a graph. It opens on the list the first time, and then on what this
+  browser used last. What needs the person stands beside the graph, and on a narrow page its number does.
+  Why: the map of 2026-12-29 showed who is connected to whom and not what to do.
+- R-039: A line goes from who gave work to who does it, beginning at the person. A dashed line with its words is a
+  question between two agents that has no answer yet. Each node says in words its state and what it does;
+  a request that can be answered in the list (R-033) can be answered on its node.
+  - AC-040: Given a lead with two workers and an open ask between two agents, when the graph is made, then it
+    has a line from the person to the lead, two from the lead, and one dashed.
+- R-040: It goes from left to right or from top to bottom, as the person chooses; this browser keeps the choice.
+  At first a wide page goes from left to right and a narrow one from top to bottom. On a narrow page top
+  to bottom is one column that fits the width.
+- R-041: Nodes stand in the order the work was given, whatever their state, and an update moves no node that
+  did not change its size or its team.
+  Why: a graph sorted by state puts another agent under the pointer when one is answered.
+  - AC-041: Given a graph, when a request is answered, then the order of the nodes is the same.
+- R-042: Choosing a node opens its page beside the graph and dims what is not its lead or worker. The graph is
+  moved by dragging and made larger and smaller with the wheel, two fingers, and buttons. Some of it always
+  stays in sight.
+
+### Going back
+
+- R-043: Each place has an address: a view, what is chosen in it, its tab, a computer's settings, History.
+  Opening that address, also after a reload, shows that place. One that is gone opens its list and says so.
+  - AC-042: Given the address of an agent's changes, when the page is reloaded, then it shows these changes.
+- R-044: The browser's Back and Forward go through the places in order, also by a swipe. Changing a tab or
+  closing something that was opened adds no step. Coming back, scroll and text not yet sent are as they were.
+  - AC-043: Given the list scrolled down, when an agent is opened and Back is used, then the list is
+    where it was.
+- R-045: A page opened from another one has a button that names it: "Back to Server". On a narrow page each page
+  that was opened has one.
+
+### Computers
+
+- R-046: The page of a computer has, in this order: what is wrong there and the command that helps, with a
+  button to copy it; what works there; the agents that can be used there; its settings in words.
+  What is wrong is: it is offline, with since when and how many messages wait for it; an agent is signed out;
+  its FleetOS is older than the page. The list says it under the computer's name.
+  Why: the page began with settings, and what to do about a signed-out agent had to be known.
+  - AC-044: Given an offline computer with two messages waiting, when the board is made, then it has both facts.
+  - AC-045: Given an agent signed out on a computer, when it signs in and is checked again, then it is ready
+    without a reload.
+- R-047: Its settings (R-026, R-027) are changed on a page of their own, each saved at once and said to be.
+- R-048: "Add a computer" is a page with the steps: install FleetOS, `fleetos login` with this page's address,
+  allow it. The computer shows up in the list by itself.
+
 ### The settings of a computer
 
 - R-026: Each computer can be given a name of its own on the page, and the agent new work starts with
@@ -148,6 +225,9 @@ stateDiagram-v2
   its own shows its first letter. A mark is the one of the computer the agent is on.
 - R-019: Every list the page opens has the same look and keys; none is the browser's own.
 - R-013: The page never shows a control that does nothing.
+- R-037: What can be pressed looks like it: a button, a row or a card, never text alone. What opens and closes
+  something is a button that says so in words ("Show command", "Hide command"), never an arrow.
+  Why: 兴来大人 does not like arrows that fold, nor text that can be pressed but looks like plain text.
 
 ### Behaviour
 

@@ -15,8 +15,8 @@ pub struct Fleet {
     pub approvals: Vec<Value>,
     /// The model each live agent session runs, by endpoint name: a supervisor's.
     pub models: HashMap<String, String>,
-    /// Asks between agents not yet answered.
-    pub asks_open: usize,
+    /// Asks between agents not yet answered, as `asks` gives them.
+    pub asks: Vec<Value>,
     /// Hosts that could not be read, and why.
     pub unreachable: Vec<(String, String)>,
     /// Schedules as `schedule list` gives them, each with its last run.
@@ -624,8 +624,8 @@ pub fn header(host: &str, rows: &[Row], fleet: &Fleet) -> String {
     if proposed > 0 {
         parts.push(format!("{proposed} schedule proposed"));
     }
-    if fleet.asks_open > 0 {
-        parts.push(format!("{} asks open", fleet.asks_open));
+    if !fleet.asks.is_empty() {
+        parts.push(format!("{} asks open", fleet.asks.len()));
     }
     let used: u64 = workers.iter().map(|w| w.tokens).sum();
     if used > 0 {
@@ -762,7 +762,7 @@ mod tests {
             approvals: vec![json!({ "request_id": "r1", "worker": "claude.app.w3",
                 "tool": "Bash", "detail": "{\"command\":\"git push origin dev\"}" })],
             models: HashMap::from([("claude.site".into(), "claude-opus-5-5".into())]),
-            asks_open: 0,
+            asks: Vec::new(),
             unreachable: Vec::new(),
             schedules: vec![
                 json!({ "name": "nightly-build", "state": "on",

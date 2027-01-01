@@ -1,6 +1,8 @@
 //! The web console's own endpoints against a real daemon (specs/web-console.md) and
 //! who may open it (specs/console-access.md).
 
+#[path = "chrome/mod.rs"]
+mod browser;
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -374,6 +376,153 @@ fn an_idle_agent_is_closed_but_not_before_its_work_was_looked_at() {
     let task = page.need("review").expect("still to review")["task"].clone();
     assert_eq!(page.ask("/api/call", Some(json!({ "method": "handle", "params": { "task": task } }))).0, 200);
     wait_for("closing it once accepted", || !up(&mine));
+}
+
+/// Asks before it runs a command, and reports what it was answered.
+const ASKS: &str = r#"#!/bin/sh
+read -r line
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"fleetos-init"}}'
+while read -r line; do
+  printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"git push"}}]}}'
+  printf '%s\n' '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"c1","input":{"command":"git push"}}}'
+  read -r answer
+  case "$answer" in *'"deny"'*"Commit it only"*) say=told;; *) say=allowed;; esac
+  printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$say\"}"
+done
+"#;
+
+/// The console of `page` in a real browser, or none when this computer has no Chrome.
+async fn open(page: &Page) -> Option<browser::Browser> {
+    let Some(mut b) = browser::Browser::start().await else {
+        assert!(std::env::var_os("CI").is_none(), "no Chrome in CI");
+        eprintln!("SKIPPED: no Chrome on this computer");
+        return None;
+    };
+    b.go(&format!("http://{}/#t={}", page.host, page.token)).await;
+    b.until("the console", "typeof board !== 'undefined' && board !== null").await;
+    Some(b)
+}
+
+// spec: web-console.AC-039
+// spec: web-console.AC-041
+// spec: web-console.AC-042
+// spec: web-console.AC-043
+#[test]
+fn places_in_a_real_browser_keep_their_address_their_scroll_and_their_order() {
+    let fleet = Fleet::new();
+    write_script(&fleet.dir.path().join("claude.sh"), ASKS);
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    // Enough of them that the list scrolls in a low window.
+    let names: Vec<String> = ["ada", "bob", "cleo", "dora", "emil"].map(|n| format!("claude.{n}")).to_vec();
+    for n in &names {
+        let name = n.trim_start_matches("claude.");
+        fleet.call("spawn", json!({ "as": "human", "kind": "claude", "name": name, "cwd": fleet.cwd(), "permissions": "ask" })).expect("spawn");
+        fleet.call("dispatch", json!({ "as": "human", "worker": n, "prompt": "Ship it" })).expect("dispatch");
+    }
+    wait_for("five questions", || page.board()["needs"].as_array().is_some_and(|n| n.len() == 5));
+    fleet.rt.block_on(async {
+        let Some(mut b) = open(&page).await else { return };
+        b.size(1200, 420).await;
+
+        // An agent is opened from the scrolled list, and Back shows the list where it was.
+        b.eval("document.getElementById('side').scrollTop = 120; true").await;
+        let scrolled = b.until("a list that scrolls", "document.getElementById('side').scrollTop").await;
+        b.eval("go({ view: 'hosts' }); true").await;
+        b.until("the computers", "location.hash.startsWith('#/hosts')").await;
+        b.eval("history.back(); true").await;
+        b.until("the list again", "view === 'work'").await;
+        b.until("its scroll", &format!("document.getElementById('side').scrollTop === {scrolled}")).await;
+
+        // The request stands in its card, and the conversation says it only once it is answered.
+        b.eval("select('claude.cleo'); true").await;
+        b.until("the request", "document.querySelector('#pane .need code')?.textContent.includes('git push')").await;
+        let calls = "[...document.querySelectorAll('#pane .talk .call')].filter((c) => c.offsetParent).length";
+        b.until("the conversation", "document.querySelector('#pane .talk-say')").await;
+        assert_eq!(b.eval(calls).await, json!(0), "the request is shown twice");
+
+        // The address of its changes, opened again, shows its changes.
+        b.eval("[...document.querySelectorAll('.talk-tabs .ds-tab')].find((t) => t.textContent === 'Changes').click(); true").await;
+        b.until("the address", "location.hash === '#/work/claude.cleo/changes'").await;
+        b.eval("window.before = true; location.reload(); true").await;
+        b.until("the page again", "!window.before && typeof board !== 'undefined' && board !== null").await;
+        b.until("the changes", "document.querySelector('.talk-tabs [aria-selected=true], .talk-tabs [aria-checked=true]')?.textContent === 'Changes'").await;
+
+        // In the graph the nodes stand in the same order after one is answered.
+        b.size(1200, 900).await;
+        b.eval("go({ view: 'work' }); document.querySelector('[data-look=graph]').click(); true").await;
+        let order = "[...document.querySelectorAll('.g-node:not(.you):not(.folded)')].map((n) => [n.getBoundingClientRect().top, n.querySelector('header').textContent]).sort((a, b) => a[0] - b[0]).map((x) => x[1])";
+        b.until("five nodes", &format!("{order}.length === 5")).await;
+        let was = b.eval(order).await;
+        fleet_answer(&page, "claude.bob");
+        b.until("the answer", "board.needs.filter((n) => n.type === 'approval').length === 4").await;
+        assert_eq!(b.eval(order).await, was, "a node moved when it was answered");
+
+        b.eval("document.querySelector('[data-look=list]').click(); select('claude.bob'); true").await;
+        b.until("the call with its answer", &format!("{calls} === 1 && document.querySelector('#pane .talk .call').textContent.includes('You allowed it')")).await;
+    });
+}
+
+/// Allow what `agent` asks for.
+fn fleet_answer(page: &Page, agent: &str) {
+    let board = page.board();
+    let need = board["needs"].as_array().and_then(|l| l.iter().find(|n| n["agent"] == json!(agent))).expect("its request").clone();
+    let (status, got) = page.ask("/api/call", Some(json!({ "method": "approve", "params": { "request_id": need["request"], "allow": true } })));
+    assert_eq!(status, 200, "{got}");
+}
+
+// spec: web-console.AC-045
+#[test]
+fn an_agent_that_signed_in_is_ready_without_a_reload() {
+    let fleet = Fleet::new();
+    let mark = fleet.cwd().join("signed-in");
+    write_script(
+        &fleet.cwd().join("claude.sh"),
+        &format!("#!/bin/sh\n[ \"$1\" = auth ] && [ -e \"{}\" ] && echo '{{\"loggedIn\": true}}' && exit 0\n[ \"$1\" = auth ] && echo '{{\"loggedIn\": false}}' && exit 1\ncat >/dev/null\n", mark.display()),
+    );
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    fleet.rt.block_on(async {
+        let Some(mut b) = open(&page).await else { return };
+        b.eval("window.same = true; go({ view: 'hosts', id: board.computers[0].id }); true").await;
+        let press = "[...document.querySelectorAll('#pane button')].find((x) => x.textContent === 'Check again')";
+        b.until("the words that it is signed out", &format!("document.querySelector('#pane').textContent.includes('Claude is signed out') && !!{press}")).await;
+        std::fs::write(&mark, "").expect("mark");
+        b.eval(&format!("{press}.click(); true")).await;
+        b.until("Claude ready", "!document.querySelector('#pane').textContent.includes('is signed out') && [...document.querySelectorAll('.kit > div')].some((r) => r.textContent.includes('Claude') && r.textContent.includes('Ready'))").await;
+        assert_eq!(b.eval("window.same").await, json!(true), "the page was loaded again");
+    });
+}
+
+// spec: conversation.AC-002
+#[test]
+fn words_to_an_agent_that_asks_are_a_no_with_what_to_do_instead() {
+    let fleet = Fleet::new();
+    write_script(&fleet.dir.path().join("claude.sh"), ASKS);
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let page = fleet.page();
+    let w = fleet
+        .call("spawn", json!({ "as": "human", "kind": "claude", "name": "shop", "cwd": fleet.cwd(), "permissions": "ask" }))
+        .expect("spawn")["name"]
+        .clone();
+    let task = fleet.call("dispatch", json!({ "as": "human", "worker": w, "prompt": "Ship it" })).expect("dispatch")["task"].clone();
+    wait_for("its question", || page.need("approval").is_some());
+    let (status, got) = page.ask("/api/tell", Some(json!({ "agent": w, "text": "Commit it only" })));
+    assert_eq!(status, 200, "{got}");
+    let end = || fleet.call("result", json!({ "task": task })).expect("task");
+    wait_for("its end", || end()["state"] == json!("done"));
+    assert_eq!(end()["result"], json!("told"));
+
+    let (status, talk) = page.ask("/api/talk?agent=claude.shop", None);
+    assert_eq!(status, 200, "{talk}");
+    let items = talk["items"].as_array().expect("items");
+    assert_eq!(items[0]["told"]["text"], json!("Ship it"), "{talk}");
+    assert_eq!(items[1]["call"]["how"], json!("You did not allow it"), "{talk}");
+    assert_eq!(items[2]["told"]["text"], json!("Commit it only"), "{talk}");
+    assert_eq!(items[3]["end"]["state"], json!("done"), "{talk}");
 }
 
 #[test]

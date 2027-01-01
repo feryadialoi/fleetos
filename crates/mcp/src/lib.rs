@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 
+mod publish;
+
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "FleetOS connects you to other coding agents (claude, codex, agy, opencode, pi, agentos). \
@@ -307,6 +309,10 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
     if name == "fleetos_whoami" {
         let me = state.name().await.map_err(|e| e.to_string())?;
         return Ok(json!({ "name": me, "kind": state.cfg.kind, "project": state.cfg.project }));
+    }
+    if name == "fleetos_publish" {
+        state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
+        return publish::publish(state, args).await;
     }
     if name == "fleetos_run" && args.get("code").and_then(Value::as_str).is_none() {
         return Err("missing string argument `code`".into());
@@ -609,6 +615,7 @@ fn tools() -> Value {
                 "pane": { "type": "boolean" },
                 "name": text("Its job: max 4 words"),
                 "interactive": flag("Real TUI your user can join (claude, agy, agentos)."),
+                "args": { "type": "array", "items": s(), "description": "Agent's own flags." },
             }),
             &["kind"],
         ),
@@ -730,6 +737,12 @@ fn tools() -> Value {
              mail on thread = run id.",
             json!({ "code": s(), "wait_s": secs() }),
             &["code"],
+        ),
+        tool(
+            "fleetos_publish",
+            "Publish HTML as a page; the same name is a new version. Answers its address.",
+            json!({ "file": s(), "html": s(), "name": s() }),
+            &[],
         ),
         tool(
             "fleetos_prune",

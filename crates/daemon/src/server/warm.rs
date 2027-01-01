@@ -306,6 +306,7 @@ impl Daemon {
                 .unwrap_or_default();
                 let spec = Spec {
                     mcp_all: true,
+                    args: Vec::new(),
                     user_mcp,
                     name: job.endpoint.clone(),
                     kind: job.kind,
@@ -378,7 +379,7 @@ impl Daemon {
                     job.resume = Some(s);
                 }
                 // As the headless turn: nothing that needs approval runs, but the fleetos tools.
-                Event::Tool { name, detail } => {
+                Event::Tool { name, detail, .. } => {
                     let doing = if detail.is_empty() {
                         name
                     } else {

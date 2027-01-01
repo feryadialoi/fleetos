@@ -8,6 +8,7 @@ mod hold;
 mod hook;
 mod login;
 mod models;
+mod publish;
 mod run;
 // Used by build.rs; here so its tests run.
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod schedule;
 mod script;
 mod shell;
 mod stats;
+mod talk;
 mod top;
 mod update;
 mod web;
@@ -279,6 +281,11 @@ enum Cmd {
         /// Print the daemon's JSON answer. Without a terminal it is JSON anyway.
         #[arg(long)]
         json: bool,
+        /// After `--`: options of the agent's own program, each passed on as it is, such as
+        /// `-- --mascot red --nickname Long`. `[workers.args]` in config.toml names those every
+        /// worker of a kind gets.
+        #[arg(last = true, value_name = "OPTIONS")]
+        args: Vec<String>,
     },
     /// Print this worker's provider and model, from FLEETOS_PROVIDER and FLEETOS_MODEL.
     #[command(hide = true)]
@@ -463,6 +470,19 @@ enum Cmd {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Give an HTML file to FleetOS as a page and print its address. The same name again is a
+    /// new version. Only the person shares or deletes a page.
+    #[command(display_order = 17)]
+    Publish {
+        /// The HTML file: one file, at most 5 MiB, with its styles, scripts and pictures inside.
+        file: std::path::PathBuf,
+        /// The page's title; default its own <title>.
+        #[arg(long)]
+        title: Option<String>,
+        /// The page's name: lowercase letters, digits, dots, dashes, underscores. Default from the file.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Follow a task's events until it finishes.
     #[command(display_order = 7)]
@@ -855,6 +875,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
     };
     match cmd {
         Cmd::Daemon { idle_exit } => {
+            let _ = fleetos_daemon::VERSION.set(VERSION);
             let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
             match fleetos_daemon::serve_with_page(zone, paths, idle_exit, Some(web::host)).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -989,6 +1010,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             task,
             check,
             json,
+            args,
         } => {
             let interactive = if interactive {
                 Some(true)
@@ -1006,7 +1028,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "effort": effort, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "effort": effort, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true), "name": name, "supervisor": supervisor, "interactive": interactive, "mcp": mcp, "args": (!args.is_empty()).then_some(args) });
             // A spawn needs fleetosd: the first one on a machine starts it (DESIGN.md 16.33).
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);
@@ -1090,6 +1112,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             events::run(Client::new(paths), follow, worker, kinds, json).await
         }
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Publish { file, title, name } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            publish::run(Client::new(paths), caller(), &file, title, name).await
+        }
         Cmd::Agent { cmd } => agent::run(cmd).await,
         Cmd::Models { kind, json } => {
             if let Err(e) = start_daemon(&paths).await {

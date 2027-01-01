@@ -370,7 +370,7 @@ fn detail_has(detail: &str, keys: &[&str]) -> bool {
 
 // agy names a call after what it does ("File calc.py", "git status && ..."), so a tool the
 // names below miss is classified by the fields of its detail.
-fn is_file_call(tool: &str, detail: &str) -> bool {
+pub(super) fn is_file_call(tool: &str, detail: &str) -> bool {
     is_edit_tool(tool)
         || (!is_shell_tool(tool)
             && detail_has(detail, PATH_KEYS)
@@ -387,7 +387,7 @@ const EDIT_FIELD_PARTS: &[&str] = &[
 /// Whether a file call only reads: it names a path and carries nothing to put in the file
 /// (agy reads with `{"Path": ..., "StartLine": 1, "EndLine": 400}`). A tool named as an edit, or
 /// a detail that is not a whole JSON object, is never a read.
-fn is_read(tool: &str, detail: &str) -> bool {
+pub(super) fn is_read(tool: &str, detail: &str) -> bool {
     if is_edit_tool(tool) {
         return false;
     }
@@ -574,7 +574,7 @@ fn touches_real_fleetos_with(tool: &str, detail: &str, home: Option<&Path>) -> O
         .map(|raw| format!("path targets ~/.fleetos: {raw}"))
 }
 
-fn extract_edit_paths(detail: &str) -> Vec<String> {
+pub(super) fn extract_edit_paths(detail: &str) -> Vec<String> {
     let trimmed = detail.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -680,7 +680,7 @@ fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_command(detail: &str) -> Result<String, String> {
+pub(super) fn extract_command(detail: &str) -> Result<String, String> {
     let trimmed = detail.trim();
     if trimmed.is_empty() {
         return Err("empty shell command".into());

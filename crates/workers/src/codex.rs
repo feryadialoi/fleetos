@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::{
-    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, result, str_at, text_of,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,21 @@ impl Codex {
             out.write(json!({ "id": id, "result": { "decision": "cancel" } }));
         }
     }
+}
+
+/// The end of a call, from the item that is completed; `None` for an item that is no call.
+fn tool_end(item: &Value) -> Option<Event> {
+    let (text, diff) = match str_at(item, "/type")? {
+        "commandExecution" => (str_at(item, "/aggregatedOutput").unwrap_or("").to_owned(), Vec::new()),
+        "fileChange" => (String::new(), result::codex_diff(&item["changes"])),
+        "mcpToolCall" => {
+            let said = item.pointer("/result/content").map(result::blocks);
+            (said.or_else(|| str_at(item, "/error/message").map(str::to_owned)).unwrap_or_default(), Vec::new())
+        }
+        _ => return None,
+    };
+    let ok = str_at(item, "/status").map(|s| s == "completed" && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0);
+    Some(Event::tool_end(str_at(item, "/id").unwrap_or_default(), ok, &text, diff))
 }
 
 /// Codex counts cached tokens inside `inputTokens`, and sends no cost.
@@ -353,11 +368,11 @@ impl Protocol for Codex {
             (Some("thread/tokenUsage/updated"), None) => self.count_tokens(&msg),
             (Some("item/started"), None) => {
                 let item = msg.pointer("/params/item").cloned().unwrap_or(Value::Null);
+                let call = str_at(&item, "/id").unwrap_or_default();
                 match str_at(&item, "/type") {
-                    Some("commandExecution") => out.event(Event::Tool {
-                        name: "command".into(),
-                        detail: item.get("command").map(compact).unwrap_or_default(),
-                    }),
+                    Some("commandExecution") => {
+                        out.event(Event::tool(call, "command", item.get("command")));
+                    }
                     Some("fileChange") => {
                         if let (Some(id), Some(changes)) = (
                             str_at(&item, "/id"),
@@ -365,19 +380,13 @@ impl Protocol for Codex {
                         ) {
                             self.changes.insert(id.to_owned(), changes.clone());
                         }
-                        out.event(Event::Tool {
-                            name: "file_change".into(),
-                            detail: String::new(),
-                        });
+                        out.event(Event::tool(call, "file_change", None));
                     }
-                    Some("mcpToolCall") => out.event(Event::Tool {
-                        name: format!(
-                            "{}/{}",
-                            str_at(&item, "/server").unwrap_or("mcp"),
-                            str_at(&item, "/tool").unwrap_or("tool")
-                        ),
-                        detail: item.get("arguments").map(compact).unwrap_or_default(),
-                    }),
+                    Some("mcpToolCall") => {
+                        let (server, tool) = (str_at(&item, "/server"), str_at(&item, "/tool"));
+                        let name = format!("{}/{}", server.unwrap_or("mcp"), tool.unwrap_or("tool"));
+                        out.event(Event::tool(call, name, item.get("arguments")));
+                    }
                     _ => {}
                 }
             }
@@ -385,12 +394,16 @@ impl Protocol for Codex {
                 if let Some(id) = str_at(&msg, "/params/item/id") {
                     self.changes.remove(id);
                 }
+                if let Some(end) = msg.pointer("/params/item").and_then(tool_end) {
+                    out.event(end);
+                }
                 if str_at(&msg, "/params/item/type") == Some("agentMessage")
                     && let Some(t) = str_at(&msg, "/params/item/text")
                 {
                     if !t.trim().is_empty() {
                         out.event(Event::Said {
                             text: t.trim().to_owned(),
+                            before: None,
                         });
                     }
                     self.turn.text = t.to_owned();

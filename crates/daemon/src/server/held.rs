@@ -138,6 +138,11 @@ impl Daemon {
         self.holders().told.values().flatten().cloned().collect()
     }
 
+    /// Whether a held session goes on with the agent's session `id`, as its program reported it.
+    pub(super) fn held_with(&self, id: &str) -> bool {
+        self.held_now().iter().filter_map(|s| s.report.as_ref()).any(|r| r.resume.split_whitespace().any(|w| w == id))
+    }
+
     /// The endpoint of each held session, by the process FleetOS gave its program: the registered
     /// agent that is nearest under it, as an agent may start others.
     fn endpoints_held(&self) -> HashMap<u32, String> {

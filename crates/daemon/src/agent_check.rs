@@ -60,6 +60,7 @@ pub async fn check(kind: AgentKind, cfg: &Config, dir: &Path, model: Option<Stri
     let spec = Spec {
         user_mcp: UserMcp::default(),
         mcp_all: false,
+        args: Vec::new(),
         name: me.clone(),
         kind,
         program: cfg.program(kind),

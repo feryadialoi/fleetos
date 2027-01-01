@@ -300,6 +300,44 @@ fn a_worker_without_an_endpoint_reaches_a_paired_host_as_itself() {
     assert_eq!(spawned["supervisor"], json!(format!("{lead}@mac")), "{spawned}");
 }
 
+// spec: agent-args.AC-006
+#[test]
+fn a_spawn_on_another_computer_takes_its_options_there() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Headless claude that writes down its arguments and refuses `--bogus`.
+    let worker = dir.path().join("notes.sh");
+    common::write_script(
+        &worker,
+        r#"#!/bin/sh
+for a in "$@"; do printf '[%s]\n' "$a"; done > "$(dirname "$0")/argv.$FLEETOS_WORKER"
+for a in "$@"; do [ "$a" = --bogus ] && { echo "unexpected argument '--bogus'" >&2; exit 2; }; done
+while read -r line; do
+  case "$line" in *fleetos-init*) echo '{"type":"control_response","response":{"request_id":"fleetos-init","subtype":"success"}}';; esac
+done
+"#,
+    );
+    let programs = format!("[programs]\nclaude = \"{}\"\n", worker.display());
+    let (a_home, b_home, a_fp) = paired(dir.path(), &programs);
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    fleetos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&fleetos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let args = |list: Value| json!({ "host": "vps", "kind": "claude", "cwd": dir.path(), "args": list });
+    let spawned = a.tool("fleetos_spawn", args(json!(["--nickname", "Long Wei"])));
+    let name = spawned["name"].as_str().and_then(|n| n.strip_suffix("@vps")).expect("a name there");
+    let file = dir.path().join(format!("argv.{name}"));
+    until("its program to get them", 20, || {
+        std::fs::read_to_string(&file).is_ok_and(|got| got.ends_with("[--nickname]\n[Long Wei]\n"))
+    });
+    let said = refused(&mut a, "fleetos_spawn", args(json!(["--bogus"])));
+    assert!(said.contains("unexpected argument '--bogus'"), "{said}");
+    let said = refused(&mut a, "fleetos_spawn", args(json!(["--model=x"])));
+    assert!(said.contains("model"), "{said}");
+}
+
 /// Call a tool that must fail, and return what it said.
 fn refused(m: &mut Mcp, tool: &str, args: Value) -> String {
     let r = m.request("tools/call", json!({ "name": tool, "arguments": args }));

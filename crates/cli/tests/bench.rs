@@ -50,13 +50,15 @@ fn check(r: &Value, rounds: u64) {
     // The tool list is in every session's context: 8819 bytes and 5073 description
     // characters before it was tightened.
     let list = &r["tools_list"];
-    assert_eq!(list["tools"].as_u64(), Some(23), "{r}");
+    assert_eq!(list["tools"].as_u64(), Some(24), "{r}");
     // fleetos_result and the dispatch's done_when, max_steps_without_change, expects and
     // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes; spawn's
     // permissions, hold and allow_default_model and dispatch's hold (DESIGN.md 16.16) took
     // them to 2931 and 8206. fleetos_run (DESIGN.md 16.34) took them from 2992 to 3171: one
     // script in place of the many calls, and their results, of a supervisor's plan.
-    assert!(list["description_chars"].as_u64() < Some(3200), "{r}");
+    // fleetos_publish (specs/pages.md) took them to 3269, the one way an agent shows a page, and
+    // fleetos_spawn's args (specs/agent-args.md) to 3309.
+    assert!(list["description_chars"].as_u64() < Some(3320), "{r}");
     // The bytes grew with the FleetOS protocol's parameters (DESIGN.md section 5); the
     // description characters above did not. fleetos_schedule (DESIGN.md 16.20) took them
     // from 8299 to 8946: an agent can only propose a schedule through a tool.
@@ -64,8 +66,9 @@ fn check(r: &Value, rounds: u64) {
     // can trust for its user's answer. fleetos_run (DESIGN.md 16.34) took them from 9388 to
     // 9752, and fleetos_schedule's script to 9779. fleetos_spawn's effort (DESIGN.md 16.37) took
     // them to 9836, and the kind agentos (DESIGN.md 16.43) to 9866.
-    // fleetos_schedule's trigger (DESIGN.md 16.44) took them to 10068.
-    assert!(list["bytes"].as_u64() < Some(10080), "{r}");
+    // fleetos_schedule's trigger (DESIGN.md 16.44) took them to 10068, fleetos_publish to 10319
+    // and fleetos_spawn's args (specs/agent-args.md) to 10411.
+    assert!(list["bytes"].as_u64() < Some(10430), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");

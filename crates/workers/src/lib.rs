@@ -19,6 +19,7 @@ mod pi;
 #[cfg(unix)]
 pub mod terminal;
 pub mod probe;
+pub mod result;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -79,6 +80,9 @@ pub struct Spec {
     /// The worker runs with its CLI's own permission bypass, so no approval reaches fleetosd
     /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
     pub bypass: bool,
+    /// Options of the program's own, after every argument of FleetOS's, each as it is
+    /// (specs/agent-args.md).
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,10 +161,22 @@ pub enum Event {
         session: Option<String>,
         model: Option<String>,
     },
-    /// The agent started a tool call.
-    Tool { name: String, detail: String },
-    /// What the agent wrote between its tool calls: its narration of the work.
-    Said { text: String },
+    /// The agent started a tool call. `call` is the CLI's id of it, empty when it gives none;
+    /// `full` its input where `detail` is cut.
+    Tool { call: String, name: String, detail: String, full: Option<String> },
+    /// A tool call ended (specs/conversation.md R-008). `text` is what it gave, without the
+    /// `left_out` bytes of its middle; `size` how long it was.
+    ToolEnd {
+        call: String,
+        ok: Option<bool>,
+        text: String,
+        size: usize,
+        left_out: usize,
+        diff: Vec<result::FileDiff>,
+    },
+    /// What the agent wrote between its tool calls: its narration of the work. `before` is the
+    /// call that followed it, when the words were only found after that call was reported.
+    Said { text: String, before: Option<String> },
     /// The tokens the agent's last model call read: how big its context is now.
     Context { tokens: u64 },
     /// The agent wants permission for a tool call; answer with [`Command::Answer`].
@@ -416,6 +432,7 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(proto.args())
+        .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .envs(proto.env())
         .current_dir(&spec.cwd)
@@ -486,14 +503,9 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
         loop {
             flush_out(&mut out, &mut stdin, &ev_tx).await;
             tokio::select! {
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
-                            proto.on_line(v, &mut out);
-                        }
-                    }
-                    _ => break,
-                },
+                // In this order: a task given just before the kill is begun, so that it is
+                // cancelled and not left without an end.
+                biased;
                 cmd = cmd_rx.recv(), if commands_open => match cmd {
                     Some(c) => proto.on_command(c, &mut out),
                     None => commands_open = false,
@@ -502,6 +514,14 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
                     killed = true;
                     break;
                 }
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                            proto.on_line(v, &mut out);
+                        }
+                    }
+                    _ => break,
+                },
             }
         }
         if killed && proto.is_busy() {
@@ -832,6 +852,7 @@ mod tests {
             env: Vec::new(),
             user_mcp: UserMcp::default(),
             bypass: false,
+            args: Vec::new(),
         }
     }
 

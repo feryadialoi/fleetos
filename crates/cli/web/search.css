@@ -1,0 +1,15 @@
+/* Search (specs/search.md). */
+.search-box { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.search-field { width: 100%; box-sizing: border-box; }
+.search-state, .search-away, .search-why { margin: 0; font-size: 13px; color: var(--ds-subtle); }
+.search-away { color: var(--ds-warn); }
+.search-why { color: var(--ds-bad); }
+.search-state:empty, .search-away[hidden], .search-why[hidden] { display: none; }
+.search-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.search-hit { display: flex; flex-direction: column; gap: 4px; width: 100%; box-sizing: border-box; padding: 12px 14px; text-align: left; font: inherit; color: var(--ds-fg); background: var(--ds-panel); border: 1px solid var(--ds-line-strong); border-radius: var(--ds-radius-card); cursor: pointer; overflow-wrap: anywhere; }
+.search-hit:hover { background: var(--ds-raised); }
+.search-hit:focus-visible { outline: 2px solid var(--ds-accent-text); outline-offset: 2px; }
+.search-title { font-weight: 600; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.search-line { color: var(--ds-muted); }
+.search-line mark { background: color-mix(in srgb, var(--ds-accent) 24%, transparent); color: var(--ds-fg); border-radius: 3px; }
+.search-where { font-size: 12px; color: var(--ds-subtle); }

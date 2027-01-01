@@ -72,7 +72,13 @@ body{display:flex;flex-direction:column;overflow:hidden}
 .sheet>header h2{font-size:20px;font-weight:600;letter-spacing:-.02em;line-height:1.25;overflow-wrap:anywhere}
 .sheet>.window-body{flex:1 0 auto}
 .window-body.screen{display:flex;flex:1 1 0!important;min-height:380px;margin-top:12px}
-.term{flex:1;letter-spacing:0;min-width:0;min-height:0;padding:10px;overflow:hidden;border:1px solid var(--ds-line-strong);border-radius:12px;background:#0a0b10}
+.term{position:relative;flex:1;display:flex;letter-spacing:0;min-width:0;min-height:0;padding:10px;overflow:hidden;border:1px solid var(--ds-line-strong);border-radius:12px;background:#0a0b10}
+.term-screen{flex:1;min-width:0;min-height:0;overflow:hidden}
+/* Over the screen, so that it never changes the screen's size. */
+.term-note{position:absolute;left:10px;right:10px;bottom:10px;z-index:5;width:fit-content;max-width:calc(100% - 20px);margin-inline:auto;padding:5px 12px;border:1px solid #3a3f58;border-radius:9px;background:#1b1e2c;color:#d9dcec;font-size:13px;pointer-events:none}
+/* Said only when joining takes long enough to be noticed. */
+.term-note.joining{animation:late .4s step-end}@keyframes late{from{visibility:hidden}}
+.term-over{flex:1;padding-top:14px}
 .need{margin-top:18px;padding:14px 18px 16px;border:1px solid var(--tone);border-radius:14px;background:var(--ds-panel);--tone:color-mix(in srgb,var(--ds-warn) 55%,transparent)}
 .need[data-tone=fail]{--tone:color-mix(in srgb,var(--ds-bad) 55%,transparent)}.need[data-tone=ready]{--tone:color-mix(in srgb,var(--ds-ok) 45%,transparent)}
 .sheet .need{background:var(--ds-card)}
@@ -151,7 +157,6 @@ body{display:flex;flex-direction:column;overflow:hidden}
 :is(.page) .row{background:var(--ds-panel);border:1px solid var(--ds-line)}
 .more{margin-top:6px;font-size:13px;color:var(--ds-subtle)}
 .big{font-size:28px;font-weight:600;letter-spacing:-.04em}.sub{margin:2px 0 14px;font-size:13px;color:var(--ds-subtle)}
-details{margin-top:16px;font-size:13px}summary{cursor:pointer;color:var(--ds-accent-text)}
 #toast{position:fixed;left:14px;bottom:16px;z-index:99;max-width:min(400px,calc(100vw - 28px));padding:10px 16px;border-radius:18px;background:var(--ds-fg);color:var(--ds-bg);font-size:13px;font-weight:500;overflow-wrap:anywhere;opacity:0;transition:opacity .25s;pointer-events:none}
 #toast.on{opacity:1}#toast.bad{background:var(--ds-bad);color:var(--ds-bg)}
 

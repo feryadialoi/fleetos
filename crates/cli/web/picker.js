@@ -232,6 +232,11 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
     name: () => agentName(current().kind),
     /** Its page is closed. */
     gone() { panel.remove(); removeEventListener('resize', fit); removeEventListener('agents', told); },
+    /** The model itself, also when a tier is chosen; none when the agent runs the one of its own settings. */
+    model() {
+      const c = current(), t = listOf(c.kind)?.got?.tiers?.[c.tier];
+      return { model: c.model || t?.model || null, effort: c.effort || (c.model ? null : t?.effort) || null };
+    },
     /** What to start: its kind, and a tier or a model, and an effort. */
     value: () => { const { kind, tier, model, effort: e } = current(); return { kind, tier, model, effort: e }; },
   };

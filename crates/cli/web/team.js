@@ -38,11 +38,11 @@ function item(key, { kind, host, title, word = '', tone = '', sub = '', open, ch
     },
   };
 }
-/** A line that opens and closes what is under it. */
+/** A button that shows and hides more rows, in words. */
 const fold = (key, closed, open) => ({
   key: `f:${key}`,
-  make: () => { const c = {}; c.el = h('button', { type: 'button', class: 'fold', onclick: () => { if (!opened.delete(key)) opened.add(key); drawList(); } }); return c; },
-  draw: (c) => { set(c.el, opened.has(key) ? open : closed); c.el.setAttribute('aria-expanded', String(opened.has(key))); },
+  make: () => { const c = {}; c.el = h('div', { class: 'fold' }, c.b = btn('', () => { if (!opened.delete(key)) opened.add(key); drawList(); })); return c; },
+  draw: (c) => { set(c.b, opened.has(key) ? open : closed); c.b.setAttribute('aria-expanded', String(opened.has(key))); },
 });
 /** `row` with `kids` hanging under it. */
 const tree = (key, row, kids) => ({
@@ -55,7 +55,8 @@ const tree = (key, row, kids) => ({
 const kidsOf = (id) => board.agents.filter((a) => (a.under || null) === id);
 const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
 // The first line of a report, as plain words; the whole of it is on its page.
-const gist = (text) => (text || '').split('\n').map((l) => l.replace(/^\s*(?:#+|[-*])\s+/, '').replace(/[`*]/g, '').trim()).find(Boolean) || '';
+const plain = (l) => l.replace(/^\s*(?:#+|[-*])\s+/, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/`/g, '').trim();
+const gist = (text) => (text || '').split('\n').map(plain).find(Boolean) || '';
 /** What `a` does now. A planner's own words are those of its long instructions. */
 const doing = (a) => (planOf((a.under || '').slice(5))?.planner === a.id ? 'Reads the project and writes the steps' : gist(a.doing));
 /** A plan by its name, who works on a step by the step, anybody else by their own. */
@@ -70,15 +71,20 @@ const sessionState = (a) => (a.program && a.state !== 'turn' ? `${a.word}, ${tim
 const stateOf = (a) => a.session ? (asksYou(a) ? 'Asks you' : sessionState(a)) : `${asksYou(a) ? 'Asks you' : a.word}${a.since && !a.plan && !['idle', 'open'].includes(a.state) ? `, ${time(now() - a.since)}` : ''}`;
 const idle = (a) => a.state === 'idle';
 // Failed work an agent gave is that agent's to look at; the person's own is in what needs them.
-const busy = (a) => !['idle', 'open', 'turn', 'fail'].includes(a.state) || kidsOf(a.id).some(busy);
-/** Where a session is: its folder says little when it is the home folder. */
-const placed = (a) => [a.project && a.project !== 'home' && a.title && `in ${a.project}`, board.computers.length > 1 && `on ${pc(a.host)}`].filter(Boolean).join(', ');
-
+const OVER = ['idle', 'open', 'turn', 'fail'];
+const busy = (a) => !OVER.includes(a.state) || kidsOf(a.id).some(busy);
+/** Somebody there works or waits for an answer now; a team that only waits to be looked at does not. */
+const active = (a) => !['ready', ...OVER].includes(a.state) ||kidsOf(a.id).some(active);
+/** What `a` does, or did last, in words (R-035). */
+function workingOn(a) {
+  if (a.plan) return a.doing;
+  if (a.session) return a.unseen && a.state === 'working' ? 'Its steps show in its own window' : a.state === 'wait' && a.says ? gist(a.says) : '';
+  return idle(a) && a.back ? gist(a.back) : doing(a);
+}
 function agentRow(a) {
-  const kids = kidsOf(a.id), leads = kids.length ? `Leads ${count(kids.length, 'worker')}. ` : '';
-  const sub = a.plan ? `Plan${on(a.remote && a.host)}. ${a.doing}` : a.session ? cap(placed(a))
-    : idle(a) && a.back ? gist(a.back) : doing(a);
-  return item(a.id, { kind: a.plan ? 'plan' : kindOf(a.id), host: at(a.id)[1], title: nameOf(a), word: stateOf(a), tone: toneOf(a), sub: leads && !a.session && !a.plan ? leads + sub : sub, chosen: chosen === a.id, open: () => select(a.id) });
+  const kids = kidsOf(a.id), does = workingOn(a), where = `${a.project && a.project !== 'home' ? `in ${a.project}` : ''}${board.computers.length > 1 ? ` on ${pc(a.host)}` : ''}`.trim();
+  const sub = [kids.length && !a.plan && `Leads ${count(kids.length, 'worker')}`, a.plan && 'Plan', does && does.replace(/\.$/, ''), !a.under && cap(where)].filter(Boolean).join('. ');
+  return item(a.id, { kind: a.plan ? 'plan' : a.kind || kindOf(a.id), host: at(a.id)[1], title: nameOf(a), word: stateOf(a), tone: toneOf(a), sub, chosen: chosen === a.id, open: () => select(a.id) });
 }
 function branch(a) {
   const kids = kidsOf(a.id);
@@ -100,9 +106,40 @@ function away() {
 }
 const note = (text) => ({ key: 'note', make: () => ({ el: h('p', { class: 'list-note' }) }), draw: (c) => set(c.el, text) });
 
+/** An open request in the agent's own words, or its command when it gave none (R-032). */
+const askWords = (n) => (n.question ? gist(n.full) : n.says || n.wants.split('\n')[0]);
+/** What can be answered without opening it (R-033), in `c.acts`. Made again only when it is another request. */
+function fillQuick(c, n) {
+  const sig = n ? JSON.stringify([n.request, n.quick]) : '';
+  if (c.quick === sig) return;
+  c.quick = sig;
+  if (!n) { c.acts.replaceChildren(); return; }
+  const stop = (f) => (e) => { e.stopPropagation(); f(e); };
+  const answer = (allow) => stop((e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`));
+  c.acts.replaceChildren(...(n.quick && !n.question ? [h('code', {}, n.text), h('div', { class: 'acts' }, btn('Allow', answer(true), 'ds-btn-primary'), btn('Deny', answer(false)))]
+    : [h('div', { class: 'acts' }, btn(n.question ? 'Open it to answer' : n.change ? 'Open it to see the change' : n.kind === 'run' ? 'Open it to read the command' : 'Open it to see what it asks', stop(() => select(placeOf(n)))))]));
+}
+/** The card of a request: what it is, for which work, and how long it waits. */
+const askCard = (n) => ({
+  key: `need:${n.id}`,
+  make: () => {
+    const c = { mark: h('span', { class: 'row-mark' }, mark(kindOf(n.agent), at(n.agent)[1])), title: h('b'), sub: h('small'), wait: h('span', { class: 'state t-wait' }), acts: h('div') };
+    c.el = h('article', { class: 'ask' }, h('button', { type: 'button', class: 'ask-open', onclick: () => select(placeOf(n)) }, c.mark, c.title, c.wait, c.sub), c.acts);
+    return c;
+  },
+  draw: (c) => {
+    const a = by(n.agent);
+    set(c.title, askWords(n));
+    set(c.sub, `For ${a ? nameOf(a) : short(n.agent)}${a?.project ? `, in ${a.project}` : ''}${a && board.computers.length > 1 ? ` on ${pc(a.host)}` : ''}`);
+    set(c.wait, `Waits ${time(now() - n.asked)}`);
+    c.el.setAttribute('aria-current', String(chosen === placeOf(n)));
+    fillQuick(c, n);
+  },
+});
 function needRow(n) {
+  if (n.type === 'approval') return askCard(n);
   const [word, tone] = NEED[n.type], [, host] = at(n.agent), to = placeOf(n);
-  const sub = n.type === 'approval' ? (n.question ? n.full : `Wants to run ${n.text}`) : n.type === 'proposed' ? `${cap(n.text)}. ${n.why}` : n.type === 'connect' ? `Waits for ${n.repo} on GitHub` : gist(n.text) || n.goal;
+  const sub = n.type === 'proposed' ? `${cap(n.text)}. ${n.why}` : n.type === 'connect' ? `Waits for ${n.repo} on GitHub` : gist(n.text) || n.goal;
   return item(`need:${n.id}`, { kind: n.plan ? 'plan' : n.schedule ? 'auto' : kindOf(n.agent) || 'plan', host, title: n.plan ? at(n.agent)[0] : short(n.agent), word: n.type === 'approval' ? 'Asks you' : word, tone, sub: `${sub}${host && !by(n.agent) ? `, on ${pc(host)}` : ''}`, chosen: chosen === to, open: () => select(to) });
 }
 
@@ -113,14 +150,34 @@ const closeAll = (list) => async (b) => { await act(b, async () => { for (const 
 
 const sideWork = h('div', { class: 'list' }), sideHosts = h('div', { class: 'list' });
 const newWork = h('button', { type: 'button', class: 'ds-btn ds-btn-primary new-work', onclick: () => select('new') }, 'New work');
-const listBox = h('div');
-sideWork.append(newWork, listBox);
-$('side').append(sideWork, sideHosts);
+const listBox = h('div'), sidePages = h('div', { class: 'list' });
+// "Work" as a list or as a graph (R-038): what this browser used last.
+let look = localStorage.getItem('fleetos-look') === 'graph' ? 'graph' : 'list';
+const looks = h('div', { class: 'ds-tabs looks', role: 'radiogroup', 'aria-label': 'Show the work as' }, [['list', 'List'], ['graph', 'Graph']].map(([k, t]) => h('button', { type: 'button', class: 'ds-tab', role: 'radio', 'data-look': k, onclick: () => { look = k; localStorage.setItem('fleetos-look', k); draw(); } }, t)));
+// How much is going on, in one line (R-034).
+const sumNeed = h('b'), sumNeeds = h('span'), sumWork = h('b'), sumWorks = h('span'), sumDone = h('b');
+const summary = h('p', { class: 'sum' }, h('span', { class: 'sum-need' }, sumNeed, sumNeeds), h('span', {}, sumWork, sumWorks), h('span', {}, sumDone, ' done today'), btn('See what is done', () => go({ view: 'history' })));
+sideWork.append(newWork, looks, summary, listBox);
+$('side').append(sideWork, sideHosts, sidePages);
+
+function drawSum() {
+  summary.hidden = !board || Boolean(trouble);
+  if (summary.hidden) return;
+  const need = needing().length, work = board.agents.filter((a) => !a.plan && ['starting', 'working', 'checking', 'stuck'].includes(a.state)).length;
+  set(sumNeed, String(need));
+  set(sumNeeds, need === 1 ? ' needs you' : ' need you');
+  summary.firstElementChild.classList.toggle('hot', need > 0);
+  set(sumWork, String(work));
+  set(sumWorks, ' at work');
+  set(sumDone, String(board.done_today));
+}
 
 let closing = null;
 function drawList() {
   sideWork.hidden = false;
-  sideHosts.hidden = true;
+  sideHosts.hidden = sidePages.hidden = true;
+  for (const b of looks.children) b.setAttribute('aria-checked', String(b.dataset.look === look));
+  drawSum();
   newWork.setAttribute('aria-current', String(chosen === 'new'));
   const seen = new Set();
   const models = trouble ? [heading('No connection'), note(trouble)] : !board ? [note('Reading what your agents do.')] : listModels();
@@ -140,7 +197,7 @@ function sorted() {
 /** What the page opens on: what works now, else what waits for the person. */
 function firstPlace() {
   const { working, turn } = sorted(), need = needing()[0];
-  return working[0]?.id || (need && placeOf(need)) || turn[0]?.id || 'new';
+  return working.find(active)?.id || (need && placeOf(need)) || turn[0]?.id || 'new';
 }
 function listModels() {
   const list = needing(), told = new Set(list.map(placeOf)), out = [];
@@ -148,14 +205,18 @@ function listModels() {
   const plans = board.plans.filter((p) => p.state === 'stopped');
   const at = working.filter((a) => kidsOf(a.id).length || a.plan || !told.has(a.id));
   if (list.length) out.push(heading('Needs you'), ...list.map(needRow));
-  if (at.length) out.push(heading('Working now'), ...at.map((a) => branch(a)));
+  // The graph has all else.
+  if (look === 'graph') return out.length ? out : [note(away() || 'Nothing needs you now.')];
+  for (const [words, those] of [['Working now', at.filter(active)], ['Finished teams', at.filter((a) => !active(a))]])
+    if (those.length) out.push(heading(words), ...those.map((a) => branch(a)));
   if (turn.length) out.push(heading('Your turn'), ...turn.map((a) => branch(a)));
   if (plans.length) out.push(heading('Stopped plans'), ...plans.map((p) => item(`plan:${p.id}`, { kind: 'plan', title: p.name, word: 'Stopped', sub: gist(p.goal), chosen: chosen === `plan:${p.id}`, open: () => select(`plan:${p.id}`) })));
   const group = (key, all, one, many) => {
     if (!all.length) return;
     // What is chosen stays in sight, also a worker of one that is folded away.
-    const shown = opened.has(key) ? all : all.filter((a) => a.id === chosen || kidsOf(a.id).some((k) => k.id === chosen));
-    out.push(...shown.map((a) => branch(a)), fold(key, `Show ${all.length === 1 ? one : `${all.length} ${many}`}`, `Hide ${all.length === 1 ? one : many}`));
+    const stays = all.filter((a) => a.id === chosen || kidsOf(a.id).some((k) => k.id === chosen)), rest = all.length - stays.length;
+    const shown = opened.has(key) ? all : stays;
+    out.push(...shown.map((a) => branch(a)), ...(rest ? [fold(key, `Show ${rest === 1 ? one : `${rest} ${many}`}`, `Hide ${rest === 1 ? one : many}`)] : []));
   };
   const quiet = others.filter((a) => !told.has(a.id));
   if (sessions.length || quiet.length) out.push(heading('Quiet'));
@@ -164,6 +225,14 @@ function listModels() {
   group('sessions', sessions, 'one session', 'sessions');
   group('waiting', quiet, 'one idle agent', 'idle agents');
   if (opened.has('waiting') && spare(quiet).length > 1) out.push({ key: 'close-all', make: () => { closing = sure('', 'Press again to close them', closeAll(() => spare(kidsOf(null))), 'ds-btn-ghost close-all'); return { el: closing }; }, draw: () => { if (!closing.dataset.sure) set(closing, `Close all ${spare(quiet).length}`); } });
+  // Sessions that ended in a terminal of their own can go on here (specs/conversation.md R-006).
+  const ended = board.ended || [];
+  if (ended.length) {
+    if (!sessions.length && !quiet.length) out.push(heading('Quiet'));
+    const shown = opened.has('ended') ? ended : ended.filter((s) => s.id === chosen);
+    out.push(...shown.map((s) => item(s.id, { kind: s.kind, host: s.remote ? s.host : '', title: s.title || `Session in ${s.project}`, word: `Ended ${ago(now() - s.ended)}`, sub: `Can go on here. In ${s.project}${board.computers.length > 1 ? ` on ${pc(s.host)}` : ''}`, chosen: chosen === s.id, open: () => select(s.id) })),
+      fold('ended', `Show ${count(ended.length, 'session')} that ended`, 'Hide sessions that ended'));
+  }
   if (!out.length) out.push(note(away() || 'No agents yet. Say what you want done, and an agent starts on it and shows up here.'));
   else if (away()) out.push(note(away()));
   return out;

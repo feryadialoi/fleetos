@@ -13,8 +13,9 @@ use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows: what each worker is given, does and says, and how it ends.
 /// Notes stay in `fleetos watch`.
-pub(crate) const KINDS: [&str; 32] = [
+pub(crate) const KINDS: [&str; 33] = [
     "plan",
+    "ship",
     "triggered",
     "github_connected",
     "handled",
@@ -380,6 +381,15 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
         "schedule_cron" => ("when", Color::Plain, format!("{} (by {})", field("words"), field("by"))),
         "settings_changed" => ("settings", Color::Dim, format!("changed: {}", field("what"))),
         "handled" => ("handled", Color::Dim, format!("by {}", field("by"))),
+        "ship" => {
+            let words = match field("what") {
+                "committed" => "committed its changes",
+                "opened" => "opened a pull request",
+                "sent" => "sent what GitHub said to the agent",
+                _ => "the pull request changed on GitHub",
+            };
+            ("ship", Color::Dim, words.to_owned())
+        }
         "schedule_removed" => ("removed", Color::Amber, format!("by {}", field("by"))),
         "dispatched" => {
             let first = field("prompt").trim().lines().next().unwrap_or("");
@@ -495,7 +505,7 @@ pub(crate) fn call_text(data: &Value) -> String {
 }
 
 /// `path` relative to the worker's `cwd`, or as it is when it is not inside.
-fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
+pub(crate) fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
     let Some(cwd) = cwd else {
         return path;
     };

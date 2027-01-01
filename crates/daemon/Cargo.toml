@@ -16,10 +16,13 @@ fleetos-workers.workspace = true
 fleetos-rex-api.workspace = true
 fleetos-mesh.workspace = true
 hmac = "0.13"
+aes-gcm = "0.10"
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
 # AgentOS's configuration, read as AgentOS reads it.
 json5 = "0.4.1"
 notify = "8"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # Scripts (DESIGN.md 16.34): QuickJS, as GateOS, with promises a tokio task resolves.
 rquickjs = { version = "0.15.0", features = ["futures"] }
 rustix = { version = "1", features = ["time", "thread"] }

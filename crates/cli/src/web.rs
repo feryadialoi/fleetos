@@ -52,7 +52,8 @@ const FEED_KEPT: usize = 500;
 const FEED_WAIT_S: u64 = 30;
 
 /// The daemon methods the page may call by name, besides reading.
-const CALLS: [&str; 8] = ["approve", "cancel", "handle", "kill", "plan", "schedule", "settings", "unpair"];
+const CALLS: &[&str] =
+    &["alerts", "approve", "cancel", "handle", "kill", "model", "pages", "plan", "resume", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -67,8 +68,37 @@ const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
+const TERMINAL_JS: &str = include_str!("../web/terminal.js");
+/// More files of the page, each served under its own name.
+const PAGE: [(&str, &str); 22] = [
+    ("args.js", include_str!("../web/args.js")),
+    ("alerts.js", include_str!("../web/alerts.js")),
+    ("alerts.css", include_str!("../web/alerts.css")),
+    ("browser.js", include_str!("../web/browser.js")),
+    ("browser.css", include_str!("../web/browser.css")),
+    ("files.js", include_str!("../web/files.js")),
+    ("files.css", include_str!("../web/files.css")),
+    ("pages.js", include_str!("../web/pages.js")),
+    ("pages.css", include_str!("../web/pages.css")),
+    ("rewind.js", include_str!("../web/rewind.js")),
+    ("rewind.css", include_str!("../web/rewind.css")),
+    ("search.js", include_str!("../web/search.js")),
+    ("search.css", include_str!("../web/search.css")),
+    ("ship.js", include_str!("../web/ship.js")),
+    ("ship.css", include_str!("../web/ship.css")),
+    ("tools.js", include_str!("../web/tools.js")),
+    ("talk.js", include_str!("../web/talk.js")),
+    ("notes.js", include_str!("../web/notes.js")),
+    ("computers.js", include_str!("../web/computers.js")),
+    ("graph.js", include_str!("../web/graph.js")),
+    ("nav.js", include_str!("../web/nav.js")),
+    ("work.css", include_str!("../web/work.css")),
+];
+/// What a browser asks for without signing in, so that it can install the page and run its alerts.
+const SW_JS: &str = include_str!("../web/sw.js");
+const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 /// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
-const LOGOS: [(&str, &[u8]); 12] = [
+const LOGOS: [(&str, &[u8]); 15] = [
     ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
     ("agy.png", include_bytes!("../web/logo/agy.png")),
     ("claude.svg", include_bytes!("../web/logo/claude.svg")),
@@ -76,6 +106,9 @@ const LOGOS: [(&str, &[u8]); 12] = [
     ("copilot.svg", include_bytes!("../web/logo/copilot.svg")),
     ("cursor.svg", include_bytes!("../web/logo/cursor.svg")),
     ("fleetos.svg", include_bytes!("../web/logo/fleetos.svg")),
+    ("fleetos-192.png", include_bytes!("../web/logo/fleetos-192.png")),
+    ("fleetos-512.png", include_bytes!("../web/logo/fleetos-512.png")),
+    ("fleetos-maskable.png", include_bytes!("../web/logo/fleetos-maskable.png")),
     ("gemini.svg", include_bytes!("../web/logo/gemini.svg")),
     ("kimi.svg", include_bytes!("../web/logo/kimi.svg")),
     ("opencode.svg", include_bytes!("../web/logo/opencode.svg")),
@@ -114,7 +147,14 @@ struct Web {
     changed: broadcast::Sender<Value>,
 }
 
+mod alerts;
+mod browser;
 mod door;
+mod ship;
+mod pages;
+mod files;
+mod search;
+mod rewind;
 
 #[derive(Default)]
 struct Live {
@@ -371,8 +411,13 @@ impl Web {
         let before = got.len();
         got.retain(|e| e["kind"] != json!("agents_changed"));
         let agents = (got.len() < before).then(|| label.unwrap_or(""));
+        // A page came (specs/pages.md): an open list or page reads again.
+        let pages = got.iter().any(|e| e["kind"] == json!("page"));
         // The tasks these events are of: an open work view of one reads it again.
         let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(Value::is_string).collect();
+        // The agents whose conversation went on.
+        let mut talks: Vec<Value> = got.iter().map(|e| e["worker"].clone()).filter(Value::is_string).collect();
+        talks.dedup();
         let mut shown = Vec::new();
         if let Ok(mut live) = self.live.lock() {
             for e in got {
@@ -387,7 +432,7 @@ impl Web {
             }
         }
         // No page open is no error.
-        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "agents": agents }));
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "talks": talks, "agents": agents, "pages": pages }));
     }
 
     /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
@@ -475,13 +520,20 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
+        "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
+        "sw.js" => asset("text/javascript; charset=utf-8", SW_JS),
+        "manifest.webmanifest" => asset("application/manifest+json", MANIFEST),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
         "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
         "xterm.js" => asset("text/javascript; charset=utf-8", XTERM_JS),
         "xterm.css" => asset("text/css; charset=utf-8", XTERM_CSS),
         "addon-fit.js" => asset("text/javascript; charset=utf-8", FIT_JS),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => match PAGE.iter().find(|(name, _)| *name == path) {
+            Some((_, text)) if path.ends_with(".css") => asset("text/css; charset=utf-8", *text),
+            Some((_, text)) => asset("text/javascript; charset=utf-8", *text),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
     }
 }
 
@@ -545,6 +597,9 @@ async fn changes(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQue
 struct TellRequest {
     agent: String,
     text: String,
+    /// Files put there with `/api/file` (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// Say something to an agent (R-011): into the task it runs, as its next task when it has none,
@@ -553,7 +608,7 @@ async fn tell(State(web): Shared, headers: HeaderMap, Json(r): Json<TellRequest>
     if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    match web.tell(r.agent.trim(), r.text.trim()).await {
+    match web.tell(r.agent.trim(), r.text.trim(), &r.files).await {
         Ok(message) => Json(json!({ "message": message })).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
@@ -583,6 +638,12 @@ struct StartRequest {
     /// Split it into steps first, and start nothing.
     #[serde(default)]
     plan: bool,
+    /// Files put there with `/api/file`, for work that starts now.
+    #[serde(default)]
+    files: Vec<String>,
+    /// Options of the agent's own program (specs/agent-args.md).
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 /// What GitHub sends (specs/triggers.md R-008). No session: its signature says whose it is, and
@@ -701,7 +762,8 @@ impl Web {
         Ok(repo.to_owned())
     }
 
-    async fn tell(&self, agent: &str, said: &str) -> Result<String, String> {
+    async fn tell(&self, agent: &str, said: &str, files: &[String]) -> Result<String, String> {
+        let said = if said.is_empty() && !files.is_empty() { "See the attached files." } else { said };
         if said.is_empty() {
             return Err("say something first".into());
         }
@@ -711,7 +773,7 @@ impl Web {
         };
         let read = crate::board::read(&self.client, self.zone).await?;
         let Some(worker) = read.fleet.workers.iter().find(|w| w["name"] == json!(agent)) else {
-            call("send", json!({ "as": "human", "to": name, "kind": "tell", "text": said })).await?;
+            call("send", json!({ "as": "human", "to": name, "kind": "tell", "text": said, "files": files })).await?;
             return Ok(format!("Sent to {agent}. It reads it at its next step."));
         };
         // Its task on a paired host is reached there.
@@ -723,10 +785,25 @@ impl Web {
         if let Some(task) = worker["current_task"].as_str()
             && matches!(worker["state"].as_str(), Some("busy" | "awaiting_approval"))
         {
-            call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said })).await?;
+            // It waits for an answer, and this is one: no, with what to do instead.
+            let open = match host {
+                None => call("approvals", json!({})).await?,
+                Some(_) => Value::Null,
+            };
+            let asked: Vec<&Value> =
+                open.as_array().into_iter().flatten().filter(|r| r["worker"] == json!(name)).collect();
+            for (i, r) in asked.iter().enumerate() {
+                let note = (i == 0).then_some(said);
+                let with: &[String] = if i == 0 { files } else { &[] };
+                call("approve", json!({ "as": "human", "request_id": r["request_id"], "allow": false, "note": note, "files": with })).await?;
+            }
+            if !asked.is_empty() {
+                return Ok(format!("{agent} was told to do this instead"));
+            }
+            call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said, "files": files })).await?;
             return Ok(format!("{agent} was told"));
         }
-        call("dispatch", json!({ "as": "human", "worker": name, "prompt": said })).await?;
+        call("dispatch", json!({ "as": "human", "worker": name, "prompt": said, "files": files })).await?;
         // Told what to change: the work that waited to be looked at was looked at.
         for t in read.fleet.tasks.iter().filter(|t| {
             t["worker"] == json!(agent) && matches!(t["state"].as_str(), Some("done" | "failed" | "cancelled"))
@@ -747,11 +824,20 @@ impl Web {
         if on.is_empty() && !std::path::Path::new(&r.cwd).is_dir() {
             return Err(format!("{} is not a folder on this computer", r.cwd));
         }
+        // A plan and a schedule start their workers later, with config.toml's options only.
+        if !r.args.is_empty() && (r.plan || r.when.is_some() || r.on.is_some()) {
+            return Err("Options for the agent's own program work only for work that starts now. \
+                        Clear that field, or start it now."
+                .into());
+        }
         let name = name_of(goal);
         let client = &client;
         let call = |method: &'static str, params: Value| async move {
             client.call(method, params).await.map_err(|e| e.to_string())
         };
+        if !r.files.is_empty() && (r.plan || r.when.is_some() || r.on.is_some()) {
+            return Err("Files go only with work that starts now. Take them out, or start it now.".into());
+        }
         if r.plan {
             let p = call("plan", json!({ "as": "human", "op": "add", "goal": goal, "kind": r.kind, "tier": r.tier,
                 "model": r.model, "effort": r.effort, "cwd": r.cwd })).await?;
@@ -775,10 +861,10 @@ impl Web {
             live.as_array().into_iter().flatten().filter_map(|w| w["name"].as_str()).collect();
         let name = free(&name, |n| names.contains(&format!("{}.{n}", r.kind).as_str()));
         let w = call("spawn", json!({ "as": "human", "kind": r.kind, "tier": r.tier, "name": name,
-            "model": r.model, "effort": r.effort, "cwd": r.cwd }))
+            "model": r.model, "effort": r.effort, "cwd": r.cwd, "args": (!r.args.is_empty()).then_some(&r.args) }))
         .await?;
         let worker = w["name"].as_str().ok_or("fleetosd named no worker")?.to_owned();
-        if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal })).await {
+        if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal, "files": r.files })).await {
             // A worker nobody gave work would stay up for nothing.
             let _ = call("kill", json!({ "as": "human", "worker": worker })).await;
             return Err(e);
@@ -825,6 +911,10 @@ fn plainly(why: String) -> String {
         "You have as many agents open as one may have. Close one that waits for work, or allow more on the page Computers.".into()
     } else if why.contains("machine_limit") {
         "That computer has as many agents open as it may. Close one that waits for work, or allow more on the page Computers.".into()
+    } else if why.contains("no open approval") {
+        "That was answered already.".into()
+    } else if why.starts_with("cannot reach fleetosd") {
+        "FleetOS is starting again, or it was stopped. This page goes on by itself when it is back.".into()
     } else {
         why
     }
@@ -907,6 +997,36 @@ async fn task(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQuery>
             Json(crate::work::Work::from(&row, &events, web.zone_of(&headers)).json()).into_response()
         }
         Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TalkQuery {
+    agent: String,
+    /// What was before this event.
+    #[serde(default)]
+    before: Option<i64>,
+    /// What is new or changed from this event on.
+    #[serde(default)]
+    from: Option<i64>,
+    /// Its folder, to name files from there.
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The conversation with one agent (specs/conversation.md).
+async fn talk(State(web): Shared, headers: HeaderMap, Query(q): Query<TalkQuery>) -> Response {
+    if let Err(code) = web.check(&headers, None, true).await {
+        return code.into_response();
+    }
+    let (client, worker, _) = web.at(&q.agent).await;
+    let params = json!({ "as": "human", "worker": worker, "before": q.before, "from": q.from });
+    match client.call("talk", params).await {
+        Ok(v) => {
+            let events = v["events"].as_array().map(Vec::as_slice).unwrap_or_default();
+            Json(crate::talk::talk(events, v["more"] == json!(true), q.cwd.as_deref())).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -1051,14 +1171,15 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
         }
     }
     let mut client = web.client.clone();
-    // The settings of a joined computer are its own daemon's.
-    if r.method == "settings" && let Some(host) = params.remove("host") {
+    // These name the computer: its settings are its own daemon's, and a session is where it was.
+    let of_computer = matches!(r.method.as_str(), "settings" | "resume");
+    if of_computer && let Some(host) = params.remove("host") {
         client = match web.on(host.as_str()).await {
             Ok((there, _)) => there,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
     }
-    let about = if r.method == "settings" { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
+    let about = if of_computer || r.method == "alerts" { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
     if let Some(key) = about {
         let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
         if joined.is_some() {
@@ -1104,6 +1225,39 @@ async fn attach_ws(
     })
 }
 
+/// What a terminal shows, sent as one message. An agent draws its screen in one go, but the
+/// system hands it over in pieces (1 KiB on macOS), the first of which clears the screen: sent
+/// one by one, the browser would show the cleared screen in between.
+#[derive(Default)]
+struct Gathered {
+    data: Vec<u8>,
+    /// When its first and its last piece came.
+    came: Option<(tokio::time::Instant, tokio::time::Instant)>,
+}
+
+/// The pieces of one drawing come closer together than this, and no drawing waits longer than `AT_MOST`.
+const QUIET: Duration = Duration::from_millis(6);
+const AT_MOST: Duration = Duration::from_millis(30);
+
+impl Gathered {
+    fn add(&mut self, data: &[u8], now: tokio::time::Instant) {
+        self.came = Some((self.came.map_or(now, |(first, _)| first), now));
+        self.data.extend_from_slice(data);
+    }
+
+    /// When it is to be sent; nothing when there is nothing.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.came.map(|(first, last)| (last + QUIET).min(first + AT_MOST))
+    }
+
+    fn take(&mut self) -> Message {
+        self.came = None;
+        let mut msg = vec![0u8];
+        msg.append(&mut self.data);
+        Message::Binary(msg.into())
+    }
+}
+
 /// `host` is the joined computer the worker is on, when it is on one.
 async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<String>, rows: u16, cols: u16) {
     let refuse = |msg: String| Message::Text(json!({ "error": msg }).to_string().into());
@@ -1139,10 +1293,20 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
     }
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending = Vec::new();
+    let mut shown = Gathered::default();
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(shown.due().unwrap_or_else(tokio::time::Instant::now)), if shown.due().is_some() => {
+                if ws.send(shown.take()).await.is_err() {
+                    return;
+                }
+            }
             got = read.read(&mut buf) => match got {
                 Ok(0) | Err(_) => {
+                    // The last thing it showed comes before the end.
+                    if shown.due().is_some() && ws.send(shown.take()).await.is_err() {
+                        return;
+                    }
                     // A fleetosd that stopped is not the agent's end: the page says so.
                     if UnixStream::connect(paths.socket()).await.is_err() {
                         return;
@@ -1153,6 +1317,13 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
                     for (kind, data) in attach::take_frames(&mut pending) {
+                        if kind == 0 {
+                            shown.add(&data, tokio::time::Instant::now());
+                            continue;
+                        }
+                        if shown.due().is_some() && ws.send(shown.take()).await.is_err() {
+                            return;
+                        }
                         // Why it closes (crates/daemon/src/server/terminal.rs).
                         if kind == 2 {
                             let _ = ws.send(refuse(String::from_utf8_lossy(&data).into_owned())).await;
@@ -1332,7 +1503,11 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     kinds.extend(events::SESSIONS);
     kinds.push("session_changed");
     kinds.push("held_changed");
+    kinds.push("page");
     kinds.push("agents_changed");
+    // What a conversation has and the feed does not.
+    kinds.extend(["tool_end", "went_back", "mail_delivered", "approval_blocked", "model_changed", "page"].iter().filter(|k| !kinds.contains(k)).copied().collect::<Vec<_>>());
+    kinds.push("alerts_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,
@@ -1354,6 +1529,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
         .unwrap_or(Value::Null);
     web.heard(first["events"].as_array().cloned().unwrap_or_default(), None);
     follow(web.clone(), None, first["cursor"].as_i64());
+    alerts::start(web.clone());
     let hosts = web.client.call("hosts", json!({})).await.unwrap_or(Value::Null);
     for h in crate::board::joined(&hosts).filter(|h| h["connected"] == json!(true)) {
         web.follow_joined(h["label"].as_str().unwrap_or(""));
@@ -1362,8 +1538,8 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
 }
 
 fn router(web: Arc<Web>) -> Router {
-    Router::new()
-        .route("/", get(index))
+    let page = PAGE.iter().fold(Router::new(), |r, (name, _)| r.route(&format!("/{name}"), get(move |s, h| static_file(s, h, name))));
+    page.route("/", get(index))
         .route("/app.js", get(|s, h| static_file(s, h, "app.js")))
         .route("/views.js", get(|s, h| static_file(s, h, "views.js")))
         .route("/lists.js", get(|s, h| static_file(s, h, "lists.js")))
@@ -1372,6 +1548,9 @@ fn router(web: Arc<Web>) -> Router {
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
+        .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
+        .route("/sw.js", get(|s, h| static_file(s, h, "sw.js")))
+        .route("/manifest.webmanifest", get(|s, h| static_file(s, h, "manifest.webmanifest")))
         .route("/logo/{name}", get(logo))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
@@ -1399,11 +1578,18 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/stream", get(stream))
         .route("/api/stats", get(stats))
         .route("/api/task", get(task))
+        .route("/api/talk", get(talk))
         .route("/api/script", get(script))
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))
+        .merge(browser::routes())
         .merge(door::routes())
+        .merge(ship::routes())
+        .merge(pages::routes())
+        .merge(files::routes())
+        .merge(search::routes())
+        .merge(rewind::routes())
         .with_state(web)
 }
 
@@ -1411,10 +1597,30 @@ fn router(web: Arc<Web>) -> Router {
 mod tests {
     use super::*;
 
+    // spec: conversation.AC-014
+    #[test]
+    fn a_drawing_that_comes_in_pieces_is_shown_whole() {
+        let (mut g, start, ms) = (Gathered::default(), tokio::time::Instant::now(), Duration::from_millis);
+        assert_eq!(g.due(), None);
+        for (at, piece) in [b"\x1b[2J".as_slice(), b"one", b"two"].into_iter().enumerate() {
+            g.add(piece, start + ms(2 * at as u64));
+        }
+        assert_eq!(g.due(), Some(start + ms(4) + QUIET));
+        assert_eq!(g.take(), Message::Binary(b"\0\x1b[2Jonetwo".to_vec().into()));
+        assert_eq!(g.due(), None, "sent once");
+        // An agent that never stops writing is shown all the same.
+        for at in 0..20 {
+            g.add(b"x", start + ms(3 * at));
+        }
+        assert_eq!(g.due(), Some(start + AT_MOST));
+    }
+
     #[test]
     fn a_full_fleet_says_what_to_do() {
         let said = plainly("supervisor_limit: human has 6 live workers, and max_workers_per_supervisor is 6".into());
         assert!(said.contains("Close one") && !said.contains('_'), "{said}");
+        assert_eq!(plainly("no open approval 01a2".into()), "That was answered already.");
+        assert!(!plainly("cannot reach fleetosd at /h/fleetosd.sock: gone".into()).contains(".sock"));
         assert_eq!(plainly("no folder".into()), "no folder");
     }
 

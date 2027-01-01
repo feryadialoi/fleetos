@@ -13,12 +13,19 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
-use super::Daemon;
+use super::{Daemon, RpcResult, store_err, to_value};
+
+/// How long a session that ended is offered to go on here, and how many are read and offered.
+const ENDED_FOR: time::Duration = time::Duration::days(3);
+const ENDED_READ: u32 = 40;
+const ENDED_SHOWN: usize = 12;
 
 /// What is known of one session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct About {
     pub title: Option<String>,
+    /// The agent's own id of the session it has open.
+    pub session: Option<String>,
     /// `None` until something told it.
     pub working: Option<bool>,
     /// When the turn started, or the last one ended.
@@ -32,6 +39,18 @@ fn folder() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
         .map(|c| c.join("sessions"))
+}
+
+/// Whether a Claude Code that runs now has the session `id` open, started with FleetOS or not.
+pub(super) fn claude_has_open(id: &str) -> bool {
+    let files = folder().and_then(|d| std::fs::read_dir(d).ok());
+    files.into_iter().flatten().flatten().any(|f| {
+        let path = f.path();
+        let Some(pid) = pid_of(&path) else { return false };
+        let says = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        // A file may stay behind: its process, which has a group, says that it runs.
+        says.is_some_and(|v| v["sessionId"] == json!(id)) && crate::lineage::chain_of(pid).is_some_and(|(_, group)| group.is_some())
+    })
 }
 
 /// The process a file of that folder is about. The folder has other files too, which are private.
@@ -56,7 +75,7 @@ fn about(v: &Value) -> About {
         Some(true) => at("promptedAt").or_else(|| at("statusUpdatedAt")),
         _ => at("promptedAt").and_then(|p| Some(p.max(at("statusUpdatedAt")?))),
     };
-    About { title, working, since }
+    About { title, session: v["sessionId"].as_str().map(str::to_owned), working, since }
 }
 
 impl Daemon {
@@ -106,9 +125,31 @@ impl Daemon {
 
     /// Keep what a session told, and say so when it is new.
     pub(super) fn session_told(self: &Arc<Self>, name: &str, got: About) {
+        // One that was only opened has nothing to go on with.
+        let (title, id, used) = (got.title.clone(), got.session.clone(), got.since.is_some());
         if self.nudges.told(name, got) {
+            if let Some(id) = id.as_deref().filter(|_| used && !self.is_worker(name))
+                && let Err(e) = self.store().own_session_used(name, id, title.as_deref(), OffsetDateTime::now_utc())
+            {
+                eprintln!("fleetosd: could not remember the session of {name}: {e}");
+            }
             self.event(None, name, "session_changed", json!({}));
         }
+    }
+
+    /// The sessions of the person's own terminals that ended lately and can go on here
+    /// (specs/conversation.md R-006), the latest first.
+    pub(super) fn ended_sessions(&self, caller: &str) -> RpcResult {
+        super::owner::human_only(caller)?;
+        let since = OffsetDateTime::now_utc() - ENDED_FOR;
+        let all = self.store().own_sessions(since, ENDED_READ).map_err(store_err)?;
+        let mut out = Vec::new();
+        for s in all {
+            if out.len() < ENDED_SHOWN && Path::new(&s.cwd).is_dir() && self.open_with(&s.session)?.is_none() {
+                out.push(s);
+            }
+        }
+        to_value(out)
     }
 }
 
@@ -122,12 +163,12 @@ mod tests {
         let mut v = json!({ "pid": 1, "name": "Alibaba migration", "nameSource": "auto", "status": "busy",
             "statusUpdatedAt": 2_000, "promptedAt": 1_000 });
         let at = |s| OffsetDateTime::from_unix_timestamp(s).ok();
-        assert_eq!(about(&v), About { title: Some("Alibaba migration".into()), working: Some(true), since: at(1) });
+        assert_eq!(about(&v), About { title: Some("Alibaba migration".into()), session: None, working: Some(true), since: at(1) });
         v["status"] = json!("idle");
         assert_eq!((about(&v).working, about(&v).since), (Some(false), at(2)));
         // Only opened, nothing asked: no title of its own and never used.
         let v = json!({ "name": "fleetos-aa", "nameSource": "derived", "status": "idle", "statusUpdatedAt": 2_000 });
-        assert_eq!(about(&v), About { title: None, working: Some(false), since: None });
+        assert_eq!(about(&v), About { title: None, session: None, working: Some(false), since: None });
     }
 
     #[test]

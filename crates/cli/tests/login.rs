@@ -14,6 +14,7 @@ use fleetos_daemon::client::Presence;
 use fleetos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
+use common::push_stub::{Device, PushStub};
 use common::{DaemonGuard, write_script};
 use google_stub::{CLIENT_ID, CLIENT_SECRET, Flaw, GoogleStub, Person};
 
@@ -147,6 +148,8 @@ impl World {
     fn command(home: &Path) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fleetos"));
         c.env("FLEETOS_HOME", home)
+            // Only tests say so: the push service of the alert tests is on this computer.
+            .env("FLEETOS_TEST_PUSH_ALLOW_LOCAL", "1")
             .env_remove("FLEETOS_ENDPOINT")
             .env_remove("FLEETOS_WORKER")
             .stderr(Stdio::null());
@@ -492,6 +495,46 @@ fn a_joined_computer_is_seen_and_answered_from_the_page_until_it_is_removed() {
     }
 }
 
+// spec: alerts.AC-002
+#[test]
+fn an_approval_on_a_joined_computer_is_alerted_once_to_each_device_of_the_server() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", ASKS, "[workers]\nterminal = []\n");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let label = w.call(&server, "hosts", json!({})).expect("hosts")["hosts"][0]["label"].as_str().expect("a label").to_owned();
+
+    // Two devices sign up on the server's page; what is there is not new to them.
+    let stub = PushStub::start();
+    let (phone, mac) = (Device::new(3), Device::new(5));
+    for (name, path, d) in [("Phone", "/phone", &phone), ("Mac", "/mac", &mac)] {
+        let add = json!({ "op": "add", "name": name, "endpoint": stub.endpoint(path), "p256dh": d.p256dh(), "auth": d.auth() });
+        let got = w.post("/api/call", &session, json!({ "method": "alerts", "params": add }));
+        assert_eq!(got.status, 200, "{}", got.body);
+    }
+    w.call(&server, "alerts", json!({ "as": "human", "op": "notify", "entries": [], "present": [] })).expect("notify");
+
+    // Work given on the laptop asks to run a command: one alert each, in words, not the command.
+    let human = |method: &str, more: Value| {
+        let mut p = more;
+        p["as"] = json!("human");
+        w.call(&laptop, method, p)
+    };
+    human("spawn", json!({ "kind": "claude", "tier": "standard", "name": "site", "cwd": laptop.home })).expect("spawn");
+    human("dispatch", json!({ "worker": "claude.site", "prompt": "Ship it" })).expect("dispatch");
+    let (on_phone, on_mac) = (stub.wait("/phone", 1, Duration::from_secs(20)), stub.wait("/mac", 1, Duration::from_secs(20)));
+    assert_eq!((on_phone.len(), on_mac.len()), (1, 1));
+    let said = phone.read(&on_phone[0]);
+    assert_eq!((&said["title"], &said["at"]), (&json!("Wants your OK"), &json!(format!("claude.site@{label}"))), "{said}");
+    assert!(!said.to_string().contains("make deploy"), "{said}");
+    assert_eq!(mac.read(&on_mac[0])["body"], said["body"]);
+    // No second one for the same request.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!((stub.hits("/phone").len(), stub.hits("/mac").len()), (1, 1));
+}
+
 // spec: console-access.AC-012
 // spec: console-access.AC-013
 #[test]
@@ -656,4 +699,62 @@ fn a_session_held_on_a_joined_computer_is_joined_from_the_page() {
         let b = w.get("/api/board", &session).json();
         b["agents"].as_array().is_some_and(|l| l.iter().all(|a| a["held"].is_null()))
     });
+}
+
+// spec: message-files.AC-003
+#[test]
+fn a_file_for_an_agent_on_a_joined_computer_is_kept_there() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", ASKS, "[workers]\nterminal = []\n");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let label = w.call(&server, "hosts", json!({})).expect("hosts")["hosts"][0]["label"].as_str().expect("a label").to_owned();
+    let spawn = json!({ "as": "human", "kind": "claude", "tier": "standard", "name": "site", "cwd": laptop.home });
+    w.call(&laptop, "spawn", spawn).expect("spawn");
+    let bytes = vec![3u8; 1_200_000];
+    let req = w.http.post(format!("{}/api/file?agent=claude.site@{label}&name=trace.log", w.url));
+    let got = w.send(req.header("cookie", &session).header("x-fleetos-ui", "page").body(bytes.clone()));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let id = got.json()["id"].as_str().expect("an id").to_owned();
+    wait_for("the agent on the board", || {
+        w.get("/api/board", &session).json()["agents"].as_array().is_some_and(|a| !a.is_empty())
+    });
+    let told = w.post("/api/tell", &session, json!({ "agent": format!("claude.site@{label}"), "text": "Read this", "files": [id] }));
+    assert_eq!(told.status, 200, "{}", told.body);
+    let there = laptop.home.join("files").join(&id).join("trace.log");
+    assert_eq!(std::fs::read(&there).expect("kept on that computer"), bytes);
+    assert!(!server.home.join("files").exists(), "nothing of it stayed on the server");
+    let tasks = w.call(&laptop, "tasks", json!({})).expect("tasks");
+    assert!(tasks[0]["prompt"].as_str().is_some_and(|p| p.contains(&there.display().to_string())), "{tasks}");
+}
+
+// spec: search.AC-003
+#[test]
+fn a_search_has_what_a_connected_computer_found_and_names_one_that_is_away() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", ASKS, "[workers]\nterminal = []\n");
+    let desktop = w.computer("desktop", ASKS, "[workers]\nterminal = []\n");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let hosts = || w.call(&server, "hosts", json!({})).expect("hosts")["hosts"].clone();
+    let first = hosts()[0]["label"].as_str().expect("a label").to_owned();
+    join(&w, &desktop, &session);
+    let second = hosts().as_array().into_iter().flatten().filter_map(|h| h["label"].as_str()).find(|l| *l != first).expect("another").to_owned();
+    for c in [&laptop, &desktop] {
+        let spawn = json!({ "as": "human", "kind": "claude", "tier": "standard", "name": "site", "cwd": c.home });
+        w.call(c, "spawn", spawn).expect("spawn");
+        w.call(c, "dispatch", json!({ "as": "human", "worker": "claude.site", "prompt": "Paint the lighthouse" })).expect("dispatch");
+    }
+    let search = || w.get("/api/search?q=lightho", &session).json();
+    wait_for("both computers", || search()["found"].as_array().is_some_and(|f| f.len() == 2));
+    common::stop_daemon(&desktop.home);
+    wait_for("the computer that is away being named", || search()["missing"] == json!([second]));
+    let got = search();
+    assert_eq!(got["found"].as_array().map(Vec::len), Some(1), "{got}");
+    assert_eq!((&got["found"][0]["host"], &got["found"][0]["title"]), (&json!(first), &json!("Paint the lighthouse")), "{got}");
+    assert_eq!(w.get("/api/search?q=", &session).status, 400);
 }

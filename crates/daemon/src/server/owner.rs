@@ -24,16 +24,16 @@ pub(super) const COMPUTER: &str = "computer";
 
 /// What the owner may call on a joined computer: what the console calls. Pairing, login and
 /// standalone are not among them: who controls a computer is decided on that computer.
-const CALLS: [&str; 32] = [
-    "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "handle", "handled", "held",
-    "kill", "limits", "github_connect", "models", "peers", "plan", "result", "schedule", "screen", "script_run", "scripts", "settings",
-    "send", "spawn", "stats", "status", "steer", "tasks", "trigger", "usage", "watch",
+const CALLS: &[&str] = &[
+    "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "files", "handle", "handled", "held",
+    "kill", "limits", "github_connect", "model", "models", "peers", "plan", "result", "resume", "rewind", "schedule", "screen", "script_run", "scripts",
+    "search", "settings", "send", "sessions", "ship", "spawn", crate::agent_args::SPAWN, "stats", "status", "steer", "talk", "tasks", "trigger", "usage", "watch",
 ];
 
 /// How long a browser stays signed in.
 const SESSION: time::Duration = time::Duration::days(30);
 
-fn human_only(caller: &str) -> Result<(), RpcError> {
+pub(super) fn human_only(caller: &str) -> Result<(), RpcError> {
     if caller == HUMAN {
         return Ok(());
     }
@@ -114,9 +114,9 @@ pub(super) async fn relay(
 }
 
 impl Daemon {
-    /// Which computer this is, and its time zone: its schedules run in it.
+    /// This computer's time zone, which its schedules run in, and the version of its FleetOS.
     pub(super) fn computer(&self) -> RpcResult {
-        Ok(json!({ "zone": (self.clock)().offset().whole_minutes() }))
+        Ok(json!({ "zone": (self.clock)().offset().whole_minutes(), "version": crate::VERSION.get() }))
     }
 
     /// Connect anew to the host this computer joined: its page reads this computer again then.
@@ -153,12 +153,16 @@ impl Daemon {
     /// Open the terminal of a worker on the joined computer `params.host`. Who may was checked
     /// with the caller's process (identity.rs): the person only.
     pub(super) async fn remote_terminal(&self, params: &Value) -> Result<Open, RpcError> {
-        let label = params["host"].as_str().unwrap_or("");
+        let req = json!({ "op": "terminal", "worker": params["worker"], "rows": params["rows"], "cols": params["cols"], "from": params["from"] });
+        self.open_on(params["host"].as_str().unwrap_or(""), &req).await
+    }
+
+    /// Open a stream to the joined computer `label` with `req`, which names what to carry.
+    pub(super) async fn open_on(&self, label: &str, req: &Value) -> Result<Open, RpcError> {
         self.is_joined(label)?;
         let lost = |why: String| RpcError::app("host_unreachable", why);
         let conn = self.mesh.connection(label).ok_or_else(|| lost(format!("{label} is not connected")))?;
-        let req = json!({ "op": "terminal", "worker": params["worker"], "rows": params["rows"], "cols": params["cols"], "from": params["from"] });
-        let (answer, stream) = tokio::time::timeout(OPEN_WITHIN, fleetos_mesh::open(&conn, &req))
+        let (answer, stream) = tokio::time::timeout(OPEN_WITHIN, fleetos_mesh::open(&conn, req))
             .await
             .map_err(|_| lost(format!("{label} did not answer")))?
             .map_err(|e| lost(e.to_string()))?;
@@ -173,6 +177,10 @@ impl Daemon {
 
     /// The owner signed in at `from` opens a worker's terminal here.
     pub(super) async fn on_terminal(self: &Arc<Self>, from: &str, conn: &Connection, req: Value, stream: Open) {
+        // The browser of an agent has its own frames (browser.rs).
+        if req["op"] == json!("browser") {
+            return self.on_browser(from, conn, req, stream).await;
+        }
         let Open { mut send, recv } = stream;
         // Only these: the pane and server of a Rex are this computer's own to name.
         let wanted = json!({ "worker": req["worker"], "rows": req["rows"], "cols": req["cols"], "from": req["from"] });
@@ -196,7 +204,7 @@ impl Daemon {
 
     /// Whether the owner signed in at `from` acts here now. Checked on every call, as for a host
     /// paired with `--control`.
-    fn owner_may(&self, from: &str, conn: &Connection) -> Result<(), RpcError> {
+    pub(super) fn owner_may(&self, from: &str, conn: &Connection) -> Result<(), RpcError> {
         let refuse = |why: String| {
             Err(RpcError::app("control_not_allowed", format!("control_not_allowed: {why}")))
         };
