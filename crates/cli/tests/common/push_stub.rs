@@ -25,6 +25,7 @@ pub struct PushStub {
     pub addr: String,
     hits: Arc<Mutex<Vec<Hit>>>,
     codes: Arc<Mutex<HashMap<String, u16>>>,
+    slow: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl PushStub {
@@ -33,14 +34,15 @@ impl PushStub {
         let addr = listener.local_addr().expect("addr").to_string();
         let hits = Arc::new(Mutex::new(Vec::new()));
         let codes: Arc<Mutex<HashMap<String, u16>>> = Arc::new(Mutex::new(HashMap::new()));
-        let (h, c) = (hits.clone(), codes.clone());
+        let slow: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (h, c, w) = (hits.clone(), codes.clone(), slow.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (h, c) = (h.clone(), c.clone());
-                std::thread::spawn(move || serve(stream, &h, &c));
+                let (h, c, w) = (h.clone(), c.clone(), w.clone());
+                std::thread::spawn(move || serve(stream, &h, &c, &w));
             }
         });
-        PushStub { addr, hits, codes }
+        PushStub { addr, hits, codes, slow }
     }
 
     /// The address of a device that this service pushes to: `path` says which.
@@ -51,6 +53,11 @@ impl PushStub {
     /// What the service answers at `path` from now on; 201 until then.
     pub fn answer(&self, path: &str, code: u16) {
         self.codes.lock().expect("codes").insert(path.to_owned(), code);
+    }
+
+    /// Make the service wait `ms` before it answers at `path`.
+    pub fn slow(&self, path: &str, ms: u64) {
+        self.slow.lock().expect("slow").insert(path.to_owned(), ms);
     }
 
     pub fn hits(&self, path: &str) -> Vec<Hit> {
@@ -70,7 +77,7 @@ impl PushStub {
     }
 }
 
-fn serve(mut s: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, codes: &Mutex<HashMap<String, u16>>) {
+fn serve(mut s: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, codes: &Mutex<HashMap<String, u16>>, slow: &Mutex<HashMap<String, u64>>) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let (head_end, len) = loop {
@@ -102,8 +109,10 @@ fn serve(mut s: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, codes: &Mutex<HashM
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
         .collect();
+    let wait = slow.lock().expect("slow").get(&path).copied().unwrap_or(0);
     let code = codes.lock().expect("codes").get(&path).copied().unwrap_or(201);
     hits.lock().expect("hits").push(Hit { path, headers, body: raw[head_end..head_end + len].to_vec(), at: Instant::now() });
+    std::thread::sleep(Duration::from_millis(wait));
     let _ = write!(s, "HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
 }
 

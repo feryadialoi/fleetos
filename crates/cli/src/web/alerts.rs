@@ -21,6 +21,10 @@ fn lead_first_ms() -> i64 {
     std::env::var("FLEETOS_TEST_LEAD_FIRST_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(LEAD_FIRST_MS)
 }
 
+/// When fleetosd does not answer, the next look. Nothing says that it is back: the feed of
+/// events waits for an event first, so there is no sooner word than asking.
+const RETRY: Duration = Duration::from_secs(3);
+
 /// Events that come together are one look at the board: at most one a second.
 const TOGETHER: Duration = Duration::from_secs(1);
 
@@ -56,15 +60,20 @@ pub(super) fn start(web: Arc<Web>) {
     });
 }
 
-/// Read the board and tell fleetosd what it holds. The moment the next held back request is
-/// due, when there is one.
+/// Read the board and tell fleetosd what it holds. The moment of the next look: that of the next
+/// held back request, or soon when fleetosd could not be asked.
 async fn look(web: &Web) -> Option<Instant> {
-    let devices = web.client.call("alerts", json!({ "as": "human", "op": "list" })).await.ok()?;
+    let Ok(devices) = web.client.call("alerts", json!({ "as": "human", "op": "list" })).await else {
+        // An older fleetosd has no alerts, and one that is down is asked again.
+        return web.client.call("ping", json!(null)).await.is_err().then(|| Instant::now() + RETRY);
+    };
     // Nobody to tell: nothing to read. The first device to sign up starts from what is there.
     if devices.as_array().is_none_or(Vec::is_empty) {
         return None;
     }
-    let read = crate::board::read(&web.client, web.zone).await.ok()?;
+    let Ok(read) = crate::board::read(&web.client, web.zone).await else {
+        return Some(Instant::now() + RETRY);
+    };
     let server = matches!(web.access, super::Access::Login(_));
     let board = match web.live.lock() {
         Ok(live) => read.board(&live.act, &web.host, web.zone, server),
@@ -74,6 +83,7 @@ async fn look(web: &Web) -> Option<Instant> {
     let call = json!({ "as": "human", "op": "notify", "entries": round.entries, "present": round.present, "away": round.away });
     if let Err(e) = web.client.call("alerts", call).await {
         eprintln!("fleetos: alerts: {e}");
+        return Some(Instant::now() + RETRY);
     }
     round.due.map(|ms| Instant::now() + Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
 }

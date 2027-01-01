@@ -21,6 +21,21 @@ const FRONT_LEASE_S: i64 = 90;
 /// The longest name of a device.
 const NAME_MAX: usize = 60;
 
+/// How many devices may be signed up: each new entry goes to each of them.
+const DEVICES_MAX: usize = 20;
+
+/// More new entries than this at once are one alert that says how many: a phone is not flooded.
+const MANY: usize = 5;
+
+/// Deliveries that run at once, for all devices: a push service that does not answer holds these
+/// and no more.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// Set only by tests, in seconds: [`FRONT_LEASE_S`].
+fn front_lease_s() -> i64 {
+    std::env::var("FLEETOS_TEST_FRONT_LEASE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(FRONT_LEASE_S)
+}
+
 #[derive(Deserialize)]
 pub(super) struct AlertParams {
     #[serde(rename = "as")]
@@ -86,6 +101,9 @@ impl Daemon {
                 if name.is_empty() || name.chars().count() > NAME_MAX {
                     return Err(bad(format!("A device name is 1 to {NAME_MAX} letters.")));
                 }
+                if self.store().alert_devices().map_err(store_err)?.len() >= DEVICES_MAX {
+                    return Err(bad(format!("At most {DEVICES_MAX} devices get alerts. Remove one first.")));
+                }
                 push::check(&endpoint).await.map_err(bad)?;
                 push::check_keys(&p256dh, &auth).map_err(bad)?;
                 let (id, _) = self.store().alert_add(name, &endpoint, &p256dh, &auth, now).map_err(store_err)?;
@@ -108,7 +126,7 @@ impl Daemon {
                 Ok(json!({ "removed": removed }))
             }
             AlertOp::Front { id, front } => {
-                let until = if front { now.unix_timestamp() + FRONT_LEASE_S } else { 0 };
+                let until = if front { now.unix_timestamp() + front_lease_s() } else { 0 };
                 let known = self.store().alert_front(&id, until).map_err(store_err)?;
                 Ok(json!({ "known": known }))
             }
@@ -119,7 +137,7 @@ impl Daemon {
                 };
                 let text = json!({ "title": "FleetOS", "body": format!("This is a try. Alerts reach {}.", device.name), "at": "", "tag": "try" });
                 let body = push::seal(text.to_string().as_bytes(), &device.p256dh, &device.auth).map_err(bad)?;
-                match push::deliver(&self.vapid()?, &device.endpoint, body).await {
+                match push::deliver(&self.vapid()?, &device.endpoint, body, false).await {
                     Sent::Done => {
                         self.store().alert_reached(&id, now).map_err(store_err)?;
                         Ok(json!({ "sent": true }))
@@ -160,14 +178,22 @@ impl Daemon {
         let vapid = self.vapid()?;
         let reached = devices.len();
         let alerted = fresh.len();
-        let fresh = Arc::new(fresh);
+        // What each device is given, in order.
+        let contents: Arc<Vec<Vec<u8>>> = Arc::new(if fresh.len() > MANY {
+            vec![json!({ "title": "FleetOS", "body": format!("{} things need you", fresh.len()), "at": "", "tag": "many" }).to_string().into_bytes()]
+        } else {
+            fresh.iter().map(Entry::content).collect()
+        });
         for d in devices {
-            let (daemon, vapid, fresh) = (self.clone(), vapid.clone(), fresh.clone());
+            let (daemon, vapid, contents) = (self.clone(), vapid.clone(), contents.clone());
             // One task per device: its alerts stay in order, and a slow one holds no other.
             tokio::spawn(async move {
-                for e in fresh.iter() {
-                    let sent = match push::seal(&e.content(), &d.p256dh, &d.auth) {
-                        Ok(body) => push::deliver(&vapid, &d.endpoint, body).await,
+                for content in contents.iter() {
+                    let sent = match push::seal(content, &d.p256dh, &d.auth) {
+                        Ok(body) => {
+                            let _slot = SLOTS.acquire().await;
+                            push::deliver(&vapid, &d.endpoint, body, true).await
+                        }
                         Err(why) => Sent::Failed(why),
                     };
                     match sent {

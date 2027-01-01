@@ -96,6 +96,7 @@ impl Fleet {
         c.env("FLEETOS_HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude"))
             .env("FLEETOS_TEST_LEAD_FIRST_MS", LEAD_FIRST_MS.to_string())
+            .env("FLEETOS_TEST_PUSH_TIMEOUT_MS", "1500")
             .env_remove("FLEETOS_ENDPOINT")
             .env_remove("FLEETOS_WORKER")
             .env_remove("FLEETOS_TEST_PUSH_ALLOW_LOCAL")
@@ -539,4 +540,128 @@ fn the_page_can_be_installed_and_has_its_service_worker_that_caches_nothing() {
     }
     let (_, _, index) = page.request("GET", "/", None, true);
     assert!(index.contains("rel=\"manifest\"") && index.contains("/alerts.js"));
+}
+
+/// An address nobody listens at: a push service that is down.
+fn closed_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}/down", l.local_addr().expect("addr"))
+}
+
+fn one(key: &str) -> Value {
+    json!({ "key": key, "title": "Wants your OK", "body": "Run the tests. Shop", "at": "claude.shop.w1" })
+}
+
+// spec: alerts.R-006
+#[test]
+fn a_push_service_that_is_down_or_slow_holds_back_no_other_device_and_no_call() {
+    let fleet = Fleet::new("");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let (up, down, slow) = (Device::new(1), Device::new(2), Device::new(3));
+    fleet.sign_up("Up", "/up", &up);
+    let added = fleet.alerts(json!({ "op": "add", "name": "Down", "endpoint": closed_port(), "p256dh": down.p256dh(), "auth": down.auth() })).expect("add");
+    let down_id = added["id"].as_str().expect("id").to_owned();
+    let slow_id = fleet.sign_up("Slow", "/slow", &slow);
+    fleet.settle(&[]);
+    fleet.stub.slow("/slow", 4000);
+
+    // The notify call itself does not wait for any service.
+    let began = Instant::now();
+    fleet.alerts(json!({ "op": "notify", "entries": [one("k1")], "present": ["k1"] })).expect("notify");
+    assert!(began.elapsed() < Duration::from_secs(2), "notify waited for a push service: {:?}", began.elapsed());
+    let got = fleet.stub.wait("/up", 1, Duration::from_secs(3));
+    assert_eq!(got.len(), 1, "the device that works waited for the others");
+    assert!(got[0].at.duration_since(began) < Duration::from_secs(3));
+
+    // A try the person waits for says what failed, on time, and is not repeated.
+    let began = Instant::now();
+    let err = fleet.alerts(json!({ "op": "try", "id": down_id })).expect_err("down");
+    assert!(began.elapsed() < Duration::from_secs(5) && err.contains("did not arrive"), "{err} after {:?}", began.elapsed());
+    let began = Instant::now();
+    let err = fleet.alerts(json!({ "op": "try", "id": slow_id })).expect_err("slow");
+    assert!(began.elapsed() < Duration::from_secs(5), "{err} after {:?}", began.elapsed());
+    assert!(!fleet.stub.hits("/slow").is_empty());
+
+    // Neither is forgotten: the next entry reaches the one that works, and both are still listed.
+    fleet.alerts(json!({ "op": "notify", "entries": [one("k2")], "present": ["k1", "k2"] })).expect("notify");
+    assert_eq!(fleet.stub.wait("/up", 2, Duration::from_secs(5)).len(), 2);
+    assert_eq!(names(&fleet.alerts(json!({ "op": "list" })).expect("list")), ["Up", "Down", "Slow"]);
+}
+
+// spec: alerts.R-002
+#[test]
+fn many_new_entries_at_once_are_one_alert_and_a_few_are_each_their_own() {
+    let fleet = Fleet::new("");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let d = Device::new(6);
+    fleet.sign_up("Phone", "/phone", &d);
+    fleet.settle(&[]);
+    let keys: Vec<String> = (0..12).map(|i| format!("approval|ask:{i}")).collect();
+    let entries: Vec<Value> = keys.iter().map(|k| one(k)).collect();
+    fleet.alerts(json!({ "op": "notify", "entries": entries, "present": keys })).expect("notify");
+    let got = fleet.stub.wait("/phone", 1, Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fleet.stub.hits("/phone").len(), 1, "twelve alerts flooded the phone");
+    assert_eq!(d.read(&got[0])["body"], json!("12 things need you"));
+    // They are sent: the same twelve are not new the next time.
+    let entries: Vec<Value> = keys.iter().map(|k| one(k)).collect();
+    fleet.alerts(json!({ "op": "notify", "entries": entries, "present": keys })).expect("notify");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fleet.stub.hits("/phone").len(), 1);
+    // Three are three.
+    let more: Vec<String> = (20..23).map(|i| format!("approval|ask:{i}")).collect();
+    let mut present = keys.clone();
+    present.extend(more.clone());
+    fleet.alerts(json!({ "op": "notify", "entries": more.iter().map(|k| one(k)).collect::<Vec<_>>(), "present": present })).expect("notify");
+    assert_eq!(fleet.stub.wait("/phone", 4, Duration::from_secs(10)).len(), 4);
+}
+
+// spec: alerts.R-001
+#[test]
+fn the_page_server_recovers_when_fleetosd_was_away_and_when_it_restarts_during_a_hold() {
+    let fleet = Fleet::new("");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let daemon = fleet.daemon();
+    let d = Device::new(7);
+    fleet.sign_up("Phone", "/phone", &d);
+    fleet.settle(&[]);
+    let page = fleet.page();
+    // fleetosd goes away and comes back: the page server, which stayed, alerts the next request.
+    stop_daemon(&fleet.home);
+    drop(daemon);
+    std::thread::sleep(Duration::from_millis(1500));
+    let _again = fleet.daemon();
+    let worker = fleet.call("spawn", json!({ "as": "human", "kind": "claude", "cwd": fleet.cwd() })).expect("spawn")["name"].as_str().expect("name").to_owned();
+    fleet.ask_of("human", &worker);
+    let got = fleet.stub.wait("/phone", 1, Duration::from_secs(20));
+    assert_eq!(got.len(), 1, "the page server did not recover");
+    let _ = page;
+}
+
+// spec: alerts.R-001
+#[test]
+fn a_page_server_that_restarts_while_a_request_is_held_still_alerts_it_once() {
+    let fleet = Fleet::new("");
+    let _guard = DaemonGuard::new(&fleet.home);
+    let _daemon = fleet.daemon();
+    let d = Device::new(8);
+    fleet.sign_up("Phone", "/phone", &d);
+    fleet.settle(&[]);
+    let page = fleet.page();
+    let lead = fleet
+        .rt
+        .block_on(Presence::register(&Paths::new(&fleet.home), json!({ "kind": "claude", "project": "home" })))
+        .expect("a session");
+    let worker = fleet.call("spawn", json!({ "as": lead.name, "kind": "claude", "cwd": fleet.cwd() })).expect("spawn")["name"].as_str().expect("name").to_owned();
+    fleet.ask_of(&lead.name, &worker);
+    wait_for("the request on the board", || page.board()["needs"].as_array().is_some_and(|n| !n.is_empty()));
+    drop(page);
+    let page = fleet.page();
+    wait_for("the request on the board again", || page.board()["needs"].as_array().is_some_and(|n| !n.is_empty()));
+    assert!(fleet.stub.hits("/phone").is_empty(), "alerted inside the minute");
+    let got = fleet.stub.wait("/phone", 1, Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!((got.len(), fleet.stub.hits("/phone").len()), (1, 1));
 }

@@ -24,10 +24,17 @@ pub const MAX_CONTENT: usize = RECORD as usize - 1 - 16 - 1;
 const SUBJECT: &str = "https://github.com/feryadialoi/fleetos";
 /// How long a push service keeps an alert for a device that is off.
 const TTL_S: u32 = 3600;
-/// How long one delivery may take.
-const WITHIN: Duration = Duration::from_secs(15);
+/// How long one try of a delivery may take.
+const WITHIN: Duration = Duration::from_secs(10);
 /// Waits before the two more tries of a delivery that failed.
 const AGAIN: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
+
+/// Set only by tests, in milliseconds: the time one try of a delivery may take.
+const TIMEOUT_FOR_TESTS: &str = "FLEETOS_TEST_PUSH_TIMEOUT_MS";
+
+fn within() -> Duration {
+    std::env::var(TIMEOUT_FOR_TESTS).ok().and_then(|v| v.parse().ok()).map_or(WITHIN, Duration::from_millis)
+}
 
 /// Set only by tests: lets a push service on this computer, without `https`, be the address.
 const LOCAL_FOR_TESTS: &str = "FLEETOS_TEST_PUSH_ALLOW_LOCAL";
@@ -314,11 +321,12 @@ pub enum Sent {
     Failed(String),
 }
 
-/// Send `body` (made by [`seal`]) to the device at `endpoint`; a failure other than a gone
-/// device is tried again twice.
-pub async fn deliver(vapid: &Vapid, endpoint: &str, body: Vec<u8>) -> Sent {
+/// Send `body` (made by [`seal`]) to the device at `endpoint`. A failure other than a gone
+/// device is tried again twice when `again`: an alert is, a try the person waits for is not.
+pub async fn deliver(vapid: &Vapid, endpoint: &str, body: Vec<u8>, again: bool) -> Sent {
     let mut last = String::new();
-    for (i, wait) in std::iter::once(&Duration::ZERO).chain(AGAIN.iter()).enumerate() {
+    let waits = if again { &AGAIN[..] } else { &[] };
+    for (i, wait) in std::iter::once(&Duration::ZERO).chain(waits.iter()).enumerate() {
         if i > 0 {
             tokio::time::sleep(*wait).await;
         }
@@ -340,7 +348,7 @@ pub async fn deliver(vapid: &Vapid, endpoint: &str, body: Vec<u8>) -> Sent {
 async fn once(vapid: &Vapid, to: &Checked, body: Vec<u8>) -> Result<u16, String> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let client = reqwest::Client::builder()
-        .timeout(WITHIN)
+        .timeout(within())
         // Connect to the address that was checked, whatever the name says now.
         .resolve(&to.host, to.addr)
         .redirect(reqwest::redirect::Policy::none())

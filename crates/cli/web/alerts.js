@@ -32,7 +32,7 @@ const alertsWorker = () => (alertsReady ??= navigator.serviceWorker.register('/s
 
 /** Words for what went wrong, and what to do. */
 function alertsWhy(e) {
-  if (e?.name === 'NotAllowedError') return 'Your browser does not allow alerts from this page. Allow them in its site settings, then press the button again.';
+  if (e?.name === 'NotAllowedError') return 'Your browser blocks alerts from this page, so this device gets none. Allow them in its site settings, then press the button.';
   if (e?.name === 'AbortError') return 'The push service of your browser did not answer. Check the internet connection and press the button again.';
   return e?.message || 'Something went wrong. Press the button again.';
 }
@@ -112,7 +112,10 @@ function alertsView(box) {
     set(state, on ? 'Alerts are on for this device.' : 'Alerts are off for this device.');
     set(toggle, on ? 'Turn off alerts on this device' : 'Turn on alerts on this device');
     toggle.disabled = busy || Boolean(why);
-    set(help, why || (alertsApple() ? '' : 'For an iPhone: open this page in Safari, tap Share, choose Add to Home Screen, and turn alerts on from its icon.'));
+    // Taken back in the browser: this device gets nothing until it is allowed again.
+    const denied = alertsCan() && Notification.permission === 'denied';
+    const iphone = alertsApple() ? '' : 'For an iPhone: open this page in Safari, tap Share, choose Add to Home Screen, and turn alerts on from its icon.';
+    set(help, why || (denied ? 'Your browser blocks alerts from this page, so this device gets none. Allow them in its site settings, then press the button.' : iphone));
     help.hidden = !help.textContent;
     empty.hidden = devices.length > 0;
     const kept = new Set(devices.map((d) => d.id));
@@ -159,7 +162,8 @@ function alertsView(box) {
       if (on) await turnOff();
       else { await turnOn(); say('Press "Send a try" to see one.'); }
     } catch (e) {
-      say(alertsWhy(e), true);
+      // A refusal in the browser is already said under the button.
+      say(alertsCan() && Notification.permission === 'denied' && e?.name === 'NotAllowedError' ? '' : alertsWhy(e), true);
     } finally {
       busy = false;
       await refresh();
@@ -198,5 +202,7 @@ function alertsView(box) {
   }
 
   alertsBoxes.set(box, refresh);
+  // Allowed or taken back in the browser's own settings: the box says so when it happens.
+  navigator.permissions?.query({ name: 'notifications' }).then((p) => p.addEventListener('change', () => refresh())).catch(() => {});
   refresh();
 }
