@@ -95,12 +95,31 @@ sequenceDiagram
   - AC-011: Given two calls that ran at the same time, when the time of tools is added up, then the time both
     ran counts once.
 
+### Notes on changed lines
+
+- R-015: A line or several in "Changes" can be given a note. The notes are kept in this browser until they are sent
+  together as one message, each with its file, lines and the changed text.
+  - AC-012: Given notes on two files, when they are sent, then the agent gets one message with both, each with its
+    path and the numbers of its lines as they are now.
+
 ### Safety
 
 - R-014: Words and results enter the page as text only (web-console R-016). Color codes of a terminal are
   taken out.
 
+## API
+
+- Event `tool` gets `call`, an id within the task. Event `tool_end`: `{call, ok: bool | null, took_ms, size, text, more,
+  inner: [{tool, ok, took_ms, text}]}` with `text` as R-009 keeps it. `watch` gives an agent `tool_end` without `text`
+  and `inner`.
+- Web `GET /api/talk?agent=&before=` gives `{items, more, model, models, can: {model, stop, resume}}`, oldest first. An item
+  has `id`, `at` (ms), `task`, `seq` and one of: `{told: {by, text, files}}`, `{said}`, `{call: {kind, title, tool, cwd, path, command,
+  state: "running" | "ok" | "failed" | "unknown", took_ms, text, more, diff: [{path, lines}], tests: {passed, failed},
+  found: [{path, n}], inner, note}}`, `{page: {id, title, version}}`, `{end: {state, text}}`. `kind` is `read`, `edit`, `run`,
+  `find`, `web`, `code` or `other`.
+- `POST /api/tell` takes `files`. `POST /api/call` takes `model` `{worker, model, effort}` and `resume` `{session, kind, cwd}`.
+
 ## Out of scope
 
-Pictures and files in a message, rewinding a conversation, searching old conversations, and notes on single
-changed lines. Each is its own spec.
+Each has its own spec: pictures and files (message-files), going back (rewind), searching (search), and pointing
+at a website (browser).

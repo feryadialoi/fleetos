@@ -74,6 +74,13 @@ stateDiagram-v2
 - R-010: A page has a box that asks its agent for a change. It reaches the agent with the page's name.
   It is not shown when the agent is gone.
 
+## API
+
+`publish` (any agent or the human): `{as, name, title, html}` (sent in parts of at most 1 MiB with `id` and `last`)
+gives `{id, version, url}`. `pages` (only the human): `{op: "list"}` gives `[{id, title, name, by, project, host, at, version,
+shared}]`; `{op: "get", id, version}`; `{op: "share", id, on}` gives `{link}`; `{op: "remove", id}`. Web: `GET /page/<id>` with the
+session, `GET /p/<secret>` without one. Event `page` with `{id, title, version}` on the maker's task.
+
 ## Out of scope
 
 Pages with several files, pages that keep data, comments by others, and addresses of one's own.
