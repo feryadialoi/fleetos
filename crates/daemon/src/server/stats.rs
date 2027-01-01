@@ -173,6 +173,12 @@ impl Daemon {
                         Ok(n) => eprintln!("fleetosd: pruned {n} measures over {keep_days} days old"),
                         Err(e) => eprintln!("fleetosd: could not prune measures: {e}"),
                     }
+                    let before = now - time::Duration::days(i64::from(keep_days));
+                    match d.store().forget_results(before) {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("fleetosd: forgot the results of {n} tool calls over {keep_days} days old"),
+                        Err(e) => eprintln!("fleetosd: could not forget old results: {e}"),
+                    }
                 }
                 tokio::time::sleep(PRUNE_CHECK).await;
             }

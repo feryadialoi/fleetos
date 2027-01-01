@@ -257,3 +257,62 @@ async fn resume_keeps_context_for_each_real_cli() {
         eprintln!("[ok] {kind}: resumed {session} and recalled plum");
     }
 }
+
+/// Each real CLI reads, edits and runs a failing command, its raw lines kept in
+/// `FLEETOS_WORKER_RECORD/<kind>.jsonl`: where the fixtures of tool results come from
+/// (specs/conversation.md R-008).
+///
+///     FLEETOS_WORKER_RECORD=/some/dir cargo test -p fleetos-workers --test live -- --ignored tool_calls
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real agent CLIs and spends tokens"]
+async fn tool_calls_of_every_real_cli() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(to) = std::env::var("FLEETOS_WORKER_RECORD") else { return };
+    let to = std::path::PathBuf::from(to);
+    let kinds: Vec<AgentKind> = match std::env::var("FLEETOS_WORKER_KINDS") {
+        Ok(v) if !v.is_empty() => v.split(',').map(|k| k.parse().expect("kind")).collect(),
+        _ => AgentKind::ALL.to_vec(),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |kind: AgentKind| {
+        let (to, cwd) = (to.clone(), dir.path().join(kind.as_str()));
+        async move {
+            std::fs::create_dir_all(&cwd).expect("dir");
+            std::fs::write(cwd.join("a.txt"), "one\ntwo\n").expect("file");
+            let tee = cwd.join("tee.sh");
+            let file = to.join(format!("{kind}.jsonl"));
+            let _ = std::fs::remove_file(&file);
+            std::fs::write(&tee, format!("#!/bin/bash\n{kind} \"$@\" | tee -a '{}'\n", file.display())).expect("tee");
+            std::fs::set_permissions(&tee, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            let mut h = spawn(&Spec {
+                mcp_all: false,
+                name: format!("{kind}.live.w1"),
+                kind,
+                program: tee.display().to_string(),
+                cwd: cwd.clone(),
+                model: model(kind),
+                effort: None,
+                resume: None,
+                env: Vec::new(),
+                mcp: None,
+                user_mcp: Default::default(),
+                bypass: false,
+            })
+            .expect("spawn");
+            let _ = h.commands.send(Command::Prompt(
+                "Do exactly these steps, one tool call each, in order. 1: read the file a.txt with your file reading tool. \
+                 2: with your file editing tool change the word two to three in a.txt. 3: with your shell tool run exactly: \
+                 echo out; echo err >&2; exit 3. That command fails on purpose, do not retry it. Then reply DONE."
+                    .into(),
+            ));
+            let mut log = Vec::new();
+            let end = next_end(&mut h, &mut log, true).await;
+            let _ = h.kill.send(());
+            eprintln!("== {kind}: {end:?}\n{}", log.join("\n"));
+        }
+    };
+    let all: Vec<_> = kinds.into_iter().map(|k| tokio::spawn(run(k))).collect();
+    for t in all {
+        let _ = t.await;
+    }
+}

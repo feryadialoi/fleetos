@@ -19,6 +19,7 @@ mod pi;
 #[cfg(unix)]
 pub mod terminal;
 pub mod probe;
+pub mod result;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -157,8 +158,19 @@ pub enum Event {
         session: Option<String>,
         model: Option<String>,
     },
-    /// The agent started a tool call.
-    Tool { name: String, detail: String },
+    /// The agent started a tool call. `call` is the CLI's id of it, empty when it gives none;
+    /// `full` its input where `detail` is cut.
+    Tool { call: String, name: String, detail: String, full: Option<String> },
+    /// A tool call ended (specs/conversation.md R-008). `text` is what it gave, without the
+    /// `left_out` bytes of its middle; `size` how long it was.
+    ToolEnd {
+        call: String,
+        ok: Option<bool>,
+        text: String,
+        size: usize,
+        left_out: usize,
+        diff: Vec<result::FileDiff>,
+    },
     /// What the agent wrote between its tool calls: its narration of the work.
     Said { text: String },
     /// The tokens the agent's last model call read: how big its context is now.

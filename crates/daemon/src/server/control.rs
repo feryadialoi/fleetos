@@ -68,6 +68,8 @@ pub(super) struct WorkerSlot {
     /// Counts the waits of the current task on background jobs, so a bound set for an
     /// earlier wait does not end a later one.
     background_waits: u64,
+    /// When each tool call that has not ended began to run, by the CLI's id.
+    calls: HashMap<String, Instant>,
     /// A terminal worker's PTY, which `fleetos attach` joins.
     pub(super) terminal: Option<std::sync::Arc<fleetos_workers::terminal::Terminal>>,
     /// Its process, which leads its own process group: what runs under it acts as it.
@@ -2112,6 +2114,7 @@ impl Daemon {
                 retries: 0,
                 steps: steps::StepGuard::default(),
                 background_waits: 0,
+                calls: HashMap::new(),
                 terminal: handle.terminal,
                 pid: handle.pgid,
             },
@@ -2172,22 +2175,37 @@ impl Daemon {
                 );
                 self.start_next(name);
             }
-            Event::Tool { name: tool, detail } => {
-                let alert = match self.workers().get_mut(name) {
-                    Some(w) if current.is_some() && w.check.is_none() => {
-                        w.steps.on_tool(&tool, &detail)
+            Event::Tool { call, name: tool, detail, full } => {
+                let mut alert = None;
+                if let Some(w) = self.workers().get_mut(name) {
+                    w.calls.insert(call.clone(), Instant::now());
+                    if current.is_some() && w.check.is_none() {
+                        alert = w.steps.on_tool(&tool, &detail);
                     }
-                    _ => None,
-                };
-                self.event(
-                    current,
-                    name,
-                    "tool",
-                    json!({ "name": tool, "detail": detail }),
-                );
+                }
+                let mut data = json!({ "name": tool, "detail": detail });
+                if !call.is_empty() {
+                    data["call"] = json!(call);
+                }
+                if let Some(full) = full {
+                    data["full"] = json!(full);
+                }
+                self.event(current, name, "tool", data);
                 if let (Some(task), Some(alert)) = (current, alert) {
                     self.stalled(name, task, alert);
                 }
+            }
+            Event::ToolEnd { call, ok, text, size, left_out, diff } => {
+                let began = self.workers().get_mut(name).and_then(|w| w.calls.remove(&call));
+                let took = began.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                let mut data = json!({ "call": call, "ok": ok, "took_ms": took, "size": size, "text": text });
+                if left_out > 0 {
+                    data["left_out"] = json!(left_out);
+                }
+                if !diff.is_empty() {
+                    data["diff"] = json!(diff);
+                }
+                self.event(current, name, "tool_end", data);
             }
             Event::BackgroundWait { jobs } => {
                 if let Some(task) = current {
@@ -2354,6 +2372,7 @@ impl Daemon {
                 let mut wrapped = false;
                 if let Some(w) = self.workers().get_mut(name) {
                     Usage::merge(&mut w.info.usage, usage.clone());
+                    w.calls.clear();
                     checking = w.check.is_some();
                     if current.is_none() {
                         w.info.state = "idle";
@@ -3378,6 +3397,7 @@ impl Daemon {
                 if p.since != 0 {
                     events.iter_mut().for_each(shorten_prompt);
                 }
+                events.iter_mut().for_each(super::talk::without_results);
                 self.resolve_models(&mut events)?;
                 let mut task = to_value(task)?;
                 if let Some(fields) = task.as_object_mut() {
@@ -3407,6 +3427,7 @@ impl Daemon {
                 .map_err(store_err)?;
             if !events.is_empty() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
+                events.iter_mut().for_each(super::talk::without_results);
                 self.resolve_models(&mut events)?;
                 return Ok(json!({ "events": events, "cursor": cursor }));
             }
@@ -3519,6 +3540,8 @@ impl Daemon {
         let for_task = p.allow && p.for_task;
         if let Some(w) = self.workers().get_mut(&worker) {
             w.approvals.remove(&p.request_id);
+            // It runs from now: the wait for this answer is not its time.
+            w.calls.values_mut().for_each(|began| *began = Instant::now());
             if for_task && w.info.current_task == Some(task) {
                 w.task_tools.insert(tool.clone());
             }
@@ -4465,6 +4488,7 @@ pub(super) mod tests {
             retries: 0,
             steps: steps::StepGuard::default(),
             background_waits: 0,
+            calls: HashMap::new(),
             terminal: None,
             pid: None,
         }

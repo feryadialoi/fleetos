@@ -15,7 +15,7 @@ use fleetos_proto::agent::{self, SetModel, ToolName};
 use serde_json::{Value, json};
 
 use crate::{
-    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, result, str_at, text_of,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +61,12 @@ pub struct Acp {
     session_cost: Option<f64>,
     billed: f64,
     /// Tool calls announced `pending`, whose input is not whole yet: (call id, name, input).
-    calls: Vec<(String, String, String)>,
+    calls: Vec<(String, String, Option<Value>)>,
     /// The calls announced in this turn, by id. One an agent asked about first may only be told of
     /// when it has ended.
     seen: HashSet<String>,
+    /// Those of them that ended.
+    ended: HashSet<String>,
     /// Narration streamed since the last tool call, reported as one paragraph at the next.
     said: String,
 }
@@ -97,6 +99,7 @@ impl Acp {
             billed: 0.0,
             calls: Vec::new(),
             seen: HashSet::new(),
+            ended: HashSet::new(),
             said: String::new(),
         }
     }
@@ -180,14 +183,14 @@ impl Acp {
     fn tool_call(&mut self, u: &Value, out: &mut Out) {
         self.flush_said(out);
         let name = self.shown(u);
-        let detail = self.input_of(u).as_ref().map(compact).unwrap_or_default();
+        let input = self.input_of(u);
         let id = str_at(u, "/toolCallId");
         self.seen.insert(id.unwrap_or_default().to_owned());
         match id {
             Some(id) if str_at(u, "/status") == Some("pending") => {
-                self.calls.push((id.to_owned(), name, detail));
+                self.calls.push((id.to_owned(), name, input));
             }
-            _ => out.event(Event::Tool { name, detail }),
+            _ => out.event(Event::tool(id.unwrap_or_default(), name, input.as_ref())),
         }
     }
 
@@ -218,24 +221,25 @@ impl Acp {
         if !ended && raw_input(u).is_none() {
             return;
         }
-        let input = self.input_of(u).as_ref().map(compact);
+        let input = self.input_of(u);
         if let Some(at) = self.calls.iter().position(|(call, ..)| call == id) {
             let (_, name, announced) = self.calls.remove(at);
-            out.event(Event::Tool {
-                name,
-                detail: input.unwrap_or(announced),
-            });
+            out.event(Event::tool(id, name, input.or(announced).as_ref()));
         } else if ended && self.seen.insert(id.to_owned()) {
             self.flush_said(out);
             let name = self.shown(u);
-            out.event(Event::Tool { name, detail: input.unwrap_or_default() });
+            out.event(Event::tool(id, name, input.as_ref()));
+        }
+        if ended && self.ended.insert(id.to_owned()) {
+            let (ok, text, diff) = result::acp(u);
+            out.event(Event::tool_end(id, Some(ok), &text, diff));
         }
     }
 
     /// Report the calls still waiting, as announced: their turn is over.
     fn flush_calls(&mut self, out: &mut Out) {
-        for (_, name, detail) in self.calls.drain(..) {
-            out.event(Event::Tool { name, detail });
+        for (id, name, input) in self.calls.drain(..) {
+            out.event(Event::tool(&id, name, input.as_ref()));
         }
     }
 
@@ -287,6 +291,7 @@ impl Acp {
         let sid = self.session.clone().unwrap_or_default();
         self.turn.start();
         self.seen.clear();
+        self.ended.clear();
         self.request(
             "session/prompt",
             json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }),
@@ -1028,7 +1033,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                Event::Tool { name, detail } => Some((name.as_str(), detail.as_str())),
+                Event::Tool { name, detail, .. } => Some((name.as_str(), detail.as_str())),
                 _ => None,
             })
             .collect()

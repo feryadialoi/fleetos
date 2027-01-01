@@ -42,7 +42,7 @@
 //! then stops a turn; it has no permission bypass, so each request is allowed here; and it has no
 //! transcript, so what it says between tool calls and its tokens are not reported.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +55,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use fleetos_proto::AgentKind;
 
-use crate::{Command, Event, Handle, Outcome, Spec, Usage, compact, count, str_at, text_of};
+use crate::{Command, Event, Handle, Outcome, Spec, Usage, count, result, str_at, text_of};
 
 /// The screen size while nobody is attached.
 const ROWS: u16 = 40;
@@ -96,20 +96,28 @@ impl PersonEnter {
 }
 
 /// The hook events a terminal worker is started with.
-pub const HOOK_EVENTS: [&str; 7] = [
+pub const HOOK_EVENTS: [&str; 8] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PermissionRequest",
     "PostToolUse",
+    "PostToolUseFailure",
     "Stop",
     // A turn that ended on an API error, which fires no `Stop` (specs/api-error-turn.md).
     "StopFailure",
 ];
 
 /// Those of an AgentOS worker: how a turn failed, its OSC 7501 report says.
-const AGENTOS_EVENTS: [&str; 5] =
-    ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop"];
+const AGENTOS_EVENTS: [&str; 7] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+];
 
 /// A terminal worker's PTY, shared by fleetosd's driver and everyone attached.
 pub struct Terminal {
@@ -648,6 +656,7 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         held_at: None,
         perms: HashMap::new(),
         perm_calls: HashMap::new(),
+        open: HashSet::new(),
         next: 0,
         ready_by: None,
     };
@@ -789,7 +798,7 @@ fn hook_settings(exe: &Path, events: &[&str]) -> Value {
             hook["timeout"] = json!(APPROVAL_HOOK_TIMEOUT_S);
         }
         let mut group = json!({ "hooks": [hook] });
-        if matches!(event, "PreToolUse" | "PermissionRequest" | "PostToolUse") {
+        if matches!(event, "PreToolUse" | "PermissionRequest" | "PostToolUse" | "PostToolUseFailure") {
             group["matcher"] = json!("*");
         }
         hooks.insert(event.into(), json!([group]));
@@ -879,6 +888,8 @@ struct Driver {
     /// Each open approval's call, as `call_of` gives it, so a parallel call's end does not
     /// settle it (specs/parallel-approval.md).
     perm_calls: HashMap<String, Value>,
+    /// The calls that began and have not ended, by the CLI's id.
+    open: HashSet<String>,
     next: u64,
     /// With no OSC 7501, when the worker counts as ready anyway.
     ready_by: Option<tokio::time::Instant>,
@@ -1337,10 +1348,7 @@ impl Driver {
                     let args = ["args", "arguments", "input", "tool_input"]
                         .iter()
                         .find_map(|k| call.get(*k));
-                    self.emit(Event::Tool {
-                        name: name.to_owned(),
-                        detail: args.map(compact).unwrap_or_default(),
-                    });
+                    self.emit(Event::tool("", name, args));
                 }
                 _ => {}
             }
@@ -1381,14 +1389,11 @@ impl Driver {
             }
             "PreToolUse" => {
                 self.read_transcript(true);
-                self.emit(Event::Tool {
-                    name: str_at(&input, "/tool_name").unwrap_or("tool").to_owned(),
-                    detail: input.get("tool_input").map(compact).unwrap_or_default(),
-                });
+                self.call_begins(&input);
                 let _ = reply.send(String::new());
             }
             "PermissionRequest" => self.on_permission(&input, reply),
-            "PostToolUse" => {
+            "PostToolUse" | "PostToolUseFailure" => {
                 // This call's request, still open here, was answered in Claude's own dialog.
                 // A parallel call's end says nothing about the others.
                 let call = call_of(&input);
@@ -1402,6 +1407,7 @@ impl Driver {
                     self.release_perm(&request);
                 }
                 self.read_transcript(true);
+                self.call_ended(&event, &input);
                 let _ = reply.send(String::new());
             }
             "Stop" => {
@@ -1488,11 +1494,9 @@ impl Driver {
                 if let Some(t) = self.turn.as_mut() {
                     t.stopped = None;
                 }
-                self.emit(Event::Tool {
-                    name: str_at(input, "/tool_name").unwrap_or("tool").to_owned(),
-                    detail: input.get("tool_input").map(compact).unwrap_or_default(),
-                });
+                self.call_begins(input);
             }
+            "PostToolUse" | "PostToolUseFailure" => self.call_ended(event, input),
             "PermissionRequest" if self.bypass => {
                 let _ = reply.send(permission(true, None));
                 return;
@@ -1507,6 +1511,27 @@ impl Driver {
             _ => {}
         }
         let _ = reply.send(String::new());
+    }
+
+    /// A `PreToolUse` hook.
+    fn call_begins(&mut self, input: &Value) {
+        let call = str_at(input, "/tool_use_id").unwrap_or_default();
+        if !call.is_empty() {
+            self.open.insert(call.to_owned());
+        }
+        self.emit(Event::tool(call, str_at(input, "/tool_name").unwrap_or("tool"), input.get("tool_input")));
+    }
+
+    /// A `PostToolUse` or `PostToolUseFailure` hook, unless the transcript had the result first.
+    fn call_ended(&mut self, event: &str, input: &Value) {
+        let Some(call) = str_at(input, "/tool_use_id").filter(|c| self.open.remove(*c)) else { return };
+        let end = if event == "PostToolUse" {
+            let said = input.get("tool_response").unwrap_or(&Value::Null);
+            Event::tool_end(call, Some(true), &result::claude_text(said), result::claude_diff(said))
+        } else {
+            Event::tool_end(call, Some(false), str_at(input, "/error").unwrap_or_default(), Vec::new())
+        };
+        self.emit(end);
     }
 
     /// A call waits for an answer, by Command::Answer or in the terminal.
@@ -1637,6 +1662,13 @@ impl Driver {
             let Ok(v) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
+            if report && str_at(&v, "/type") == Some("user") {
+                for (call, end) in result::claude_ends(&v) {
+                    if self.open.remove(&call) {
+                        self.emit(end);
+                    }
+                }
+            }
             if !report || str_at(&v, "/type") != Some("assistant") {
                 continue;
             }

@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, count, result, str_at};
 
 /// Pi puts the usage of one model call on each assistant `message_end`.
 fn call_usage(u: &Value) -> Usage {
@@ -162,10 +162,23 @@ impl Protocol for Pi {
                     self.turn.text = text;
                 }
             }
-            Some("tool_execution_start") => out.event(Event::Tool {
-                name: str_at(&msg, "/toolName").unwrap_or("tool").to_owned(),
-                detail: msg.get("args").map(compact).unwrap_or_default(),
-            }),
+            Some("tool_execution_start") => out.event(Event::tool(
+                str_at(&msg, "/toolCallId").unwrap_or_default(),
+                str_at(&msg, "/toolName").unwrap_or("tool"),
+                msg.get("args"),
+            )),
+            Some("tool_execution_end") => {
+                let of = |p: &str| str_at(&msg, p);
+                // An edit says its change as a patch; the path is in its header.
+                let diff = of("/result/details/patch").map(|p| {
+                    let path = p.lines().find_map(|l| l.strip_prefix("+++ ")).unwrap_or("").trim();
+                    result::patch(path, p)
+                });
+                let failed = msg.get("isError").and_then(Value::as_bool);
+                let text = msg.pointer("/result/content").map(result::blocks).unwrap_or_default();
+                let call = of("/toolCallId").unwrap_or_default();
+                out.event(Event::tool_end(call, failed.map(|f| !f), &text, diff.into_iter().collect()));
+            }
             Some("agent_settled") if self.turn.busy => {
                 let aborted = msg.get("aborted").and_then(Value::as_bool).unwrap_or(false);
                 let (outcome, text) = match (aborted, self.error.take()) {
@@ -262,8 +275,10 @@ mod tests {
             ]
         );
         assert!(events.contains(&Event::Tool {
+            call: "c".into(),
             name: "bash".into(),
-            detail: r#"{"command":"ls"}"#.into()
+            detail: r#"{"command":"ls"}"#.into(),
+            full: None,
         }));
     }
 

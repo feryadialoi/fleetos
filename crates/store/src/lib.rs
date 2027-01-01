@@ -479,6 +479,7 @@ CREATE TABLE IF NOT EXISTS events (
     model  TEXT
 );
 CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
+CREATE INDEX IF NOT EXISTS events_worker ON events (worker, seq);
 CREATE TABLE IF NOT EXISTS pruned_usage (
     root     TEXT NOT NULL,
     usage_at INTEGER,
@@ -1254,6 +1255,28 @@ impl Store {
             .query_map(params![task.to_string(), since, limit], event_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// The latest `limit` events of `worker` from cursor `from` on and before cursor `before`,
+    /// oldest first.
+    pub fn worker_events(&self, worker: &str, from: i64, before: i64, limit: u32) -> Result<Vec<TaskEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, task, worker, kind, data, at, model FROM events
+             WHERE worker = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+        )?;
+        let mut rows: Vec<TaskEvent> =
+            stmt.query_map(params![worker, from, before, limit], event_from_row)?.collect::<rusqlite::Result<_>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Drop what tool calls that ended before `before` gave; that they ran stays.
+    pub fn forget_results(&self, before: OffsetDateTime) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE events SET data = json_remove(data, '$.text', '$.diff')
+             WHERE kind = 'tool_end' AND julianday(at) < julianday(?1) AND json_extract(data, '$.text') IS NOT NULL",
+            params![ts(before)?],
+        )?)
     }
 
     /// Events of all workers and tasks whose kind is in `kinds` (and of `worker` only, if

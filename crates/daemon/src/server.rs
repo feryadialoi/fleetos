@@ -40,6 +40,7 @@ mod script;
 mod settings;
 mod stats;
 mod steps;
+mod talk;
 mod terminal;
 mod sessions;
 mod trigger;
@@ -715,6 +716,7 @@ impl Daemon {
             "plan" => self.plan(params(req.params)?).await,
             "handle" => self.handle(params(req.params)?),
             "changes" => self.changes(params(req.params)?).await,
+            "talk" => self.talk(&params(req.params)?),
             "handled" => self.handled(),
             "usage" => self.usage(),
             "computer" => self.computer(),
