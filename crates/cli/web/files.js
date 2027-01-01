@@ -31,6 +31,10 @@ function filesAdd(box, files) {
     const name = file.name || 'picture.png';
     if (box.files.chosen.length >= FILES_MAX) { refused.push(`A message takes at most ${FILES_MAX} files.`); break; }
     if (file.size > FILE_BYTES) { refused.push(`${name} is ${filesSize(file.size)}. A file is at most 10 MB.`); continue; }
+    if (box.files.chosen.some((o) => o.file.name === file.name && o.file.size === file.size && o.file.lastModified === file.lastModified)) {
+      refused.push(`${name} is there already.`);
+      continue;
+    }
     const one = { file, name, sent: new Map() };
     const note = h('small', {}, filesSize(file.size));
     const small = h('span', { class: 'files-small', 'aria-hidden': 'true' });
