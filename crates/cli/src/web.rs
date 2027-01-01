@@ -118,6 +118,7 @@ struct Web {
 mod door;
 mod files;
 mod search;
+mod rewind;
 
 #[derive(Default)]
 struct Live {
@@ -1471,6 +1472,7 @@ fn router(web: Arc<Web>) -> Router {
         .merge(door::routes())
         .merge(files::routes())
         .merge(search::routes())
+        .merge(rewind::routes())
         .with_state(web)
 }
 

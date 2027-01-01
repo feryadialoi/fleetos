@@ -137,6 +137,8 @@ struct Daemon {
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
     page: page::PageState,
+    /// Keeping the files of turns, and going back to them (specs/rewind.md).
+    rewinding: control::RewindState,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -310,6 +312,7 @@ pub async fn serve_with_page(
         triggers: trigger::TriggerState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
+        rewinding: Default::default(),
     });
     // Before the workers, which may be of an agent of the person's.
     daemon.follow_agents();
@@ -725,6 +728,7 @@ impl Daemon {
             "talk" => self.talk(&params(req.params)?),
             "files" => self.files(params(req.params)?),
             "search" => self.search(params(req.params)?).await,
+            "rewind" => self.rewind(params::<control::RewindParams>(req.params)?).await,
             "model" => self.change_model(params(req.params)?),
             "resume" => self.resume_session(params(req.params)?),
             "handled" => self.handled(),

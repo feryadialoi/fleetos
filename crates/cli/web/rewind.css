@@ -1,0 +1,12 @@
+/* Going back in a conversation (specs/rewind.md). */
+.rewind-at { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; max-width: 100%; }
+.rewind-panel { display: flex; flex-direction: column; gap: 10px; box-sizing: border-box; width: 100%; max-width: 560px; padding: 12px 14px; background: var(--ds-panel); border: 1px solid var(--ds-line-strong); border-radius: var(--ds-radius-card); overflow-wrap: anywhere; text-align: left; }
+.rewind-panel[hidden] { display: none; }
+.rewind-panel p { margin: 0; }
+.rewind-title { font-weight: 600; font-size: 13px; }
+.rewind-files { margin: 4px 0 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto; font-size: 13px; color: var(--ds-muted); }
+.rewind-files li { padding: 2px 0; }
+.rewind-note { font-size: 13px; color: var(--ds-subtle); }
+.rewind-done { font-weight: 600; }
+.rewind-why { color: var(--ds-bad); }
+.rewind-row { display: flex; flex-wrap: wrap; gap: 8px; }

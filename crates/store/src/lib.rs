@@ -12,7 +12,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+mod rewind;
 mod search;
+pub use rewind::{Rewind, Turn};
 pub use search::Found;
 
 #[derive(Debug, thiserror::Error)]
@@ -722,6 +724,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 
@@ -730,6 +733,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 
