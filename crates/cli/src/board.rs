@@ -23,10 +23,6 @@ pub const RUNS_READ: usize = 72;
 /// Tasks read for it. The person's own open work older than these is not listed.
 const TASKS_READ: u32 = 300;
 
-/// How long a session that ended is offered to go on here, and how many at most.
-const ENDED_FOR: time::Duration = time::Duration::days(3);
-const ENDED_SHOWN: usize = 12;
-
 /// What the board is made of, as read from the daemon.
 pub struct Desk<'a> {
     fleet: &'a Fleet,
@@ -44,6 +40,8 @@ pub struct Desk<'a> {
     kept: &'a [Value],
     /// The version of FleetOS on each joined computer that answered; none where it does not say.
     versions: &'a HashMap<String, Option<String>>,
+    /// The sessions of the person's own terminals that ended, as `sessions` gives them.
+    ended: &'a [Value],
 }
 
 /// A command that can be answered in the list is at most this long (R-033).
@@ -302,28 +300,16 @@ impl Desk<'_> {
             .is_ok_and(|t| t.to_offset(self.now.offset()).date() == self.now.date())
     }
 
-    /// Sessions the person had in a terminal of their own that ended lately, latest first. They can go
-    /// on here (specs/conversation.md R-006); workers and woken agents are not theirs.
+    /// Sessions the person had in a terminal of their own that ended lately, latest first: they can go
+    /// on here (specs/conversation.md R-006).
     fn ended(&self) -> Vec<Value> {
-        let all = |key: fn(&Value) -> String, list: &[Value]| list.iter().map(key).filter(|s| !s.is_empty()).collect::<HashSet<_>>();
-        let workers = all(|w| text(w, "name"), &self.fleet.workers);
-        let session = |v: &Value| text(v, "session");
-        let mut open = all(session, &self.fleet.workers);
-        open.extend(self.fleet.peers.iter().filter(|p| p["live"] == json!(true)).map(session));
-        let since = self.now - ENDED_FOR;
-        let mut list: Vec<&Value> = self.fleet.peers.iter()
-            .filter(|p| p["live"] == json!(false) && !workers.contains(&text(p, "name")) && p["model"].is_string())
-            .filter(|p| !session(p).is_empty() && !text(p, "cwd").is_empty() && !open.contains(&session(p)))
-            .filter(|p| ms(p["last_seen"].as_str()) / 1000 > since.unix_timestamp())
-            .collect();
-        list.sort_by_key(|p| std::cmp::Reverse(ms(p["last_seen"].as_str())));
-        let mut seen = HashSet::new();
-        list.retain(|p| seen.insert(session(p)));
-        list.iter().take(ENDED_SHOWN).map(|p| {
-            let (name, cwd) = (text(p, "name"), text(p, "cwd"));
-            json!({ "id": name, "ended": ms(p["last_seen"].as_str()), "session": true, "kind": p["kind"], "session_id": p["session"],
-                "title": text(p, "title"), "who": who(&text(p, "kind"), &text(p, "model")), "project": folder(&cwd), "cwd": cwd,
-                "host": host_of(&name).unwrap_or(self.host), "remote": host_of(&name).is_some() })
+        self.ended.iter().map(|s| {
+            let (name, cwd) = (text(s, "name"), text(s, "cwd"));
+            let host = host_of(&name);
+            json!({ "id": format!("ended:{}{}", text(s, "session"), host.map(|h| format!("@{h}")).unwrap_or_default()),
+                "ended": s["used_at"].as_i64().map(|t| t * 1000), "kind": s["kind"], "session_id": s["session"],
+                "title": text(s, "title"), "who": who(&text(s, "kind"), &text(s, "model")), "project": folder(&cwd), "cwd": cwd,
+                "host": host.unwrap_or(self.host), "remote": host.is_some() })
         }).collect()
     }
 
@@ -907,6 +893,7 @@ pub struct Read {
     told: Vec<String>,
     kept: Vec<Value>,
     versions: HashMap<String, Option<String>>,
+    ended: Vec<Value>,
 }
 
 /// How long a joined computer has to answer. One that fell asleep must not hold up the page.
@@ -939,6 +926,7 @@ struct There {
     handled: HashSet<String>,
     zone: UtcOffset,
     version: Option<String>,
+    ended: Vec<Value>,
     plans: Vec<Value>,
 }
 
@@ -1007,6 +995,7 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
             .collect(),
         zone: UtcOffset::from_whole_seconds(minutes).unwrap_or(UtcOffset::UTC),
         version: zone["version"].as_str().map(str::to_owned),
+        ended: named(&call("sessions", json!({ "as": "human" })).await.unwrap_or(Value::Null), &["name"]),
         plans,
     })
 }
@@ -1028,6 +1017,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
     let told = told.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     let mut zones = HashMap::from([(String::new(), zone)]);
     let mut versions = HashMap::new();
+    let mut ended = own("sessions", json!({ "as": "human" })).await?;
     let mut reads = tokio::task::JoinSet::new();
     for h in joined(&hosts).filter(|h| h["connected"] == json!(true)) {
         let label = text(h, "label");
@@ -1053,6 +1043,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
                 plans.extend(t.plans);
                 handled.extend(t.handled);
                 versions.insert(label.clone(), t.version);
+                ended.extend(t.ended);
                 zones.insert(label, t.zone);
             }
             Err(why) => fleet.unreachable.push((label, why)),
@@ -1069,7 +1060,8 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
         fleet.scripts.sort_by_key(|s| std::cmp::Reverse(ms(s["created_at"].as_str())));
     }
     let kept = own("settings", json!({ "as": "human", "op": "computers" })).await?;
-    Ok(Read { fleet, hosts, handled, zones, plans, told, kept, versions })
+    ended.sort_by_key(|s| std::cmp::Reverse(s["used_at"].as_i64()));
+    Ok(Read { fleet, hosts, handled, zones, plans, told, kept, versions, ended })
 }
 
 /// Tokens of the last 24 hours by worker, most first, here and on the joined computers.
@@ -1116,6 +1108,7 @@ impl Read {
             told: server.then_some(&self.told[..]),
             kept: &self.kept,
             versions: &self.versions,
+            ended: &self.ended,
         }
         .json()
     }
@@ -1157,6 +1150,7 @@ mod tests {
             now: OffsetDateTime::from_unix_timestamp(1_798_500_000).expect("time"),
             plans: &plans,
             told: None,
+            ended: &[],
             kept: v_kept.as_array().map_or(&[], Vec::as_slice),
         }
         .json()

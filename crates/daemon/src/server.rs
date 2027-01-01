@@ -719,6 +719,7 @@ impl Daemon {
             "talk" => self.talk(&params(req.params)?),
             "model" => self.change_model(params(req.params)?),
             "resume" => self.resume_session(params(req.params)?),
+            "sessions" => self.ended_sessions(req.params["as"].as_str().unwrap_or("")),
             "handled" => self.handled(),
             "usage" => self.usage(),
             "computer" => self.computer(),

@@ -1394,7 +1394,7 @@ impl Daemon {
     }
 
     /// Whether `name` is a worker of this daemon that is running or being launched.
-    fn is_worker(&self, name: &str) -> bool {
+    pub(super) fn is_worker(&self, name: &str) -> bool {
         let workers = self.workers();
         let launching = workers.reserved.get(name).is_some_and(Option::is_some);
         launching || workers.get(name).is_some_and(|w| w.info.state != "exited")
@@ -4448,6 +4448,7 @@ pub(super) mod tests {
             None,
             None,
             false,
+            None,
         )
             .map(|w| w.name)
     }

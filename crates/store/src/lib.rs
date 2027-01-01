@@ -43,6 +43,20 @@ pub struct Endpoint {
     pub last_seen: OffsetDateTime,
 }
 
+/// A session the person had in a terminal of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnSession {
+    pub session: String,
+    pub kind: String,
+    /// The endpoint it was.
+    pub name: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    /// Unix seconds.
+    pub used_at: i64,
+}
+
 /// What [`Store::take_unread_with`] does with one unread message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -496,6 +510,15 @@ CREATE TABLE IF NOT EXISTS web_owners (
     email TEXT PRIMARY KEY,
     sub   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS own_sessions (
+    session TEXT PRIMARY KEY,
+    kind    TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    cwd     TEXT NOT NULL,
+    title   TEXT,
+    model   TEXT,
+    used_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS web_sessions (
     hash       TEXT PRIMARY KEY,
     email      TEXT NOT NULL,
@@ -939,6 +962,45 @@ impl Store {
             params![name, session],
         )?;
         Ok(())
+    }
+
+    /// Remember the session the endpoint `name` has in the person's own terminal, used `now`: it can
+    /// go on in FleetOS after it ended there. The endpoint's name may be another session's by then.
+    pub fn own_session_used(&self, name: &str, session: &str, title: Option<&str>, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO own_sessions (session, kind, name, cwd, title, model, used_at)
+             SELECT ?2, kind, name, cwd, ?3, model, ?4 FROM endpoints WHERE name = ?1 AND cwd IS NOT NULL
+             ON CONFLICT (session) DO UPDATE SET name = excluded.name, cwd = excluded.cwd,
+                title = COALESCE(excluded.title, title), model = COALESCE(excluded.model, model), used_at = excluded.used_at",
+            params![name, session, title, now.unix_timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// The last session the endpoint `name` was seen to have in the person's own terminal.
+    pub fn last_own_session(&self, name: &str) -> Result<Option<String>> {
+        let sql = "SELECT session FROM own_sessions WHERE name = ?1 ORDER BY used_at DESC LIMIT 1";
+        Ok(self.conn.query_row(sql, params![name], |r| r.get(0)).optional()?)
+    }
+
+    /// The sessions of the person's own terminals used after `since`, the latest first.
+    pub fn own_sessions(&self, since: OffsetDateTime, limit: u32) -> Result<Vec<OwnSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session, kind, name, cwd, title, model, used_at FROM own_sessions
+             WHERE used_at > ?1 ORDER BY used_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since.unix_timestamp(), limit], |r| {
+            Ok(OwnSession {
+                session: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                cwd: r.get(3)?,
+                title: r.get(4)?,
+                model: r.get(5)?,
+                used_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Record the model an endpoint's hooks last saw it run.

@@ -177,7 +177,7 @@ impl Daemon {
     }
 
     /// Who has `session` open now, in a sentence: two programs that write one session spoil it.
-    fn open_with(&self, session: &str) -> Result<Option<String>, RpcError> {
+    pub(in crate::server) fn open_with(&self, session: &str) -> Result<Option<String>, RpcError> {
         let worker = self
             .workers()
             .iter()
@@ -187,7 +187,19 @@ impl Daemon {
             return Ok(Some(format!("It goes on here already, as {name}.")));
         }
         let live = self.store().endpoints(None, None).map_err(store_err)?;
-        let open = live.iter().any(|e| e.live && e.session.as_deref() == Some(session))
+        // After a restart of fleetosd a session tells its id with its next turn. Until then it may
+        // be the last one its name had; Claude Code says it itself.
+        let last = |e: &fleetos_store::Endpoint| match self.nudges.about(&e.name).session {
+            Some(id) => Ok(id == session),
+            None if e.kind == AgentKind::Claude => Ok(false),
+            None => self.store().last_own_session(&e.name).map(|id| id.as_deref() == Some(session)),
+        };
+        let mut told = false;
+        for e in live.iter().filter(|e| e.live) {
+            told |= last(e).map_err(store_err)?;
+        }
+        let open = told
+            || live.iter().any(|e| e.live && e.session.as_deref() == Some(session))
             || self.held_with(session)
             || crate::server::sessions::claude_has_open(session);
         Ok(open.then(|| "It is still open in its terminal. Close it there first: two programs that write one session spoil it.".to_owned()))

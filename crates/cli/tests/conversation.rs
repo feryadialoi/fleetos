@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -200,6 +201,40 @@ fn a_session_goes_on_here_once_it_is_closed_in_its_terminal() {
     let w = resume(id).expect("go on")["name"].as_str().expect("a name").to_owned();
     assert_eq!(fleet.told(&w, "Hello again"), format!("one in {id}"));
     assert!(resume(id).is_err_and(|e| e.contains("goes on here already")), "opened twice");
+}
+
+// spec: conversation.AC-005
+#[test]
+fn a_session_is_offered_once_its_terminal_closed() {
+    let fleet = Fleet::new();
+    let id = "0198c0de-1111-7abc-8def-000000000002";
+    let offered = || fleet.call("sessions", json!({ "as": "human" })).expect("sessions").as_array().cloned().unwrap_or_default();
+    // A shell stands in for the agent: what this process asks is the person's.
+    let mut agent = Stopped(
+        Command::new("sh")
+            .args(["-c", "\"$0\" mcp --kind codex; exit", env!("CARGO_BIN_EXE_fleetos")])
+            .current_dir(fleet.cwd())
+            .env("FLEETOS_HOME", fleet.dir.path().join("h"))
+            .env_remove("FLEETOS_ENDPOINT")
+            .env_remove("FLEETOS_WORKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the agent"),
+    );
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } } });
+    writeln!(agent.0.stdin.as_mut().expect("stdin"), "{hello}").expect("initialize");
+    // Codex keeps no file that says what it has open: only its hooks tell it.
+    let turn = json!({ "pids": [agent.0.id()], "event": "active", "session": id, "title": "Fix the cart", "model": "gpt" });
+    wait_for("its hook", || fleet.call("nudge", turn.clone()).is_ok());
+    assert!(offered().is_empty(), "offered while it is open: {:?}", offered());
+    drop(agent.0.stdin.take());
+    wait_for("the offer", || offered().len() == 1);
+    let got = &offered()[0];
+    assert_eq!((&got["session"], &got["title"], &got["kind"]), (&json!(id), &json!("Fix the cart"), &json!("codex")));
+    assert_eq!(got["cwd"], json!(fleet.cwd().canonicalize().expect("its folder")));
+    assert!(fleet.call("sessions", json!({ "as": "codex.shop.1" })).is_err(), "an agent read them");
 }
 
 // spec: conversation.AC-008

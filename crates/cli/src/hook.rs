@@ -90,7 +90,7 @@ async fn take(
         return ExitCode::SUCCESS;
     }
     let explicit = clean_model(model.as_deref());
-    let mut title = None;
+    let (mut title, mut session) = (None, None);
     let model = if explicit.is_some() {
         // Agents write the hook's input JSON to stdin; drain it so their write never fails with a
         // broken pipe.
@@ -99,6 +99,8 @@ async fn take(
     } else if matches!(kind, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy) {
         let input = read_stdin_json().await;
         title = input.as_ref().and_then(|v| title_from_input(kind, v));
+        // Antigravity's hook names no session that its CLI takes back.
+        session = input.as_ref().filter(|_| kind != AgentKind::Agy).and_then(|v| v["session_id"].as_str().map(str::to_owned));
         input.and_then(|v| model_from_input(kind, &v))
     } else {
         std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
@@ -115,6 +117,9 @@ async fn take(
     }
     if let Some(title) = title {
         params["title"] = json!(title);
+    }
+    if let Some(session) = session {
+        params["session"] = json!(session);
     }
     let started = Instant::now();
     let answer = loop {

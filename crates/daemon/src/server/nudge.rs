@@ -162,6 +162,8 @@ pub(super) struct NudgeParams {
     model: Option<String>,
     /// What the agent calls this session, if the hook could read it.
     title: Option<String>,
+    /// The agent's own id of this session, if the hook was told it.
+    session: Option<String>,
 }
 
 
@@ -222,19 +224,20 @@ impl NudgeState {
         lock(&self.about).remove(name);
     }
 
-    /// Keep what is new in `got`; whether the title or the turn changed.
+    /// Keep what is new in `got`; whether the title, the session or the turn changed.
     pub(super) fn told(&self, name: &str, got: About) -> bool {
         let mut all = lock(&self.about);
         let had = all.entry(name.to_owned()).or_default();
         let was = had.clone();
         had.title = got.title.or(had.title.take());
+        had.session = got.session.or(had.session.take());
         if got.working.is_some() && got.working != had.working {
             // An agent that does not say when it was asked: the turn that was seen to end, ends now.
             let ended = || (had.working == Some(true)).then(OffsetDateTime::now_utc);
             had.since = got.since.or_else(ended);
             had.working = got.working;
         }
-        (&was.title, was.working) != (&had.title, had.working)
+        (&was.title, &was.session, was.working) != (&had.title, &had.session, had.working)
     }
 
     pub(super) fn about(&self, name: &str) -> About {
@@ -326,7 +329,7 @@ impl Daemon {
         }
         let told = |working| {
             let since = Some(OffsetDateTime::now_utc());
-            self.session_told(&name, About { title: p.title.clone(), working: Some(working), since });
+            self.session_told(&name, About { title: p.title.clone(), session: p.session.clone(), working: Some(working), since });
         };
         if p.event == NudgeEvent::Active {
             self.nudges.turn(&name, true);
