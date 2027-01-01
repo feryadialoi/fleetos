@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use fleetos_daemon::client::ClientError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -87,6 +88,18 @@ fn not_found() -> Response {
     sealed(StatusCode::NOT_FOUND, "Not found\n".into())
 }
 
+/// What the daemon's answer to a request for a page comes to. Only a refusal is a page that is
+/// not there: a daemon that does not answer is said, to someone who is allowed to know it has
+/// a page at all (a link is asked by anyone, and is given the 404 for it too).
+fn answered(got: Result<Value, ClientError>, signed_in: bool) -> Response {
+    match got {
+        Ok(v) => html_of(&v),
+        Err(ClientError::Rpc(_)) => not_found(),
+        Err(_) if signed_in => sealed(StatusCode::SERVICE_UNAVAILABLE, "FleetOS does not answer now. Reload this page in a moment.\n".into()),
+        Err(_) => not_found(),
+    }
+}
+
 fn html_of(answer: &Value) -> Response {
     match answer["html"].as_str() {
         Some(html) => sealed(StatusCode::OK, html.to_owned()),
@@ -139,10 +152,7 @@ async fn private(
             Err(_) => return not_found(),
         }
     }
-    match web.client.call("pages", params).await {
-        Ok(got) => html_of(&got),
-        Err(_) => not_found(),
-    }
+    answered(web.client.call("pages", params).await, true)
 }
 
 /// `GET /p/<secret>`: what the person shared, for anyone who has the link.
@@ -153,10 +163,7 @@ async fn shared(State(web): Shared, headers: HeaderMap, Path(secret): Path<Strin
     if !is_token(&secret, 64) {
         return not_found();
     }
-    match web.client.call("pages", json!({ "as": "human", "op": "get", "secret": secret })).await {
-        Ok(got) => html_of(&got),
-        Err(_) => not_found(),
-    }
+    answered(web.client.call("pages", json!({ "as": "human", "op": "get", "secret": secret })).await, false)
 }
 
 #[derive(Deserialize)]

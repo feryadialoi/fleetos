@@ -3,7 +3,7 @@
 An agent shows something as a page: a report, a mockup, a comparison. FleetOS keeps it and serves it where
 the person opens the web console, from any device. 兴来大人 asked for it on 2027-01-01, because Claude
 artifacts work for one kind of agent only. Approved from the mockup on the
-same day. Not built yet.
+same day. Built as below.
 
 ```mermaid
 flowchart LR
@@ -76,10 +76,26 @@ stateDiagram-v2
 
 ## API
 
-`publish` (any agent or the human): `{as, name, title, html}` (sent in parts of at most 1 MiB with `id` and `last`)
-gives `{id, version, url}`. `pages` (only the human): `{op: "list"}` gives `[{id, title, name, by, project, host, at, version,
-shared}]`; `{op: "get", id, version}`; `{op: "share", id, on}` gives `{link}`; `{op: "remove", id}`. Web: `GET /page/<id>` with the
-session, `GET /p/<secret>` without one. Event `page` with `{id, title, version}` on the maker's task.
+`publish` (any agent or the human): `{as, name, title, html}`. A page over 1 MiB goes in parts, each with the same `id`, its
+number `part` from 0, and `last` on the final one; parts out of order, or after a restart of fleetosd, are refused with
+`upload_lost` and nothing is kept. It gives `{id, version, title, url}`. Between computers it goes as the mesh request
+`page_publish`, and the server adds the computer's label to the team and the maker, so a laptop cannot overwrite a page kept
+by the server.
+
+`pages` (only the human): `{op: "list"}` gives `[{id, title, name, by, project, host, at, version, shared}]`;
+`{op: "get", id | secret, version, html}` gives the page, its `versions`, the `shown` version and its `link` when shared
+(`html: false` leaves the text out; a secret always shows the newest version); `{op: "share", id, on}` gives `{link}`;
+`{op: "remove", id}`. Web: `GET /page/<id>` with the session (a console opened with a key asks `POST /api/page/ticket` for a
+5 minute ticket for that one page and opens `/page/<id>?k=<ticket>`), `GET /p/<secret>` without one.
+
+Events: `page` with `{id, title, version}` on the maker's task when a version is made, and `page` with `{id, change}` when
+the person shares, unshares or deletes, so a second browser reads it again. The console stream tells a browser `pages: true`
+when one comes. Command: `fleetos publish <file> [--title] [--name]`. Tool: `fleetos_publish {file | html, name}`.
+
+## What it cannot stop
+
+A page is given no cookie, no key and no way out, but the browser lets a page send its own frame or window somewhere else
+(`location = ...`). It carries only what the page already holds, no cookie (the origin is opaque) and no referrer.
 
 ## Out of scope
 

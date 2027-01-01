@@ -739,8 +739,8 @@ fn tools() -> Value {
         ),
         tool(
             "fleetos_publish",
-            "Publish an HTML file as a page. The same name again is a new version. Answers its address.",
-            json!({ "file": s(), "html": text("The page itself, when there is no file."), "name": text("Lowercase; default from the file."), "title": s() }),
+            "Publish HTML as a page; the same name is a new version. Answers its address.",
+            json!({ "file": s(), "html": s(), "name": s() }),
             &[],
         ),
         tool(

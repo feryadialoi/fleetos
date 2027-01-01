@@ -28,6 +28,8 @@ const KEEP_WITHIN: Duration = Duration::from_secs(60);
 
 struct Upload {
     html: String,
+    /// The number the next part must have.
+    next: u32,
     at: Instant,
 }
 
@@ -38,7 +40,7 @@ pub(super) struct Uploads(Mutex<HashMap<String, Upload>>);
 impl Uploads {
     /// Add `part` from `who` to the page `id`. The whole page when this was its last part, and
     /// none while it waits for more. A call without an id is a whole page of one part.
-    fn take(&self, who: &str, id: Option<&str>, last: bool, part: String) -> Result<Option<String>, RpcError> {
+    fn take(&self, who: &str, id: Option<&str>, number: Option<u32>, last: bool, part: String) -> Result<Option<String>, RpcError> {
         if part.len() > MAX_PART {
             return Err(RpcError::app(
                 "part_too_big",
@@ -50,12 +52,25 @@ impl Uploads {
         };
         let mut open = self.0.lock().unwrap_or_else(|p| p.into_inner());
         open.retain(|_, u| u.at.elapsed() < PART_WITHIN);
+        let Some(number) = number else {
+            return Err(RpcError::invalid_params("a part of a page carries its number, from 0, as `part`"));
+        };
         let key = format!("{who}\n{id}");
+        // Parts come in order, from the first. One that does not follow what is here is of a page
+        // that was lost (fleetosd restarted, or it waited too long): never keep it as a whole page.
+        if open.get(&key).map_or(0, |u| u.next) != number {
+            open.remove(&key);
+            return Err(RpcError::app(
+                "upload_lost",
+                format!("part {number} of the page came, and the parts before it are not here: send the whole page again"),
+            ));
+        }
         if !open.contains_key(&key) && open.keys().filter(|k| k.starts_with(&format!("{who}\n"))).count() >= OPEN_UPLOADS {
             return Err(RpcError::app("too_many_uploads", "too many pages are half sent: finish one first"));
         }
-        let upload = open.entry(key.clone()).or_insert_with(|| Upload { html: String::new(), at: Instant::now() });
+        let upload = open.entry(key.clone()).or_insert_with(|| Upload { html: String::new(), next: 0, at: Instant::now() });
         upload.html.push_str(&part);
+        upload.next += 1;
         upload.at = Instant::now();
         if upload.html.len() > MAX_PAGE {
             open.remove(&key);
@@ -76,6 +91,8 @@ pub(super) struct PublishParams {
     /// Shared by the parts of one page.
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    part: Option<u32>,
     #[serde(default)]
     last: bool,
 }
@@ -149,7 +166,7 @@ impl Daemon {
 
     /// An agent or the person publishes a page.
     pub(super) async fn publish(self: &Arc<Self>, p: PublishParams) -> RpcResult {
-        let Some(html) = self.uploads.take(&p.caller, p.id.as_deref(), p.last, p.html)? else {
+        let Some(html) = self.uploads.take(&p.caller, p.id.as_deref(), p.part, p.last, p.html)? else {
             return Ok(json!({ "received": true }));
         };
         let title = self.page_checked(&p.name, p.title.as_deref(), &html)?;
@@ -236,7 +253,7 @@ impl Daemon {
             let req = json!({
                 "op": "page_publish", "by": w.by, "team": w.team, "project": w.project,
                 "name": call["name"], "title": call["title"], "html": call["html"],
-                "upload": call.get("id"), "last": call["last"] == json!(true),
+                "upload": call.get("id"), "part": call.get("part"), "last": call["last"] == json!(true),
             });
             let mut got = self.ask_host(server, &req, KEEP_WITHIN).await.map_err(|e| match e.reason() {
                 Some("host_unreachable") => RpcError::app(
@@ -263,7 +280,7 @@ impl Daemon {
         let html = text(&mut req, "html");
         let upload = req["upload"].as_str().map(str::to_owned);
         let who = format!("host:{from}");
-        let Some(html) = self.uploads.take(&who, upload.as_deref(), req["last"] == json!(true), html)? else {
+        let Some(html) = self.uploads.take(&who, upload.as_deref(), req["part"].as_u64().and_then(|n| u32::try_from(n).ok()), req["last"] == json!(true), html)? else {
             return Ok(json!({ "received": true }));
         };
         let (name, title) = (text(&mut req, "name"), text(&mut req, "title"));
@@ -278,6 +295,12 @@ impl Daemon {
     }
 
     /// `pages`: what the person does with them.
+    /// Tell every open console that a page changed in a way its maker did not make, so that a
+    /// second browser reads it again. It is the person's own act, not any agent's.
+    fn page_changed(self: &Arc<Self>, id: &str, what: &str) {
+        self.event(None, "human", "page", json!({ "id": id, "change": what }));
+    }
+
     pub(super) fn pages(self: &Arc<Self>, p: PagesParams) -> RpcResult {
         human_only(&p.caller)?;
         let store = self.store();
@@ -320,12 +343,16 @@ impl Daemon {
                     }
                     None
                 };
+                drop(store);
+                self.page_changed(&id, if on { "shared" } else { "private" });
                 Ok(json!({ "link": link }))
             }
             Op::Remove { id } => {
                 if !store.page_remove(&id).map_err(store_err)? {
                     return Err(unknown(&id));
                 }
+                drop(store);
+                self.page_changed(&id, "removed");
                 Ok(json!({ "removed": true }))
             }
         }

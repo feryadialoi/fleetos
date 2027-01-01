@@ -99,8 +99,8 @@ fn parts(html: &str) -> Vec<&str> {
 }
 
 /// The calls that publish `html`, in the order to make them, each without `as`. A page of
-/// at most one part is one call; a larger one is several that share an `id`, the last with
-/// `last` set. `id` must be new for each publish.
+/// at most one part is one call; a larger one is several that share an `id` and number their
+/// `part` from 0, the last with `last` set. `id` must be new for each publish.
 pub fn calls(name: &str, title: Option<&str>, html: &str, id: &str) -> Result<Vec<Value>, String> {
     check_name(name)?;
     check_html(html)?;
@@ -113,7 +113,7 @@ pub fn calls(name: &str, title: Option<&str>, html: &str, id: &str) -> Result<Ve
     Ok(whole
         .into_iter()
         .enumerate()
-        .map(|(n, part)| json!({ "name": name, "title": title, "html": part, "id": id, "last": n + 1 == count }))
+        .map(|(n, part)| json!({ "name": name, "title": title, "html": part, "id": id, "part": n, "last": n + 1 == count }))
         .collect())
 }
 
@@ -135,11 +135,11 @@ mod tests {
     fn only_html_of_a_fitting_size_is_a_page() {
         assert_eq!(check_html("<!doctype html><p>hi"), Ok(()));
         assert_eq!(check_html("\u{feff}  <p>hi"), Ok(()));
-        assert!(check_html("just words").unwrap_err().contains("not HTML"));
+        assert!(check_html("just words").expect_err("not html").contains("not HTML"));
         assert!(check_html("{\"a\":1}").is_err());
         assert!(check_html("<p>a\0b").is_err());
         let big = format!("<p>{}", "x".repeat(MAX_PAGE));
-        assert!(check_html(&big).unwrap_err().contains("5 MiB"));
+        assert!(check_html(&big).expect_err("too big").contains("5 MiB"));
     }
 
     #[test]
@@ -171,6 +171,7 @@ mod tests {
         let joined: String = many.iter().map(|c| c["html"].as_str().expect("part")).collect();
         assert_eq!(joined, html);
         assert!(many.iter().all(|c| c["html"].as_str().expect("part").len() <= MAX_PART));
+        assert!(many.iter().enumerate().all(|(n, c)| c["part"] == json!(n)));
         let last: Vec<bool> = many.iter().map(|c| c["last"] == json!(true)).collect();
         assert_eq!(last.iter().filter(|l| **l).count(), 1);
         assert!(last[last.len() - 1]);
