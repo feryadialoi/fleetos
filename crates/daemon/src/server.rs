@@ -19,6 +19,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod alerts;
 mod check;
 mod control;
 mod desk;
@@ -718,6 +719,7 @@ impl Daemon {
             "changes" => self.changes(params(req.params)?).await,
             "talk" => self.talk(&params(req.params)?),
             "handled" => self.handled(),
+            "alerts" => self.alerts(params(req.params)?).await,
             "usage" => self.usage(),
             "computer" => self.computer(),
             "leave" => self.leave(req.params["label"].as_str().unwrap_or("")).await,
