@@ -88,9 +88,9 @@ function alertsView(box) {
     let r = rows.get(d.id);
     if (!r) {
       r = { name: h('span', { class: 'alerts-name' }), last: h('span', { class: 'alerts-last' }), note: h('span', { class: 'alerts-note', role: 'status' }) };
-      r.tryBtn = btn('Send a try', () => trying(d.id, r), 'ds-btn-ghost');
-      r.removeBtn = btn('Remove', () => removing(d.id, r), 'ds-btn-ghost');
-      r.li = h('li', { class: 'alerts-device' }, r.name, r.last, r.tryBtn, r.removeBtn, r.note);
+      r.tryBtn = btn('Send a try', () => trying(d.id, r));
+      r.removeBtn = btn('Remove', () => removing(d.id, r));
+      r.li = h('li', { class: 'alerts-device' }, r.name, r.last, h('span', { class: 'alerts-actions' }, r.tryBtn, r.removeBtn), r.note);
       rows.set(d.id, r);
     }
     set(r.name, d.id === alertsId() ? `${d.name} (this device)` : d.name);
@@ -156,8 +156,8 @@ function alertsView(box) {
     toggle.disabled = true;
     say('');
     try {
-      if (on) { await turnOff(); say('Alerts are off for this device.'); }
-      else { await turnOn(); say('Alerts are on for this device. Press "Send a try" to see one.'); }
+      if (on) await turnOff();
+      else { await turnOn(); say('Press "Send a try" to see one.'); }
     } catch (e) {
       say(alertsWhy(e), true);
     } finally {
@@ -187,7 +187,7 @@ function alertsView(box) {
     try {
       await call('alerts', { op: 'remove', id });
       // Its own browser stops too, when this is it.
-      if (id === alertsId()) await leave();
+      if (id === alertsId()) { await leave(); say(''); }
     } catch (e) {
       set(r.note, e.message);
       r.note.classList.add('bad');
