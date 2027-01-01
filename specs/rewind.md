@@ -37,3 +37,24 @@ flowchart LR
 
 `rewind` (only the human): `{op: "look", task, seq}` gives `{files: [path], left: [{path, why}], kept: bool, why}`;
 `{op: "go", task, seq}` gives `{text, undo}`; `{op: "undo", undo}`.
+
+## As built
+
+- Files are kept before and after each turn, and when something is said into a running one. The end is what
+  tells apart what the agent changed from what was changed between its turns. A file is "changed by somebody
+  else" when it was changed between its turns, after its last one, or by another agent whose turn ran at the
+  same time. A turn that was cut off (FleetOS stopped) has no end: what changed in it is left and named.
+- Keeping takes at most 10 seconds. Not kept: a file over 20 MiB (named when it matters), more than 100,000
+  files, more than 1 GiB of new content. A folder inside that is a repository of its own, or a submodule, is
+  not looked into. No filter, end-of-line rule or hook of the repository runs. The kept files are commits
+  under `refs/fleetos/`, which `git push --mirror` would send along.
+- The session is not cut: every agent gets a new session with the earlier words, with the next message. A
+  program's session is only cut where that is certain, and so far it is for none.
+- `look` on the message that was just gone back to gives `undo`, so a page opened again can still offer it.
+  `go` also gives `files` and `left`, and `undo` gives `left` and `why`. A message that was gone back past is
+  refused. Pressing `go` twice, or again after FleetOS stopped in the middle, finishes the same going back.
+- Undoing after going back twice in a row takes back both. If the earlier session can no longer be opened, a
+  new one gets the earlier words, and the page says so.
+- Only messages of tasks and what was said into them. Words typed in an agent's own terminal have no kept
+  files.
+- The Web: `POST /api/rewind` `{agent, op, task, seq, undo}`.

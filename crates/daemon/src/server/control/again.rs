@@ -11,7 +11,7 @@ use crate::server::owner::human_only;
 pub(in crate::server) struct Again {
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// The session it goes on with; none is the one it has.
+    /// The session it goes on with; none is the one it has, and an empty one a new session.
     pub session: Option<String>,
 }
 
@@ -129,7 +129,7 @@ impl Daemon {
         row.model.clone_from(&again.model);
         row.effort.clone_from(&again.effort);
         if again.session.is_some() {
-            row.session = again.session;
+            row.session = again.session.filter(|s| !s.is_empty());
         }
         self.store().insert_worker(&row).map_err(|e| e.to_string())?;
         let choice = ModelChoice { tier: None, model: row.model.clone(), effort: row.effort.clone() };

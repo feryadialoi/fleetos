@@ -143,6 +143,7 @@ const SHIP_CSS: &str = include_str!("../web/ship.css");
 mod pages;
 mod files;
 mod search;
+mod rewind;
 
 #[derive(Default)]
 struct Live {
@@ -1582,6 +1583,7 @@ fn router(web: Arc<Web>) -> Router {
         .merge(pages::routes())
         .merge(files::routes())
         .merge(search::routes())
+        .merge(rewind::routes())
         .with_state(web)
 }
 

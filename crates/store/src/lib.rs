@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 mod alerts;
 pub use alerts::Device;
+mod rewind;
 mod search;
+pub use rewind::{Rewind, Turn};
 pub use search::Found;
 
 #[derive(Debug, thiserror::Error)]
@@ -768,6 +770,7 @@ impl Store {
         conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
         search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 
@@ -777,6 +780,7 @@ impl Store {
         conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
         search::prepare(&conn)?;
+        rewind::prepare(&conn)?;
         Ok(Store { conn })
     }
 

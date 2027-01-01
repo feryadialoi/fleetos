@@ -17,7 +17,9 @@ use super::*;
 
 mod again;
 mod starting;
+mod rewind;
 pub(super) use again::Again;
+pub(super) use rewind::{RewindParams, RewindState};
 
 /// What a worker is told when it asks for approval and no turn of a task is running.
 const NO_TASK_TO_ASK_FOR: &str = "No task is running and no person typed this turn, so nobody \
@@ -2084,12 +2086,14 @@ impl Daemon {
         } else {
             fleetos_workers::spawn(&spec)
         };
-        let handle = started.map_err(|e| {
+        let mut handle = started.map_err(|e| {
             RpcError::app(
                 "spawn_failed",
                 format!("cannot start {}: {e}", spec.program),
             )
         })?;
+        // Its prompts go by way of the task that keeps its files first (specs/rewind.md).
+        handle.commands = self.keeping(row.name.clone(), row.cwd.clone().into(), handle.commands);
         let info = WorkerInfo {
             name: row.name.clone(),
             kind: row.kind,
@@ -2173,6 +2177,7 @@ impl Daemon {
         let worker = row.name.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
+                d.keep_end(&worker, &ev).await;
                 d.clone().on_worker_event(&worker, ev);
             }
             d.activity_ended();
@@ -3053,7 +3058,7 @@ impl Daemon {
     }
 
     /// Start the next queued task if the worker is ready and idle.
-    fn start_next(self: &Arc<Self>, name: &str) {
+    pub(super) fn start_next(self: &Arc<Self>, name: &str) {
         let (task, wall, commands) = {
             let mut workers = self.workers();
             let Some(w) = workers.get_mut(name) else {
@@ -4249,7 +4254,7 @@ impl Daemon {
         started_at: OffsetDateTime,
         before: Option<OffsetDateTime>,
     ) -> Result<Option<(usize, usize)>, RpcError> {
-        let mut store = self.store();
+        let store = self.store();
         // With an age, only a recorded exit that old will do: just after its name is free,
         // an exit is not recorded yet.
         if let Some(before) = before {
@@ -4261,7 +4266,9 @@ impl Daemon {
         if store.worker_has_successor(name).map_err(store_err)? {
             return Ok(None);
         }
-        store.prune_worker(name, started_at).map(Some).map_err(store_err)
+        drop(store);
+        self.forget_kept(name)?;
+        self.store().prune_worker(name, started_at).map(Some).map_err(store_err)
     }
 }
 
@@ -4449,6 +4456,7 @@ pub(super) mod tests {
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
             uploads: Default::default(),
+            rewinding: Default::default(),
         })
     }
 

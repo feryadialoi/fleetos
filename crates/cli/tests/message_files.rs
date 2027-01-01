@@ -267,3 +267,28 @@ fn the_page_gets_pictures_as_pictures_and_anything_that_could_run_as_a_download(
     let (status, _, _) = ask(host, "wrong", "GET", "/api/file?id=0", b"");
     assert_eq!(status, 401);
 }
+
+#[test]
+fn an_upload_cut_off_a_wrong_type_and_a_name_with_folders_are_harmless() {
+    let f = Fleet::new();
+    let worker = f.spawn();
+    let put = |name: &str, bytes: &[u8], last: bool| {
+        let p = json!({ "as": "human", "op": "put", "name": name, "data": STANDARD.encode(bytes), "last": last });
+        f.call("files", p).expect("put")
+    };
+    let cut = put("half.txt", b"half", false)["id"].clone();
+    let p = json!({ "as": "human", "worker": worker, "prompt": "x", "files": [cut] });
+    assert!(f.call("dispatch", p).is_err(), "an unfinished file was sent");
+    for id in [json!("no-such-file"), json!("../../etc/passwd")] {
+        let p = json!({ "as": "human", "worker": worker, "prompt": "x", "files": [id] });
+        assert!(f.call("dispatch", p).is_err(), "{id}");
+    }
+    // The type is what the bytes are, not what the name says.
+    let not = put("shot.png", b"#!/bin/sh\nrm -rf /\n", true);
+    assert_ne!(not["type"], "image/png", "{not}");
+    let named = put("../../../.ssh/authorized keys", b"k", true);
+    let name = named["name"].as_str().expect("a name");
+    assert!(!name.contains('/') && !name.starts_with('.'), "{named}");
+    let kept = f.path("h").join("files").join(named["id"].as_str().expect("id")).join(name);
+    assert_eq!(std::fs::read(kept).expect("kept in its own folder"), b"k");
+}
