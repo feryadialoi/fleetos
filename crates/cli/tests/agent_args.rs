@@ -225,6 +225,19 @@ fn a_terminal_worker_gets_terminal_args_too() {
     assert_eq!(got, ["acp", "--nickname", "Long"]);
 }
 
+// spec: agent-args.AC-007
+#[test]
+fn options_of_the_real_program_start_it_with_its_screen() {
+    let f = Fleet::new("");
+    let _d = f.daemon();
+    let started = |more: Value| f.starts(&name_of(&f.spawn("agentos", more).expect("spawn")), 1).remove(0);
+    let got = started(json!({ "args": ["--mascot", "red"] }));
+    assert_eq!(got[0], "chat", "{got:?}");
+    assert!(ends_with(&got, &["--mascot", "red"]), "{got:?}");
+    assert_eq!(started(json!({ "interactive": false, "args": ["--nickname", "Wei"] }))[0], "acp");
+    assert_eq!(started(json!({}))[0], "acp", "without options config.toml decides");
+}
+
 // spec: agent-args.AC-003
 #[test]
 fn every_later_start_of_a_worker_has_its_options() {

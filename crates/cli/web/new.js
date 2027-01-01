@@ -28,7 +28,8 @@ function composer() {
   const FIRST = ['Now', 'Every day', 'Weekdays', 'When CI fails'];
   const LATER = [{ group: 'At a time' }, ...['Every hour', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'].map((v) => ({ value: v, text: v })),
     { group: 'When something happens' }, ...Object.keys(TRIGGERS).filter((t) => !FIRST.includes(t)).map((v) => ({ value: v, text: v }))];
-  let days = 'Now', several = false, picked = false, heard = false, own = false, aimed = null;
+  const failed = h('p', { class: 'form-error', role: 'alert' });
+  let days = 'Now', starting = false, several = false, picked = false, heard = false, own = false, aimed = null;
 
   const said = h('textarea', { class: 'ds-input what', 'aria-label': 'What to do', placeholder: 'Such as: fix the login test that fails sometimes', oninput: listen,
     onkeydown: (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit(); } } });
@@ -51,7 +52,7 @@ function composer() {
   let asksArgs = false;
   const form = h('form', { class: 'page compose', 'aria-label': 'New work' }, back(), h('h2', {}, 'What do you want done?'), said, h('div', { class: 'beside-work' }, beside),
     h('h3', {}, 'Where'), where.el, h('h3', {}, 'Who does it'), how, h('div', { class: 'opts agents' }, kinds, picker.button), h('div', { class: 'beside-work' }, options), extra.el, whenBox,
-    h('div', { class: 'go' }, sum, more, go));
+    failed, h('div', { class: 'go' }, sum, more, go));
 
   filesConnect(beside, form);
 
@@ -107,7 +108,7 @@ function composer() {
     const place = where.cwd() ? `in ${where.name()}${board.computers.length > 1 ? ` on ${pc(where.host())}` : ''}` : '', who = picker.name();
     set(sum, !where.cwd() ? 'Choose a folder first.' : several ? `${who} plans the steps ${place}. Nothing starts before you agree.`
       : days === 'Now' ? `${who} starts ${place} now.` : `${who} works ${place}, ${days[0].toLowerCase()}${days.slice(1).replace(/^hen ci/i, 'hen CI')}${atTime() ? ` at ${clock.value}` : ''}.`);
-    set(go, several ? 'Make the plan' : days === 'Now' ? 'Start' : 'Turn it on');
+    set(go, starting ? 'Starting' : several ? 'Make the plan' : days === 'Now' ? 'Start' : 'Turn it on');
   }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -119,10 +120,15 @@ function composer() {
     if (!starts() && filesCount(beside)) { toast('Files go only with work that one agent starts now. Take them out first.', true); return; }
     let args = [];
     if (starts() && asksArgs) try { args = extra.value(); } catch { return; }
+    set(failed, '');
+    starting = true;
+    draw();
     const got = await act(go, async () => post('/api/start', { goal: (time && time.rest) || text, cwd: where.cwd(), host: where.host() || null, ...picker.value(), plan: several,
       ...(filesCount(beside) ? { files: await filesOf(beside, '', where.host() || '') } : {}), ...(args.length ? { args } : {}),
-      on: on ? { event: on, files: on === 'files' ? which.value.trim() || null : null } : null, when: several || on || days === 'Now' ? null : atTime() ? `${days} at ${clock.value}` : days }),
+      on: on ? { event: on, files: on === 'files' ? which.value.trim() || null : null } : null, when: several || on || days === 'Now' ? null : atTime() ? `${days} at ${clock.value}` : days }).catch((e) => { set(failed, e.message); throw e; }),
     several ? 'An agent makes the plan' : days === 'Now' ? 'It has started' : 'It is on');
+    starting = false;
+    draw();
     if (!got) return;
     said.value = '';
     which.value = '';

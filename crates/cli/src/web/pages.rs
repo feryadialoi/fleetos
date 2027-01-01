@@ -20,10 +20,7 @@ use fleetos_daemon::client::ClientError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Access, Shared, Web, asset, error, new_token};
-
-const PAGES_JS: &str = include_str!("../../web/pages.js");
-const PAGES_CSS: &str = include_str!("../../web/pages.css");
+use super::{Access, Shared, Web, error, new_token};
 
 /// What a page may do: nothing outside itself. `sandbox` without `allow-same-origin` gives it
 /// an opaque origin, also when it is the top page; without `allow-top-navigation`,
@@ -42,21 +39,9 @@ static TICKETS_GIVEN: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::ne
 
 pub fn routes() -> Router<Arc<Web>> {
     Router::new()
-        .route("/pages.js", get(|s, h| script(s, h, "pages.js")))
-        .route("/pages.css", get(|s, h| script(s, h, "pages.css")))
         .route("/page/{id}", get(private))
         .route("/p/{secret}", get(shared))
         .route("/api/page/ticket", post(ticket))
-}
-
-async fn script(State(web): Shared, headers: HeaderMap, which: &'static str) -> Response {
-    if let Err(code) = web.own_host(&headers) {
-        return code.into_response();
-    }
-    match which {
-        "pages.js" => asset("text/javascript; charset=utf-8", PAGES_JS),
-        _ => asset("text/css; charset=utf-8", PAGES_CSS),
-    }
 }
 
 /// A page's HTML, or the 404, with the headers every answer here has.

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::events::{model_name, relative};
+use crate::board::who;
+use crate::events::relative;
 use crate::work::verb;
 
 /// The most files of a search that are listed.
@@ -106,7 +107,10 @@ impl Talk<'_> {
             "approval_blocked" => self.of_tool(data, json!({ "how": "Not allowed: nobody was there to ask" })),
             "check" => self.add(e, "check", json!({ "passed": data["passed"] == json!(true), "text": text("output") })),
             "turn_ended" => self.turn_ended(e, text("outcome"), text("text")),
-            "model_changed" => self.note(e, format!("From here on it runs {}", model_name(data["model"].as_str()))),
+            "model_changed" => {
+                let kind = e["worker"].as_str().and_then(|w| w.split('.').next()).unwrap_or("");
+                self.note(e, format!("From here on it runs {}", who(kind, text("model"))));
+            }
             // `gone`: from that message up to here it knows nothing any more; `undid`: again it does.
             "went_back" => self.add(e, "note", json!({ "text": text("text"), "gone": data["from"], "undid": data["undid"] })),
             "stalled" => self.note(e, text("note")),

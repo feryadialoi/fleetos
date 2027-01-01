@@ -5,28 +5,16 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Shared, Web, asset, error};
-
-const JS: &str = include_str!("../../web/rewind.js");
-const CSS: &str = include_str!("../../web/rewind.css");
+use super::{Shared, Web, error};
 
 pub fn routes() -> Router<Arc<Web>> {
     Router::new()
-        .route("/rewind.js", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/javascript; charset=utf-8", JS) }))
-        .route("/rewind.css", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/css; charset=utf-8", CSS) }))
         .route("/api/rewind", post(rewind))
-}
-
-fn part(web: &Web, headers: &HeaderMap, kind: &'static str, body: &'static str) -> Response {
-    match web.own_host(headers) {
-        Ok(()) => asset(kind, body),
-        Err(code) => code.into_response(),
-    }
 }
 
 #[derive(Deserialize)]

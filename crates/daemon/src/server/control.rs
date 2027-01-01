@@ -1587,6 +1587,10 @@ impl Daemon {
                 AgentKind::with_terminal()
             )));
         }
+        // Without its screen an ACP agent is another command of its program, which does not know
+        // the options of the one people use (specs/agent-args.md R-007).
+        let screen = p.kind.agent().terminal && p.kind.agent().driver == fleetos_proto::agent::Driver::Acp;
+        let interactive = p.interactive.or((screen && p.args.as_ref().is_some_and(|a| !a.is_empty())).then_some(true));
         // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md).
         let mcp_all = match p.mcp.as_deref() {
             None | Some("") | Some("all") => true,
@@ -1637,7 +1641,7 @@ impl Daemon {
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
         let mut out =
-            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, p.interactive, mcp_all, None, p.args.unwrap_or_default())?)?;
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode, named, interactive, mcp_all, None, p.args.unwrap_or_default())?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = crate::agents::notes(kind);
         if unmapped {

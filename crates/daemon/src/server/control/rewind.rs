@@ -439,6 +439,7 @@ impl Daemon {
         let now = self.go_again(&worker, fresh)?;
         self.store().add_rewind(&record, &words).map_err(store_err)?;
         self.store().worker_no_session(&worker).map_err(store_err)?;
+        self.store().mark_handled_from(&worker, seq, OffsetDateTime::now_utc()).map_err(store_err)?;
         let mut left = plan.left;
         if let Some(root) = &plan.root {
             left.extend(self.apply(root, &plan.changes).await);

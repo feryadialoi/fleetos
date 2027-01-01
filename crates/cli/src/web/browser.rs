@@ -16,10 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use super::{Shared, Web, asset, over};
-
-const BROWSER_JS: &str = include_str!("../../web/browser.js");
-const BROWSER_CSS: &str = include_str!("../../web/browser.css");
+use super::{Shared, Web, over};
 
 /// Frame kinds (crates/daemon/src/server/browser.rs).
 const PICTURE: u8 = 0;
@@ -32,19 +29,6 @@ const MOST_COMMAND: usize = 64 * 1024;
 pub fn routes() -> Router<Arc<Web>> {
     Router::new()
         .route("/api/browser", get(browser_ws))
-        .route("/browser.js", get(|s, h| file(s, h, true)))
-        .route("/browser.css", get(|s, h| file(s, h, false)))
-}
-
-async fn file(State(web): Shared, headers: HeaderMap, script: bool) -> Response {
-    if let Err(code) = web.own_host(&headers) {
-        return code.into_response();
-    }
-    if script {
-        asset("text/javascript; charset=utf-8", BROWSER_JS)
-    } else {
-        asset("text/css; charset=utf-8", BROWSER_CSS)
-    }
 }
 
 #[derive(Deserialize)]

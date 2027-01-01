@@ -2087,6 +2087,17 @@ impl Store {
         )? == 1)
     }
 
+    /// Mark the work of `worker` from the event `seq` on as handled: the person went back to
+    /// before it, so nothing of it waits for them.
+    pub fn mark_handled_from(&self, worker: &str, seq: i64, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO handled (what, at)
+             SELECT DISTINCT 'task:' || task, ?3 FROM events WHERE worker = ?1 AND seq >= ?2 AND task IS NOT NULL",
+            params![worker, seq, ts(now)?],
+        )?;
+        Ok(())
+    }
+
     /// The last `limit` things handled, newest first.
     pub fn handled(&self, limit: u32) -> Result<Vec<String>> {
         let mut st = self

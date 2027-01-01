@@ -13,10 +13,7 @@ use fleetos_daemon::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Shared, Web, asset, error};
-
-const JS: &str = include_str!("../../web/search.js");
-const CSS: &str = include_str!("../../web/search.css");
+use super::{Shared, Web, error};
 
 const MOST: usize = 50;
 /// How long a joined computer has to answer before it is said to be away.
@@ -24,16 +21,7 @@ const WAIT: Duration = Duration::from_secs(5);
 
 pub fn routes() -> Router<Arc<Web>> {
     Router::new()
-        .route("/search.js", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/javascript; charset=utf-8", JS) }))
-        .route("/search.css", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/css; charset=utf-8", CSS) }))
         .route("/api/search", get(search))
-}
-
-fn part(web: &Web, headers: &HeaderMap, kind: &'static str, body: &'static str) -> Response {
-    match web.own_host(headers) {
-        Ok(()) => asset(kind, body),
-        Err(code) => code.into_response(),
-    }
 }
 
 #[derive(Deserialize)]

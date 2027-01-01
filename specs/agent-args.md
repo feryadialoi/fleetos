@@ -53,6 +53,11 @@ flowchart LR
 - R-006: They are shown with the worker in `fleetos_status` and recorded with its start. A spawn on another computer sends them there;
   one with an older FleetOS says that it has to be updated, and does not start the agent without them.
   - AC-006: Given two paired computers, when a worker is spawned on the other with options, then its program there gets them.
+- R-007: An agent that without its screen is another command of its program (`agentos acp`, `agy`) starts with its real screen
+  when it is given options, unless it was asked to be headless. config.toml's `[workers] terminal` does not have to name it.
+  Why: `--mascot` is an option of `agentos` and not of `agentos acp`, so from the page it could never work.
+  - AC-007: Given a config.toml with no terminal kinds, when an AgentOS worker is spawned with `--mascot red` and nothing else
+    is said, then it runs in a terminal with it; with `interactive: false` it runs headless.
 
 ## API
 

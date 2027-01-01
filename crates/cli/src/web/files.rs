@@ -18,9 +18,6 @@ use serde_json::{Value, json};
 
 use super::{Shared, Web, asset, error};
 
-const JS: &str = include_str!("../../web/files.js");
-const CSS: &str = include_str!("../../web/files.css");
-
 const MAX_BYTES: usize = 10 << 20;
 /// A piece of one `put`: under a frame of the mesh with room to spare.
 const PIECE: usize = 512 << 10;
@@ -29,16 +26,7 @@ const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp
 
 pub fn routes() -> Router<Arc<Web>> {
     Router::new()
-        .route("/files.js", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/javascript; charset=utf-8", JS) }))
-        .route("/files.css", get(|State(web): Shared, headers: HeaderMap| async move { part(&web, &headers, "text/css; charset=utf-8", CSS) }))
         .route("/api/file", get(read).post(put).layer(DefaultBodyLimit::max(MAX_BYTES + 1)))
-}
-
-fn part(web: &Web, headers: &HeaderMap, kind: &'static str, body: &'static str) -> Response {
-    match web.own_host(headers) {
-        Ok(()) => asset(kind, body),
-        Err(code) => code.into_response(),
-    }
 }
 
 #[derive(Deserialize)]

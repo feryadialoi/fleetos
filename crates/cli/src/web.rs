@@ -67,11 +67,25 @@ const PICKER_JS: &str = include_str!("../web/picker.js");
 const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
-const ARGS_JS: &str = include_str!("../web/args.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
 const TERMINAL_JS: &str = include_str!("../web/terminal.js");
 /// More files of the page, each served under its own name.
-const PAGE: [(&str, &str); 7] = [
+const PAGE: [(&str, &str); 22] = [
+    ("args.js", include_str!("../web/args.js")),
+    ("alerts.js", include_str!("../web/alerts.js")),
+    ("alerts.css", include_str!("../web/alerts.css")),
+    ("browser.js", include_str!("../web/browser.js")),
+    ("browser.css", include_str!("../web/browser.css")),
+    ("files.js", include_str!("../web/files.js")),
+    ("files.css", include_str!("../web/files.css")),
+    ("pages.js", include_str!("../web/pages.js")),
+    ("pages.css", include_str!("../web/pages.css")),
+    ("rewind.js", include_str!("../web/rewind.js")),
+    ("rewind.css", include_str!("../web/rewind.css")),
+    ("search.js", include_str!("../web/search.js")),
+    ("search.css", include_str!("../web/search.css")),
+    ("ship.js", include_str!("../web/ship.js")),
+    ("ship.css", include_str!("../web/ship.css")),
     ("tools.js", include_str!("../web/tools.js")),
     ("talk.js", include_str!("../web/talk.js")),
     ("notes.js", include_str!("../web/notes.js")),
@@ -80,8 +94,6 @@ const PAGE: [(&str, &str); 7] = [
     ("nav.js", include_str!("../web/nav.js")),
     ("work.css", include_str!("../web/work.css")),
 ];
-const ALERTS_JS: &str = include_str!("../web/alerts.js");
-const ALERTS_CSS: &str = include_str!("../web/alerts.css");
 /// What a browser asks for without signing in, so that it can install the page and run its alerts.
 const SW_JS: &str = include_str!("../web/sw.js");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
@@ -139,8 +151,6 @@ mod alerts;
 mod browser;
 mod door;
 mod ship;
-const SHIP_JS: &str = include_str!("../web/ship.js");
-const SHIP_CSS: &str = include_str!("../web/ship.css");
 mod pages;
 mod files;
 mod search;
@@ -509,13 +519,8 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "plans.js" => asset("text/javascript; charset=utf-8", PLANS_JS),
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
-        "args.js" => asset("text/javascript; charset=utf-8", ARGS_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
         "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
-        "ship.js" => asset("text/javascript; charset=utf-8", SHIP_JS),
-        "ship.css" => asset("text/css; charset=utf-8", SHIP_CSS),
-        "alerts.js" => asset("text/javascript; charset=utf-8", ALERTS_JS),
-        "alerts.css" => asset("text/css; charset=utf-8", ALERTS_CSS),
         "sw.js" => asset("text/javascript; charset=utf-8", SW_JS),
         "manifest.webmanifest" => asset("application/manifest+json", MANIFEST),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
@@ -906,6 +911,10 @@ fn plainly(why: String) -> String {
         "You have as many agents open as one may have. Close one that waits for work, or allow more on the page Computers.".into()
     } else if why.contains("machine_limit") {
         "That computer has as many agents open as it may. Close one that waits for work, or allow more on the page Computers.".into()
+    } else if why.contains("no open approval") {
+        "That was answered already.".into()
+    } else if why.starts_with("cannot reach fleetosd") {
+        "FleetOS is starting again, or it was stopped. This page goes on by itself when it is back.".into()
     } else {
         why
     }
@@ -1538,13 +1547,8 @@ fn router(web: Arc<Web>) -> Router {
         .route("/plans.js", get(|s, h| static_file(s, h, "plans.js")))
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
-        .route("/args.js", get(|s, h| static_file(s, h, "args.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
         .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
-        .route("/ship.js", get(|s, h| static_file(s, h, "ship.js")))
-        .route("/ship.css", get(|s, h| static_file(s, h, "ship.css")))
-        .route("/alerts.js", get(|s, h| static_file(s, h, "alerts.js")))
-        .route("/alerts.css", get(|s, h| static_file(s, h, "alerts.css")))
         .route("/sw.js", get(|s, h| static_file(s, h, "sw.js")))
         .route("/manifest.webmanifest", get(|s, h| static_file(s, h, "manifest.webmanifest")))
         .route("/logo/{name}", get(logo))
@@ -1615,6 +1619,8 @@ mod tests {
     fn a_full_fleet_says_what_to_do() {
         let said = plainly("supervisor_limit: human has 6 live workers, and max_workers_per_supervisor is 6".into());
         assert!(said.contains("Close one") && !said.contains('_'), "{said}");
+        assert_eq!(plainly("no open approval 01a2".into()), "That was answered already.");
+        assert!(!plainly("cannot reach fleetosd at /h/fleetosd.sock: gone".into()).contains(".sock"));
         assert_eq!(plainly("no folder".into()), "no folder");
     }
 

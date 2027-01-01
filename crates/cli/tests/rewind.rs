@@ -314,6 +314,9 @@ fn going_back_twice_goes_as_far_as_both() {
     let _three = f.task(&w, "CHARLIE");
     // Back to the second, then at once further back to the first.
     f.go(&two).expect("go");
+    let handled = |at: &(Value, Value)| f.call("handled", json!({ "as": "human" })).expect("handled").to_string().contains(at.0.as_str().expect("id"));
+    assert!(!handled(&one), "work before it still waits to be looked at");
+    assert!(handled(&two), "work that is gone waits for nobody");
     let gone = f.go(&one).expect("further");
     assert_eq!(gone["left"], json!([]), "{gone}");
     assert_eq!(f.text("a.txt").as_deref(), Some("start"), "{gone}");
