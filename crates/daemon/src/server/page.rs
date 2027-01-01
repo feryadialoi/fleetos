@@ -98,6 +98,16 @@ impl Daemon {
         self.cfg.login.ready(|name| std::env::var(name).ok())
     }
 
+    /// Where this computer's page is, for the address of a page made here: its sign-in address,
+    /// or the one it serves standalone. None while it serves none.
+    pub(super) fn page_address(&self) -> Option<String> {
+        if let Ok(Some(l)) = self.login() {
+            return Some(l.url);
+        }
+        let open = self.page.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.as_ref().map(|o| format!("http://localhost:{}", o.port))
+    }
+
     /// Close the page; what it had open ends with it.
     pub(super) fn close_page(&self) {
         *self.page.open.lock().unwrap_or_else(PoisonError::into_inner) = None;

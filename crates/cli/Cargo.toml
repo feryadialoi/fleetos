@@ -38,6 +38,7 @@ base64 = "0.23"
 chrono = "0.4"
 portable-pty = "0.9"
 rsa = "0.9"
+tokio-tungstenite = "0.29"
 fleetos-adapters.workspace = true
 fleetos-store.workspace = true
 serde_json.workspace = true

@@ -54,6 +54,7 @@ const FEED_WAIT_S: u64 = 30;
 /// The daemon methods the page may call by name, besides reading.
 const CALLS: [&str; 10] =
     ["approve", "cancel", "handle", "kill", "model", "plan", "resume", "schedule", "settings", "unpair"];
+const CALLS: [&str; 9] = ["approve", "cancel", "handle", "kill", "pages", "plan", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -130,6 +131,7 @@ mod door;
 mod ship;
 const SHIP_JS: &str = include_str!("../web/ship.js");
 const SHIP_CSS: &str = include_str!("../web/ship.css");
+mod pages;
 
 #[derive(Default)]
 struct Live {
@@ -386,6 +388,8 @@ impl Web {
         let before = got.len();
         got.retain(|e| e["kind"] != json!("agents_changed"));
         let agents = (got.len() < before).then(|| label.unwrap_or(""));
+        // A page came (specs/pages.md): an open list or page reads again.
+        let pages = got.iter().any(|e| e["kind"] == json!("page"));
         // The tasks these events are of: an open work view of one reads it again.
         let tasks: Vec<Value> = got.iter().map(|e| e["task"].clone()).filter(Value::is_string).collect();
         // The agents whose conversation went on.
@@ -406,6 +410,7 @@ impl Web {
         }
         // No page open is no error.
         let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "talks": talks, "agents": agents }));
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "agents": agents, "pages": pages }));
     }
 
     /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
@@ -1452,6 +1457,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     kinds.extend(events::SESSIONS);
     kinds.push("session_changed");
     kinds.push("held_changed");
+    kinds.push("page");
     kinds.push("agents_changed");
     // What a conversation has and the feed does not.
     kinds.extend(["tool_end", "went_back", "mail_delivered", "approval_blocked", "model_changed", "page"].iter().filter(|k| !kinds.contains(k)).copied().collect::<Vec<_>>());
@@ -1531,6 +1537,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/attach", get(attach_ws))
         .merge(door::routes())
         .merge(ship::routes())
+        .merge(pages::routes())
         .with_state(web)
 }
 

@@ -32,6 +32,7 @@ mod held;
 mod own_agents;
 mod owner;
 mod page;
+mod pages;
 mod policy;
 mod result;
 mod plan;
@@ -138,6 +139,8 @@ struct Daemon {
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
     page: page::PageState,
+    /// Pages that arrive in parts (specs/pages.md).
+    uploads: pages::Uploads,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -312,6 +315,7 @@ pub async fn serve_with_page(
         ship: ship::ShipState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
+        uploads: pages::Uploads::default(),
     });
     // Before the workers, which may be of an agent of the person's.
     daemon.follow_agents();
@@ -735,6 +739,8 @@ impl Daemon {
             "standalone" => self.standalone(params(req.params)?),
             "script_run" => self.script_run(params(req.params)?).await,
             "scripts" => self.scripts(params(req.params)?).await,
+            "publish" => self.publish(params(req.params)?).await,
+            "pages" => self.pages(params(req.params)?),
             other => Err(RpcError::method_not_found(other)),
         }
     }

@@ -5,6 +5,9 @@
 
 use std::path::Path;
 
+mod pages;
+pub use pages::{KEPT_VERSIONS, NewVersion, PageRow, VersionRow};
+
 use fleetos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -740,6 +743,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
         Ok(Store { conn })
     }
@@ -747,6 +751,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
         Ok(Store { conn })
     }
