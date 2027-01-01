@@ -645,6 +645,7 @@ fn a_gh_that_does_not_answer_is_stopped_and_the_daemon_stays_quick() {
     wait_for("the slow gh being stopped", || !alive(&pid));
 }
 
+// spec: ship.AC-007
 #[test]
 fn a_push_to_a_remote_that_is_gone_fails_with_a_reason_and_opens_nothing() {
     let s = Shop::new();
@@ -770,6 +771,7 @@ fn a_signing_that_fails_is_said_and_the_new_branch_is_taken_back() {
     assert_eq!(git(&s.repo, &["branch", "--list", "fleetos/work"]), "");
 }
 
+// spec: ship.AC-008
 #[test]
 fn a_button_pressed_twice_makes_one_commit() {
     let s = Shop::new();
@@ -839,6 +841,7 @@ fn a_watch_the_page_forgot_ends_by_itself() {
     wait_for("the state knowing", || s.state_of()["watching"] == json!(false));
 }
 
+// spec: ship.AC-009
 #[test]
 fn a_daemon_that_stops_or_is_killed_leaves_no_gh_watch_behind() {
     let mut s = Shop::new();
