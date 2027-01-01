@@ -4366,6 +4366,7 @@ pub(super) mod tests {
             triggers: Default::default(),
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
+            browsers: Default::default(),
         })
     }
 

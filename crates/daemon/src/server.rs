@@ -19,6 +19,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod browser;
 mod check;
 mod control;
 mod desk;
@@ -135,6 +136,8 @@ struct Daemon {
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
     page: page::PageState,
+    /// The browsers of agents open on this computer (specs/browser.md).
+    browsers: browser::Browsers,
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -273,6 +276,8 @@ pub async fn serve_with_page(
         sock.display()
     );
 
+    // The lock is ours: a browser profile that is left is from a daemon that stopped.
+    browser::sweep(&paths.home);
     let mesh = mesh::MeshState::new(&paths, cfg.mesh.listen)?;
     let daemon = Arc::new(Daemon {
         store: Mutex::new(store),
@@ -308,6 +313,7 @@ pub async fn serve_with_page(
         triggers: trigger::TriggerState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
+        browsers: browser::Browsers::default(),
     });
     // Before the workers, which may be of an agent of the person's.
     daemon.follow_agents();
@@ -601,6 +607,20 @@ impl Daemon {
                             return owner::relay(stream, lines.into_inner(), write).await;
                         }
                         Err(e) => response(req.id, Err(e)),
+                    }
+                }
+                // From a good answer on, the connection carries a browser's pictures (browser.rs).
+                Ok((req, Ok(()))) if req.method == "browser" => {
+                    let id = req.id.clone();
+                    match self.browser_join(req.params).await {
+                        Ok(joined) => {
+                            let mut buf = serde_json::to_vec(&response(id, Ok(json!({ "ok": true }))))
+                                .map_err(std::io::Error::other)?;
+                            buf.push(b'\n');
+                            write.write_all(&buf).await?;
+                            return self.browser_carry(joined, lines.into_inner(), write).await;
+                        }
+                        Err(e) => response(id, Err(e)),
                     }
                 }
                 // From a good answer on, the connection carries a terminal worker's PTY.

@@ -114,6 +114,7 @@ struct Web {
     changed: broadcast::Sender<Value>,
 }
 
+mod browser;
 mod door;
 
 #[derive(Default)]
@@ -1403,6 +1404,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))
+        .merge(browser::routes())
         .merge(door::routes())
         .with_state(web)
 }

@@ -145,7 +145,7 @@ impl Daemon {
     ) -> Result<(), RpcError> {
         let method = req.method.as_str();
         let claims = req.params.get("as").is_some_and(Value::is_string);
-        if !claims && !matches!(method, "pair" | "unpair" | "leave" | "register" | "attach") {
+        if !claims && !matches!(method, "pair" | "unpair" | "leave" | "register" | "attach" | "browser") {
             return Ok(());
         }
         let who = cache.get_or_insert_with(|| self.caller_of(peer)).clone();
@@ -161,6 +161,11 @@ impl Daemon {
                     "a worker cannot pair or unpair hosts; this process runs inside {}",
                     shown(&who)
                 )));
+            }
+            // Only the person looks at a browser and points in it (specs/browser.md R-006): no
+            // worker and no agent session opens one, whoever it claims to be.
+            "browser" if !matches!(who, Caller::Free) => {
+                return Err(refused(format!("only the person uses the browser; this process runs inside {}", shown(&who))));
             }
             "register" => {
                 // An ancestry that does not start with the registering process is not its own.

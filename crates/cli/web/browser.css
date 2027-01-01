@@ -1,0 +1,41 @@
+/* The browser of an agent (specs/browser.md). Colors and sizes come from ds.css. */
+.browser { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.browser-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.browser-bar .browser-address { flex: 1 1 220px; min-width: 0; }
+.browser-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; }
+.browser-title { margin: 0; min-width: 0; color: var(--ds-muted); overflow-wrap: anywhere; }
+.browser-error:empty, .browser-title:empty { display: none; }
+.browser-error { margin: 0; overflow-wrap: anywhere; }
+
+.browser-stage {
+  position: relative; width: 100%; line-height: 0;
+  border: 1px solid var(--ds-line-strong); border-radius: var(--ds-radius-card); overflow: hidden;
+  background: light-dark(#ffffff, #000000);
+}
+.browser-picture, .browser-marks { display: block; width: 100%; height: auto; }
+.browser-marks { position: absolute; inset: 0; pointer-events: none; }
+.browser-picture { cursor: default; touch-action: none; }
+.browser-picture:focus-visible { outline: 2px solid var(--ds-accent-text); outline-offset: -2px; }
+.browser-pointing .browser-picture { cursor: crosshair; }
+.browser-off .browser-picture { opacity: 0.4; pointer-events: none; }
+.browser-hint { margin: 0; }
+
+.browser-parts { display: flex; flex-direction: column; gap: 10px; }
+.browser-part {
+  display: flex; gap: 12px; align-items: flex-start; min-width: 0;
+  padding: 12px; border: 1px solid var(--ds-line); border-radius: var(--ds-radius-card); background: var(--ds-card);
+}
+.browser-thumb { flex: none; max-width: 120px; max-height: 90px; width: auto; height: auto; object-fit: contain; border-radius: 6px; border: 1px solid var(--ds-line); background: var(--ds-panel); }
+.browser-part-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.browser-part-name { margin: 0; overflow-wrap: anywhere; font-weight: 500; }
+.browser-part-name code { font-family: var(--ds-mono); font-size: 12px; color: var(--ds-muted); }
+.browser-words { width: 100%; box-sizing: border-box; }
+.browser-part-acts { display: flex; gap: 8px; }
+.browser-send { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.browser-send[hidden] { display: none; }
+.browser-note { margin: 0; flex: 1 1 200px; }
+
+@media (max-width: 520px) {
+  .browser-part { flex-direction: column; }
+  .browser-thumb { max-width: 100%; }
+}

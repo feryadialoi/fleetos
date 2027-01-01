@@ -43,5 +43,12 @@ sequenceDiagram
 
 Web: `GET /api/browser?agent=&width=&height=` is a websocket. To the server, JSON: `{go: url}`, `{nav: "back" |
 "forward" | "again"}`, `{mouse: {kind, x, y, button, dx, dy}}`, `{key: {kind, key, code, text}}`, `{size: [w, h]}`,
-`{point: [x, y], take: bool}`. From it: binary JPEG frames, and JSON `{at: url, title}`, `{part: {selector, html, text,
-box: [x, y, w, h], styles, file}}`, `{error}`. It goes over the mesh as `attach` does.
+`{point: [x, y], take: bool}`. From it: binary JPEG frames, and JSON `{at: url, title}`, `{part: {selector, tag, html,
+text, size, url, title, box: [x, y, w, h], styles, source: "website", picture}, take: true}` where `picture` is the
+JPEG of the part in base64 (it is no file), `{part: {selector, tag, box}, take: false}` for hovering, `{note}` for a
+dialog the website showed, `{error, take?}`, and `{error, closed: true}` when the browser closed (a page that
+crashed, Chrome that stopped, the agent that ended, nobody looking for 10 minutes). The same Chrome serves every page
+that looks at one agent; `width` and `height` only size a browser that is not open yet. Between the daemon and the
+web server the connection carries frames `[kind u8][length u32 big endian][data]`: kind 0 a JPEG, kind 1 JSON, kind 2
+the reason a connection over the mesh closed. It goes over the mesh as `attach` does (`host` names the computer).
+An address that answers slowly is said so after 8 seconds and is still tried; another address replaces it.
