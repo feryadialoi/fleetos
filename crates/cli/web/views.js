@@ -472,59 +472,10 @@ function openWork(name, task, a) {
   w.show('Work');
 }
 
-// The agent's own terminal, in its window; leaving it leaves the agent running.
+/** The agent's own terminal as the tab of `w`. */
 function terminal(w, worker) {
-  const el = h('div', { class: 'term' });
-  w.body.replaceChildren(el);
-  const term = new window.Terminal({ cursorBlink: true, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5, theme: { background: '#0a0b10', foreground: '#d9dcec' } });
-  const fit = new window.FitAddon.FitAddon();
-  term.loadAddon(fit);
-  term.open(el);
-  fit.fit();
-  // The size that fits here, and the one the screen has, which is that of the viewer used last.
-  const base = term.options.fontSize;
-  let own = { rows: term.rows, cols: term.cols }, has = own;
-  const other = h('p', { class: 'hint' }, 'It has the size of another window now. Type here to fit it to this one.');
-  other.hidden = true;
-  w.body.before(other);
-  /** Show the screen as it is, smaller when it would not fit. */
-  const lay = () => {
-    const same = has.rows === own.rows && has.cols === own.cols;
-    other.hidden = same;
-    term.options.fontSize = Math.max(5, base * Math.min(1, own.cols / has.cols, own.rows / has.rows));
-    if (has.rows !== term.rows || has.cols !== term.cols) term.resize(has.cols, has.rows);
-  };
-  const measure = () => {
-    term.options.fontSize = base;
-    own = fit.proposeDimensions() || own;
-    lay();
-  };
-  const query = new URLSearchParams({ t: TOKEN, worker, rows: term.rows, cols: term.cols });
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/attach?${query}`);
-  ws.binaryType = 'arraybuffer';
-  const encoder = new TextEncoder();
-  const put = (kind, bytes) => {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    const msg = new Uint8Array(bytes.length + 1);
-    msg[0] = kind;
-    msg.set(bytes, 1);
-    ws.send(msg);
-  };
-  let ended = false;
-  const over = (text, again) => { if (ended) return; ended = true; w.closed(); if (w.tab === 'Terminal') w.body.replaceChildren(h('div', {}, h('p', { class: 'prose ended' }, text), again ? h('div', { class: 'acts' }, btn('Join again', () => w.show('Terminal'), 'ds-btn-primary')) : '')); };
-  ws.onmessage = (m) => {
-    if (typeof m.data === 'string') { const got = JSON.parse(m.data); over(got.error || 'It ended.'); return; }
-    const data = new Uint8Array(m.data);
-    if (data[0] === 0) term.write(data.subarray(1));
-    else if (data[0] === 1 && data.length === 5) { has = { rows: (data[1] << 8) | data[2], cols: (data[3] << 8) | data[4] }; lay(); }
-  };
-  ws.onclose = () => over('The connection to its terminal closed. It keeps running.', true);
-  term.onData((d) => put(0, encoder.encode(d)));
-  term.onBinary((d) => put(0, Uint8Array.from(d, (c) => c.charCodeAt(0))));
-  const watch = new ResizeObserver(() => { measure(); put(1, new Uint8Array([own.rows >> 8, own.rows & 255, own.cols >> 8, own.cols & 255])); });
-  watch.observe(el);
-  w.closed = () => { ended = true; w.closed = null; other.remove(); watch.disconnect(); ws.close(); term.dispose(); };
-  term.focus();
+  const view = terminalView(w.body, worker);
+  w.closed = () => { w.closed = null; view.close(); };
 }
 
 // --- One automation -----------------------------------------------------------------------------

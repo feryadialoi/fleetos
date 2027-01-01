@@ -68,6 +68,7 @@ const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
+const TERMINAL_JS: &str = include_str!("../web/terminal.js");
 /// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
 const LOGOS: [(&str, &[u8]); 12] = [
     ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
@@ -479,6 +480,7 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
+        "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
         "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
@@ -1153,6 +1155,39 @@ async fn attach_ws(
     })
 }
 
+/// What a terminal shows, sent as one message. An agent draws its screen in one go, but the
+/// system hands it over in pieces (1 KiB on macOS), the first of which clears the screen: sent
+/// one by one, the browser would show the cleared screen in between.
+#[derive(Default)]
+struct Gathered {
+    data: Vec<u8>,
+    /// When its first and its last piece came.
+    came: Option<(tokio::time::Instant, tokio::time::Instant)>,
+}
+
+/// The pieces of one drawing come closer together than this, and no drawing waits longer than `AT_MOST`.
+const QUIET: Duration = Duration::from_millis(6);
+const AT_MOST: Duration = Duration::from_millis(30);
+
+impl Gathered {
+    fn add(&mut self, data: &[u8], now: tokio::time::Instant) {
+        self.came = Some((self.came.map_or(now, |(first, _)| first), now));
+        self.data.extend_from_slice(data);
+    }
+
+    /// When it is to be sent; nothing when there is nothing.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.came.map(|(first, last)| (last + QUIET).min(first + AT_MOST))
+    }
+
+    fn take(&mut self) -> Message {
+        self.came = None;
+        let mut msg = vec![0u8];
+        msg.append(&mut self.data);
+        Message::Binary(msg.into())
+    }
+}
+
 /// `host` is the joined computer the worker is on, when it is on one.
 async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<String>, rows: u16, cols: u16) {
     let refuse = |msg: String| Message::Text(json!({ "error": msg }).to_string().into());
@@ -1188,10 +1223,20 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
     }
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending = Vec::new();
+    let mut shown = Gathered::default();
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(shown.due().unwrap_or_else(tokio::time::Instant::now)), if shown.due().is_some() => {
+                if ws.send(shown.take()).await.is_err() {
+                    return;
+                }
+            }
             got = read.read(&mut buf) => match got {
                 Ok(0) | Err(_) => {
+                    // The last thing it showed comes before the end.
+                    if shown.due().is_some() && ws.send(shown.take()).await.is_err() {
+                        return;
+                    }
                     // A fleetosd that stopped is not the agent's end: the page says so.
                     if UnixStream::connect(paths.socket()).await.is_err() {
                         return;
@@ -1202,6 +1247,13 @@ async fn carry(mut ws: WebSocket, paths: Paths, worker: String, host: Option<Str
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
                     for (kind, data) in attach::take_frames(&mut pending) {
+                        if kind == 0 {
+                            shown.add(&data, tokio::time::Instant::now());
+                            continue;
+                        }
+                        if shown.due().is_some() && ws.send(shown.take()).await.is_err() {
+                            return;
+                        }
                         // Why it closes (crates/daemon/src/server/terminal.rs).
                         if kind == 2 {
                             let _ = ws.send(refuse(String::from_utf8_lossy(&data).into_owned())).await;
@@ -1423,6 +1475,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
+        .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
         .route("/logo/{name}", get(logo))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
@@ -1462,6 +1515,23 @@ fn router(web: Arc<Web>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawing_that_comes_in_pieces_is_shown_whole() {
+        let (mut g, start, ms) = (Gathered::default(), tokio::time::Instant::now(), Duration::from_millis);
+        assert_eq!(g.due(), None);
+        for (at, piece) in [b"\x1b[2J".as_slice(), b"one", b"two"].into_iter().enumerate() {
+            g.add(piece, start + ms(2 * at as u64));
+        }
+        assert_eq!(g.due(), Some(start + ms(4) + QUIET));
+        assert_eq!(g.take(), Message::Binary(b"\0\x1b[2Jonetwo".to_vec().into()));
+        assert_eq!(g.due(), None, "sent once");
+        // An agent that never stops writing is shown all the same.
+        for at in 0..20 {
+            g.add(b"x", start + ms(3 * at));
+        }
+        assert_eq!(g.due(), Some(start + AT_MOST));
+    }
 
     #[test]
     fn a_full_fleet_says_what_to_do() {
