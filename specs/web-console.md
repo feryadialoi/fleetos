@@ -145,7 +145,7 @@ stateDiagram-v2
   Why: the box aimed at the server, where no agent was signed in, and only said "502"; and one list of
   every folder on every computer was a long scroll.
 - R-020: Everywhere the page names an agent, its mark stands before the name. A kind without a mark of
-  its own shows its first letter.
+  its own shows its first letter. A mark is the one of the computer the agent is on.
 - R-019: Every list the page opens has the same look and keys; none is the browser's own.
 - R-013: The page never shows a control that does nothing.
 

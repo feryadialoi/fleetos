@@ -156,7 +156,7 @@ const LACKS = { starts: 'does not start', works: 'could not do a task', asks: 'd
 function agentsThere(host) {
   const box = h('div', { class: 'can-work' }), lines = new Map();
   function line(a) {
-    const said = h('small', { role: 'status' }), act = h('span'), el = h('div', {}, mark(a.id), h('b', {}, a.name), said, act);
+    const said = h('small', { role: 'status' }), act = h('span'), el = h('div', {}, mark(a.id, host), h('b', {}, a.name), said, act);
     const c = { el, sig: JSON.stringify(a) };
     const say = (text, tone = '') => { set(said, text); said.className = tone; };
     const turn = (on) => async (b) => {
@@ -682,7 +682,7 @@ async function showForm(kind, folder = '', host = '', keep = null, agentKind = '
       input.value = f.value === TIERS_OWN ? '' : f.value;
     } else if (f.choices.length) {
       const those = f.label === 'kind' && here.get(host)?.agents ? here.get(host).agents.filter((a) => a.on && a.works && (a.found || a.id === f.value)).map((a) => a.id) : f.choices;
-      input = dropdown({ id, name: f.label }, those.map((c) => ({ value: c, text: c === TIERS_OWN ? own(f) : f.label === 'kind' ? agentName(c) : cap(c), kind: f.label === 'kind' ? c : null })), f.value);
+      input = dropdown({ id, name: f.label }, those.map((c) => ({ value: c, text: c === TIERS_OWN ? own(f) : f.label === 'kind' ? agentName(c) : cap(c), kind: f.label === 'kind' ? c : null, host })), f.value);
       // The kind decides which models and efforts the form offers.
       if (f.label === 'kind') input.addEventListener('change', () => showForm(kind, folder, host, values(), input.value));
     } else {

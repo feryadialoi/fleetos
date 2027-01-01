@@ -81,7 +81,7 @@ function composer() {
     fill(how, String(several), () => [opt(!several, 'One agent', 'It does all of it itself', () => { several = false; draw(); }),
       opt(several, 'Several agents', 'One plans the steps, you agree, then they share the work', () => { several = true; draw(); })]);
     const can = offered(where.host() || '');
-    fill(kinds, `${kind} ${can.map((k) => AGENTS[k])}`, () => can.map((k) => opt(k === kind, agentName(k), '', () => { own = true; picker.kind(k); }, null, k)));
+    fill(kinds, `${kind} ${can.map((k) => [agentName(k), picture(k, where.host() || '')])}`, () => can.map((k) => opt(k === kind, agentName(k), '', () => { own = true; picker.kind(k); }, null, k, where.host() || '')));
     whenBox.hidden = several;
     fill(whens, days, () => {
       later.choices = FIRST.includes(days) ? [{ value: '', text: 'Another time' }, ...LATER] : LATER;

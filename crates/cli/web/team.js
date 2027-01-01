@@ -19,7 +19,7 @@ function sync(parent, models, seen) {
 
 const heading = (text) => ({ key: `h:${text}`, make: () => ({ el: h('h2', {}, text) }) });
 /** One row: a mark, a name, its state, and a line of what is going on. */
-function item(key, { kind, title, word = '', tone = '', sub = '', open, chosen: is }) {
+function item(key, { kind, host, title, word = '', tone = '', sub = '', open, chosen: is }) {
   return {
     key,
     make: () => {
@@ -29,7 +29,7 @@ function item(key, { kind, title, word = '', tone = '', sub = '', open, chosen: 
     },
     draw: (c) => {
       c.open = open;
-      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(kind && !['plan', 'auto', 'pc'].includes(kind) ? [mark(kind)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
+      if (c.kind !== kind) { c.kind = kind; c.mark.replaceChildren(...(kind && !['plan', 'auto', 'pc'].includes(kind) ? [mark(kind, host)] : [h('i', { class: `sign ${kind}`, 'aria-hidden': 'true' })])); }
       set(c.title, title);
       set(c.word, word);
       c.word.className = `state t-${tone}`;
@@ -78,7 +78,7 @@ function agentRow(a) {
   const kids = kidsOf(a.id), leads = kids.length ? `Leads ${count(kids.length, 'worker')}. ` : '';
   const sub = a.plan ? `Plan${on(a.remote && a.host)}. ${a.doing}` : a.session ? cap(placed(a))
     : idle(a) && a.back ? gist(a.back) : doing(a);
-  return item(a.id, { kind: a.plan ? 'plan' : kindOf(a.id), title: nameOf(a), word: stateOf(a), tone: toneOf(a), sub: leads && !a.session && !a.plan ? leads + sub : sub, chosen: chosen === a.id, open: () => select(a.id) });
+  return item(a.id, { kind: a.plan ? 'plan' : kindOf(a.id), host: at(a.id)[1], title: nameOf(a), word: stateOf(a), tone: toneOf(a), sub: leads && !a.session && !a.plan ? leads + sub : sub, chosen: chosen === a.id, open: () => select(a.id) });
 }
 function branch(a) {
   const kids = kidsOf(a.id);
@@ -103,7 +103,7 @@ const note = (text) => ({ key: 'note', make: () => ({ el: h('p', { class: 'list-
 function needRow(n) {
   const [word, tone] = NEED[n.type], [, host] = at(n.agent), to = placeOf(n);
   const sub = n.type === 'approval' ? (n.question ? n.full : `Wants to run ${n.text}`) : n.type === 'proposed' ? `${cap(n.text)}. ${n.why}` : n.type === 'connect' ? `Waits for ${n.repo} on GitHub` : gist(n.text) || n.goal;
-  return item(`need:${n.id}`, { kind: n.plan ? 'plan' : n.schedule ? 'auto' : kindOf(n.agent) || 'plan', title: n.plan ? at(n.agent)[0] : short(n.agent), word: n.type === 'approval' ? 'Asks you' : word, tone, sub: `${sub}${host && !by(n.agent) ? `, on ${pc(host)}` : ''}`, chosen: chosen === to, open: () => select(to) });
+  return item(`need:${n.id}`, { kind: n.plan ? 'plan' : n.schedule ? 'auto' : kindOf(n.agent) || 'plan', host, title: n.plan ? at(n.agent)[0] : short(n.agent), word: n.type === 'approval' ? 'Asks you' : word, tone, sub: `${sub}${host && !by(n.agent) ? `, on ${pc(host)}` : ''}`, chosen: chosen === to, open: () => select(to) });
 }
 
 /** Agents that can be closed with nothing lost: nothing to do, nobody under them, no work to look at. */
@@ -185,7 +185,7 @@ function teamBox(id) {
       if (!c) {
         c = { word: h('span'), asked: h('span'), back: h('span'), how: h('em'), backRow: null };
         c.backRow = h('small', {}, c.how, c.back);
-        c.el = h('div', { class: 'kid' }, h('button', { type: 'button', class: 'hand', onclick: () => select(a.id) }, h('span', { class: 'row-mark' }, mark(kindOf(a.id))), h('b', {}, nameOf(a)), c.word, h('small', {}, h('em', {}, 'Asked'), c.asked), c.backRow));
+        c.el = h('div', { class: 'kid' }, h('button', { type: 'button', class: 'hand', onclick: () => select(a.id) }, h('span', { class: 'row-mark' }, mark(kindOf(a.id), at(a.id)[1])), h('b', {}, nameOf(a)), c.word, h('small', {}, h('em', {}, 'Asked'), c.asked), c.backRow));
         kept.set(a.id, c);
       }
       c.word.className = `state t-${toneOf(a)}`;

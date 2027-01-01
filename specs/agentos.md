@@ -67,3 +67,9 @@ use, so a task of it shows none.
 - R-011: After a restart of the daemon the worker goes on with the same conversation.
   - AC-014: Given a worker that did a task, when the daemon starts again, then AgentOS is started with the
     lasting id of its conversation, never with the passing one of a new chat.
+- R-012: Its logo has the color of the dragon the person chose in AgentOS (`mascotColor`), on each computer its own, and
+  the official gray when none is chosen. A change there is on an open page at once, without a timer. A logo the person
+  gave AgentOS in FleetOS goes before it.
+  Asked by 兴来大人 on 2027-01-01.
+  - AC-015: Given a page that is open, when the color changes in AgentOS's configuration, then the page is told and gets
+    the logo in that color; and when another setting or file there changes, then it is told nothing.

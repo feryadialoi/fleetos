@@ -5,6 +5,7 @@
 //! Every other call names its caller with the `as` param.
 
 pub mod agent_check;
+mod agentos_logo;
 pub mod agents;
 mod changes;
 pub mod client;

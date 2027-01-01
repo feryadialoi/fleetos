@@ -2309,3 +2309,14 @@ R-028): a `PermissionRequest` hook, and `--settings` for one chat.
   reply are seen in `fleetos watch`. The pane shows everything.
 - A terminal worker of any kind now gets the variables its definition names (`env`), which only headless
   ones got.
+
+### 16.54 The logo of AgentOS in the color of its dragon (built 2027-01-01)
+
+- `logo/agentos.svg` is the new mark, two halves in the official gray. `agentos_logo.rs` colors it by `mascotColor` of
+  AgentOS's own configuration (`AGENTOS_USER_CONFIG`, else `~/.config/agentos/agentos.jsonc`) and sends it as the
+  agent's `picture`, as for a logo of the person's own. Without a color there is no picture and the page has the gray one.
+- The folder of that file is watched and only a changed color raises `agents_changed`: AgentOS keeps its database there
+  too. Without the folder there is no watch, and the color is read when a page opens. A color set only in a project's
+  `agentos.jsonc` is not seen.
+- The page keeps the pictures of each computer apart, so a mark is that of the computer the agent is on, and changes the
+  marks it shows in place. Before, the picture told last was used for all computers.
