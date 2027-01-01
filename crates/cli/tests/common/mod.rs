@@ -1,6 +1,8 @@
 //! Shared by the integration tests: drive a real `fleetos mcp` process over stdio.
 #![allow(dead_code)]
 
+pub mod push_stub;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};

@@ -1346,6 +1346,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     kinds.push("session_changed");
     kinds.push("held_changed");
     kinds.push("agents_changed");
+    kinds.push("alerts_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,

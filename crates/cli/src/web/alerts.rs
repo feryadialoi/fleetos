@@ -16,6 +16,11 @@ use super::Web;
 /// How long the lead of an agent has to answer its request first. The same as `LEAD_FIRST` in app.js.
 const LEAD_FIRST_MS: i64 = 60_000;
 
+/// [`LEAD_FIRST_MS`], or what a test sets so that it need not wait a minute.
+fn lead_first_ms() -> i64 {
+    std::env::var("FLEETOS_TEST_LEAD_FIRST_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(LEAD_FIRST_MS)
+}
+
 /// Events that come together are one look at the board: at most one a second.
 const TOGETHER: Duration = Duration::from_secs(1);
 
@@ -90,13 +95,14 @@ struct Round {
 /// person, which holds back a request that its lead may answer for the first minute.
 fn round(board: &Value) -> Round {
     let now = board["now"].as_i64().unwrap_or(0);
+    let lead_first = lead_first_ms();
     let agents = board["agents"].as_array().map_or(&[][..], Vec::as_slice);
     let mut out = Round::default();
     for n in board["needs"].as_array().into_iter().flatten() {
         let key = key_of(n);
         out.present.push(key.clone());
         if n["type"] == json!("approval") && n["mine"] != json!(true) {
-            let left = n["asked"].as_i64().map(|asked| asked + LEAD_FIRST_MS - now).filter(|left| *left > 0);
+            let left = n["asked"].as_i64().map(|asked| asked + lead_first - now).filter(|left| *left > 0);
             if let Some(left) = left {
                 out.due = Some(out.due.map_or(left, |d| d.min(left)));
                 continue;
@@ -164,12 +170,24 @@ fn work_of(n: &Value, agents: &[Value]) -> String {
 fn words(n: &Value, agents: &[Value]) -> (String, String) {
     let work = work_of(n, agents);
     let name = if text(n, "schedule").is_empty() { text(n, "agent") } else { text(n, "schedule") };
-    let said = |s: String| if s.is_empty() { work.clone() } else { format!("{s}. {work}") };
+    let said = |s: String| match s {
+        s if s.is_empty() => work.clone(),
+        s if s.ends_with(['.', '?', '!']) => format!("{s} {work}"),
+        s => format!("{s}. {work}"),
+    };
     let (title, body) = match text(n, "type").as_str() {
         "approval" => {
-            // Its own description when it gave one; a tool call says the command.
-            let what = if n["words"] == json!(true) { first_line(&text(n, "text")) } else { "It wants to use a tool".to_owned() };
-            (if n["question"] == json!(true) { "Asks you" } else { "Wants your OK" }, said(what))
+            let question = n["question"] == json!(true);
+            // Its own description, or the question it asks; a tool call says the command, and
+            // the detail of a question may be one.
+            let what = if question {
+                first_line(text(n, "text").strip_prefix("request_approval").unwrap_or("").trim())
+            } else if n["words"] == json!(true) {
+                first_line(&text(n, "text"))
+            } else {
+                "It wants to use a tool".to_owned()
+            };
+            (if question { "Asks you" } else { "Wants your OK" }, said(what))
         }
         "says" => ("Asks you", said(first_line(&text(n, "text")))),
         "proposed" => ("New automation", format!("{name}. {}", first_line(&text(n, "text")))),
@@ -249,6 +267,20 @@ mod tests {
         let r = round(&board(vec![n]));
         assert_eq!(r.entries[0]["body"], "It wants to use a tool. Voucher codes, in shop");
         assert!(!r.entries[0].to_string().contains("secret"));
+    }
+
+    // spec: alerts.AC-003
+    #[test]
+    fn a_question_says_the_question_and_not_its_detail() {
+        let mut n = approval("a", 0, true);
+        n["question"] = json!(true);
+        n["words"] = json!(false);
+        n["tool"] = json!("request_approval");
+        n["text"] = json!("request_approval Deploy the shop to production?");
+        n["full"] = json!("Deploy the shop to production?\n\nmake deploy --prod");
+        let r = round(&board(vec![n]));
+        assert_eq!((&r.entries[0]["title"], &r.entries[0]["body"]), (&json!("Asks you"), &json!("Deploy the shop to production? Voucher codes, in shop")));
+        assert!(!r.entries[0].to_string().contains("make deploy"));
     }
 
     #[test]

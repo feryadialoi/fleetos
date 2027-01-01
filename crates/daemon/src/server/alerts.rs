@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use super::control::HUMAN;
 use super::owner::human_only;
 use super::{Daemon, RpcResult, store_err};
 use crate::push::{self, Sent, Vapid};
@@ -88,6 +89,8 @@ impl Daemon {
                 push::check(&endpoint).await.map_err(bad)?;
                 push::check_keys(&p256dh, &auth).map_err(bad)?;
                 let (id, _) = self.store().alert_add(name, &endpoint, &p256dh, &auth, now).map_err(store_err)?;
+                // Wakes the page server that sends, which then sees what is there for the first device.
+                self.event(None, HUMAN, "alerts_changed", json!({}));
                 Ok(json!({ "id": id }))
             }
             AlertOp::List => {

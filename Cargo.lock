@@ -994,6 +994,7 @@ dependencies = [
  "fleetos-store",
  "futures-util",
  "openidconnect",
+ "p256",
  "portable-pty",
  "ratatui",
  "reqwest",
