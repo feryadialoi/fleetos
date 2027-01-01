@@ -369,7 +369,7 @@ impl Proc {
             .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(profile.join(SAID))?)
             .kill_on_drop(true)
             .spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -405,6 +405,17 @@ impl Proc {
     async fn gone(&self, within: Duration) -> bool {
         tokio::time::timeout(within, self.ended()).await.is_ok()
     }
+}
+
+/// What Chrome writes while it starts, in its profile, which goes with it.
+const SAID: &str = "fleetos-chrome.log";
+
+/// The last thing Chrome called an error, without the process and the source line before it:
+/// `[7:7:0101/21:00:00.1:ERROR:zygote_host_impl_linux.cc(101)] Running as root ...`.
+fn reason(said: &str) -> Option<String> {
+    let line = said.lines().rev().find(|l| l.contains("ERROR:") || l.contains("FATAL:"))?;
+    let words = line.split_once("] ").map_or(line, |(_, words)| words).trim();
+    (!words.is_empty()).then(|| words.chars().take(300).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -495,8 +506,12 @@ impl Session {
             Err(why) => {
                 proc.kill();
                 proc.gone(CLOSE_WITHIN).await;
+                let said = std::fs::read_to_string(profile.join(SAID)).unwrap_or_default();
                 remove_profile(&profile).await;
-                Err(why)
+                Err(match reason(&said) {
+                    Some(reason) => format!("{why} It said: {reason}"),
+                    None => why,
+                })
             }
         }
     }
@@ -1395,6 +1410,19 @@ mod tests {
         assert_eq!((all[0]["type"].as_str(), all[0]["commands"][0].as_str()), (Some("rawKeyDown"), Some("selectAll")));
         assert_eq!(key_events(&json!({ "kind": "up", "key": "a", "code": "KeyA" }))[0]["type"], "keyUp");
         assert!(key_events(&json!({ "kind": "sideways" })).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_does_not_start_says_why() {
+        assert_eq!(reason("[1:1:0101/1.0:WARNING:a.cc(1)] slow\n"), None);
+        let dir = tempfile::tempdir().expect("dir");
+        let chrome = dir.path().join("chrome");
+        std::fs::write(&chrome, "#!/bin/sh\necho '[7:7:0101/21:00:00.1:ERROR:zygote.cc(101)] Running as root is not supported.' >&2\nexit 1\n").expect("write");
+        std::fs::set_permissions(&chrome, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("mode");
+        let profile = dir.path().join("profile");
+        let why = Session::start("claude.a.w1", &chrome, profile.clone(), SIZE).await.err().expect("it does not start");
+        assert_eq!(why, "The browser closed. It said: Running as root is not supported.");
+        assert!(!profile.exists());
     }
 
     #[test]

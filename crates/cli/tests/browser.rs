@@ -444,6 +444,18 @@ impl View {
         self.until(&format!("the title {title}"), |t| t["title"] == json!(title));
     }
 
+    /// The page `title` as a person sees it before they click: its title comes before it is drawn.
+    fn drawn(&mut self, title: &str) {
+        self.titled(title);
+        for _ in 0..20 {
+            let before = self.pictures;
+            self.listen(400);
+            if self.pictures == before {
+                return;
+            }
+        }
+    }
+
     fn go(&mut self, url: &str) {
         self.say(json!({ "go": url }));
     }
@@ -738,16 +750,16 @@ fn a_new_window_a_download_and_a_dialog_do_not_get_in_the_way() {
 
     // A link that says "new window" opens in the same view.
     v.go(&site.url("/page"));
-    v.titled("Fleet test");
+    v.drawn("Fleet test");
     v.click(110.0, 568.0);
     v.until("the second page in this view", |t| t["at"] == json!(site.url("/second")));
     v.say(json!({ "nav": "back" }));
-    v.titled("Fleet test");
+    v.drawn("Fleet test");
     // So does window.open.
     v.click(150.0, 605.0);
     v.until("the second page in this view", |t| t["at"] == json!(site.url("/second")));
     v.say(json!({ "nav": "back" }));
-    v.titled("Fleet test");
+    v.drawn("Fleet test");
 
     // A dialog is answered, and the page goes on.
     v.click(150.0, 675.0);
@@ -755,7 +767,7 @@ fn a_new_window_a_download_and_a_dialog_do_not_get_in_the_way() {
 
     // A download is refused: the page stays, and no file is kept.
     v.say(json!({ "nav": "again" }));
-    v.titled("Fleet test");
+    v.drawn("Fleet test");
     v.click(105.0, 638.0);
     v.listen(1500);
     v.click(150.0, 455.0);
