@@ -2338,7 +2338,8 @@ The specs are `conversation`, `web-console`, `pages`, `alerts`, `ship`, `message
 - A view follows new words only from its end, and stays at its end when the window changes its size.
 - An address names each place (`#/work/<id>`), so the browser's own back and forward work.
 - The worker loop takes commands first, then a kill, then the program's lines (`biased` in `workers/src/lib.rs`). A kill that
-  came just as a task began could be handled first, and the task ended as failed.
+  came just as a task began could be handled first, and the task ended as failed. The unfinished tasks of a
+  worker that was told to stop now end as cancelled, whether its program answers or not.
 - The joined terminal flickered because one drawing arrived in several pieces. Pieces are held until the
   drawing is whole.
 

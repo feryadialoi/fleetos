@@ -408,9 +408,9 @@ fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
         "approve",
         json!({ "as": me, "request_id": held, "allow": false, "note": "no" }),
     );
-    // Its turn never ends: the kill fails the task.
+    // Its turn never ends: the kill cancels the task, as for one that answers.
     c.kill(&first);
-    c.until_task(&denied_task, "failed");
+    c.until_task(&denied_task, "cancelled");
 
     // Under the human, with no policy: the human allows the first request and leaves the
     // second one open.
@@ -433,7 +433,7 @@ fn script_workers_tasks_approvals_tokens_and_refusals_are_counted() {
     assert_eq!(tasks["count"], json!(5), "{tasks}");
     assert_eq!(
         tasks["by_outcome"],
-        json!({ "done": 2, "failed": 2, "cancelled": 0, "open": 1 })
+        json!({ "done": 2, "failed": 1, "cancelled": 1, "open": 1 })
     );
     ordered(tasks, "tasks");
     assert!(tasks["queue_p50_ms"].as_i64().is_some(), "{tasks}");
