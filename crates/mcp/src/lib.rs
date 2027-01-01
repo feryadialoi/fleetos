@@ -609,6 +609,7 @@ fn tools() -> Value {
                 "pane": { "type": "boolean" },
                 "name": text("Its job: max 4 words"),
                 "interactive": flag("Real TUI your user can join (claude, agy, agentos)."),
+                "args": { "type": "array", "items": s(), "description": "Agent's own flags." },
             }),
             &["kind"],
         ),

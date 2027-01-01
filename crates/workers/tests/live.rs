@@ -74,6 +74,7 @@ async fn exercise(kind: AgentKind, root: std::path::PathBuf) -> Result<String, S
         mcp: None,
         user_mcp: Default::default(),
         bypass: false,
+        args: Vec::new(),
     })
     .map_err(|e| e.to_string())?;
     let mut log = Vec::new();
@@ -181,6 +182,7 @@ async fn resume_keeps_context_for_each_real_cli() {
             mcp: None,
             user_mcp: Default::default(),
             bypass: false,
+            args: Vec::new(),
         };
         let mut first = spawn(&spec(None)).expect("spawn");
         let mut session = None;
@@ -297,6 +299,7 @@ async fn tool_calls_of_every_real_cli() {
                 mcp: None,
                 user_mcp: Default::default(),
                 bypass: false,
+                args: Vec::new(),
             })
             .expect("spawn");
             let _ = h.commands.send(Command::Prompt(

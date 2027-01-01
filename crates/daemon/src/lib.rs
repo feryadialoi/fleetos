@@ -4,6 +4,7 @@
 //! A connection that calls `register` holds that endpoint live until it closes.
 //! Every other call names its caller with the `as` param.
 
+mod agent_args;
 pub mod agent_check;
 mod agentos_logo;
 pub mod agents;

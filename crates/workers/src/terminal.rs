@@ -282,6 +282,16 @@ impl Terminal {
         self.lock().screen.screen().contents()
     }
 
+    /// The first screenful of what has scrolled away, when something has.
+    fn top_of_history(&self) -> Option<String> {
+        let mut inner = self.lock();
+        let screen = inner.screen.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let top = (screen.scrollback() > 0).then(|| screen.contents());
+        screen.set_scrollback(0);
+        top
+    }
+
     /// Hand a hook's input to the driver and wait for what the hook prints. Empty when the
     /// worker is gone. Dropped when the hook's process ends before that.
     pub async fn hook(&self, event: &str, input: Value) -> String {
@@ -561,6 +571,7 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         AgentKind::Agentos => cmd.args(agentos_args(spec, exe)),
         _ => cmd.args(args(spec, exe)),
     }
+    cmd.args(&spec.args);
     cmd.cwd(&spec.cwd);
     if spec.kind == AgentKind::Agentos {
         // It would ask the terminal for its picture format, which depends on who is attached.
@@ -626,11 +637,18 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
 
     let (status_tx, status_rx) = mpsc::unbounded_channel();
     let t = term.clone();
-    std::thread::spawn(move || read_pty(t, reader, status_tx));
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        read_pty(t, reader, status_tx);
+        let _ = read_tx.send(());
+    });
 
     let (exit_tx, exit_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let code = child.wait().ok().map(|s| s.exit_code() as i32);
+        // What it said last is on the screen before its end is told. Something it left running
+        // can hold the terminal open, so not for long.
+        let _ = read_rx.recv_timeout(Duration::from_millis(500));
         let _ = exit_tx.send(code);
     });
 
@@ -940,6 +958,14 @@ impl Driver {
         let screen = self.term.screen();
         let tail: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
         let mut stderr = tail[tail.len().saturating_sub(15)..].join("\n");
+        // One that ended as it started may say why first and then its whole help, which
+        // pushes the reason off the screen.
+        if !self.ready
+            && let Some(top) = self.term.top_of_history()
+        {
+            let head: Vec<&str> = top.lines().filter(|l| !l.trim().is_empty()).take(5).collect();
+            stderr = format!("{}\n[...]\n{stderr}", head.join("\n"));
+        }
         if self.kind == AgentKind::Agentos && stderr.contains("unexpected argument '--settings'") {
             stderr = "this AgentOS is too old to run in a terminal (it does not know `agentos chat \
                       --settings`): update it, or spawn it with interactive: false"

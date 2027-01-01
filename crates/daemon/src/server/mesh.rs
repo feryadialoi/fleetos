@@ -622,7 +622,10 @@ impl Daemon {
                 ),
             ));
         }
-        let method = req["method"].as_str().unwrap_or("").to_owned();
+        let method = match req["method"].as_str().unwrap_or("") {
+            crate::agent_args::SPAWN => "spawn".to_owned(),
+            method => method.to_owned(),
+        };
         if !CONTROL.contains(&method.as_str()) {
             return Err(RpcError::method_not_found(&method));
         }
@@ -713,7 +716,7 @@ impl Daemon {
 
     async fn run_control(self: &Arc<Self>, method: &str, p: Value) -> RpcResult {
         match method {
-            "spawn" => self.spawn_worker(params(p)?),
+            "spawn" => self.spawn_started(params(p)?).await,
             "dispatch" => self.dispatch_task(params(p)?),
             "status" => self.status(params(p)?),
             "tasks" => self.tasks(params(p)?),
@@ -746,10 +749,19 @@ impl Daemon {
                 format!("{host} is not a paired host (fleetos hosts)"),
             ));
         }
-        let req = json!({ "op": "control", "method": method, "params": p });
+        let sent = match method {
+            "spawn" if crate::agent_args::given_in(&p) => crate::agent_args::SPAWN,
+            method => method,
+        };
+        let req = json!({ "op": "control", "method": sent, "params": p });
         // A watch blocks over there for up to MAX_WAIT_S.
         let timeout = Duration::from_secs(MAX_WAIT_S + 15);
-        let mut v = self.ask_host(host, &req, timeout).await?;
+        let mut v = self.ask_host(host, &req, timeout).await.map_err(|mut e| {
+            if let Some(why) = crate::agent_args::older(&e.message, Some(host)) {
+                e.message = why;
+            }
+            e
+        })?;
         let mut answer = v["result"].take();
         qualify(method, &mut answer, host);
         Ok(answer)

@@ -67,6 +67,7 @@ const PICKER_JS: &str = include_str!("../web/picker.js");
 const PLANS_JS: &str = include_str!("../web/plans.js");
 const PLACE_JS: &str = include_str!("../web/place.js");
 const NEW_JS: &str = include_str!("../web/new.js");
+const ARGS_JS: &str = include_str!("../web/args.js");
 const TEAM_JS: &str = include_str!("../web/team.js");
 const TERMINAL_JS: &str = include_str!("../web/terminal.js");
 /// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
@@ -479,6 +480,7 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "plans.js" => asset("text/javascript; charset=utf-8", PLANS_JS),
         "place.js" => asset("text/javascript; charset=utf-8", PLACE_JS),
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
+        "args.js" => asset("text/javascript; charset=utf-8", ARGS_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
         "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
@@ -589,6 +591,9 @@ struct StartRequest {
     /// Split it into steps first, and start nothing.
     #[serde(default)]
     plan: bool,
+    /// Options of the agent's own program (specs/agent-args.md).
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 /// What GitHub sends (specs/triggers.md R-008). No session: its signature says whose it is, and
@@ -767,6 +772,12 @@ impl Web {
         if on.is_empty() && !std::path::Path::new(&r.cwd).is_dir() {
             return Err(format!("{} is not a folder on this computer", r.cwd));
         }
+        // A plan and a schedule start their workers later, with config.toml's options only.
+        if !r.args.is_empty() && (r.plan || r.when.is_some() || r.on.is_some()) {
+            return Err("Options for the agent's own program work only for work that starts now. \
+                        Clear that field, or start it now."
+                .into());
+        }
         let name = name_of(goal);
         let client = &client;
         let call = |method: &'static str, params: Value| async move {
@@ -795,7 +806,7 @@ impl Web {
             live.as_array().into_iter().flatten().filter_map(|w| w["name"].as_str()).collect();
         let name = free(&name, |n| names.contains(&format!("{}.{n}", r.kind).as_str()));
         let w = call("spawn", json!({ "as": "human", "kind": r.kind, "tier": r.tier, "name": name,
-            "model": r.model, "effort": r.effort, "cwd": r.cwd }))
+            "model": r.model, "effort": r.effort, "cwd": r.cwd, "args": (!r.args.is_empty()).then_some(&r.args) }))
         .await?;
         let worker = w["name"].as_str().ok_or("fleetosd named no worker")?.to_owned();
         if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal })).await {
@@ -1474,6 +1485,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/plans.js", get(|s, h| static_file(s, h, "plans.js")))
         .route("/place.js", get(|s, h| static_file(s, h, "place.js")))
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
+        .route("/args.js", get(|s, h| static_file(s, h, "args.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
         .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
         .route("/logo/{name}", get(logo))

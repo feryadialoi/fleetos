@@ -116,6 +116,11 @@ joins it from any terminal. Tell your user that. It stays supervised: its approv
 yourself outside FleetOS (`claude "<brief>"` in a new tab) is only a peer: you cannot watch,
 steer, cancel or kill it, and nothing tells you when it ends.
 
+**When your user wants the agent's own options** (such as AgentOS's `--mascot red --nickname Long`),
+pass them as `args`, a list with one string per argument: `["--nickname", "Long Wei"]`. The model,
+effort, session, settings, MCP configuration, output format and permission flags are refused there.
+A program that does not know an option ends the spawn with its own words; no worker stays.
+
 1. `fleetos_spawn` with `kind`, `tier` (always; see Pick a tier) and `cwd`, `worktree`: returns
    its name, such as `codex.myproject.w1`, and the `model` it runs. Check that model before you
    dispatch to it.

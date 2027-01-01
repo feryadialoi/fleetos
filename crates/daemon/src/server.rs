@@ -192,7 +192,9 @@ fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
 /// would give, such as a hold rule that does not compile and so holds everything.
 pub fn check_config(path: &std::path::Path) -> Result<Vec<String>, String> {
     let cfg = Config::load(path)?;
-    Ok(live::Live::from_config(&cfg).warnings)
+    let mut warnings = live::Live::from_config(&cfg).warnings;
+    warnings.extend(crate::agent_args::warnings(&cfg.workers));
+    Ok(warnings)
 }
 
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
@@ -669,9 +671,13 @@ impl Daemon {
 
     async fn dispatch(
         self: &Arc<Self>,
-        req: Request,
+        mut req: Request,
         registered: &mut Option<String>,
     ) -> RpcResult {
+        // A spawn with options comes under its own name, which an older fleetosd refuses.
+        if req.method == crate::agent_args::SPAWN {
+            req.method = "spawn".into();
+        }
         match req.method.as_str() {
             "ping" => Ok(json!("pong")),
             "register" => self.register(params(req.params)?, registered),
