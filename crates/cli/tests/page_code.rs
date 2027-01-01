@@ -47,6 +47,11 @@ fn no_two_nodes_of_the_graph_lie_on_each_other() {
 }
 
 #[test]
+fn a_browser_that_changed_its_push_address_signs_up_again() {
+    check("alerts");
+}
+
+#[test]
 fn options_are_split_as_a_shell_splits_them() {
     check("options");
 }

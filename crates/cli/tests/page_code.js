@@ -5,15 +5,16 @@ const fs = require('fs');
 const vm = require('vm');
 const [, , web, check] = process.argv;
 
-/** The functions and constants `names` of `file`, each from its own text, without the rest of the file. */
+/** The functions and constants `names` of `file`, each from its own text, without the rest of the file. An object at the end stands in for the rest. */
 function take(file, ...names) {
+  const rest = typeof names.at(-1) === 'object' ? names.pop() : {};
   const text = fs.readFileSync(`${web}/${file}`, 'utf8');
   const parts = names.map((n) => {
-    const found = text.match(new RegExp(`^(?:function ${n}\\([\\s\\S]*?\\n}\\n|const ${n} = .*\\n)`, 'm'));
+    const found = text.match(new RegExp(`^(?:(?:async )?function ${n}\\([\\s\\S]*?\\n}\\n|const ${n} = .*\\n)`, 'm'));
     assert(found, `${file} has no ${n} at its top level`);
     return found[0];
   });
-  return vm.runInNewContext(`${parts.join('\n')}\n({ ${names.join(', ')} })`);
+  return vm.runInNewContext(`${parts.join('\n')}\n({ ${names.join(', ')} })`, rest);
 }
 // Values of another context have other prototypes.
 const same = (got, want, why) => assert.deepStrictEqual(JSON.parse(JSON.stringify(got)), want, why);
@@ -86,5 +87,23 @@ const checks = {
     same(splitArgs('--mascot red --nickname "Long name"'), ['--mascot', 'red', '--nickname', 'Long name']);
     same(splitArgs('   '), []);
   },
+  async alerts() {
+    const kept = new Map([['fleetos-alert-device', 'd1'], ['fleetos-alert-address', 'https://push/old']]), calls = [];
+    const sub = { endpoint: 'https://push/old' };
+    const { alertsMend } = take('alerts.js', 'ALERTS_DEVICE', 'ALERTS_ADDRESS', 'alertsId', 'alertsMend', {
+      localStorage: { getItem: (k) => kept.get(k) ?? null }, Notification: { permission: 'granted' }, alertsCan: () => true,
+      alertsWorker: async () => ({ pushManager: { getSubscription: async () => sub } }),
+      alertsSignUp: async () => { calls.push('add'); kept.set('fleetos-alert-device', 'd2').set('fleetos-alert-address', sub.endpoint); },
+      call: async (method, { op, id }) => calls.push(`${op} ${id}`),
+    });
+    await alertsMend();
+    same(calls, [], 'the same address: nothing to do');
+    sub.endpoint = 'https://push/new';
+    await alertsMend();
+    same(calls, ['add', 'remove d1']);
+    kept.clear();
+    await alertsMend();
+    same(calls.length, 2, 'alerts are off here: they stay off');
+  },
 };
-checks[check]();
+Promise.resolve(checks[check]()).catch((e) => { console.error(e); process.exit(1); });

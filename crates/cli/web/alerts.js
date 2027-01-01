@@ -4,6 +4,7 @@
 // with the same box only brings what is shown up to date.
 
 const ALERTS_DEVICE = 'fleetos-alert-device';
+const ALERTS_ADDRESS = 'fleetos-alert-address';
 // A page in front says so again before the server forgets it (90 s): no event says that a tab was killed.
 const ALERTS_FRONT_EVERY = 45000;
 
@@ -30,6 +31,30 @@ let alertsReady = null;
 /** The service worker of this page, registered once. */
 const alertsWorker = () => (alertsReady ??= navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready));
 
+/** Have alerts come to this browser, which allows them already. */
+async function alertsSignUp() {
+  const reg = await alertsWorker();
+  const { key } = await call('alerts', { op: 'key' });
+  const want = alertsBytes(key);
+  let sub = await reg.pushManager.getSubscription();
+  // Made for another key of the server: it cannot be used any more.
+  if (sub && !alertsSame(sub.options.applicationServerKey, want)) { await sub.unsubscribe(); sub = null; }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+  const j = sub.toJSON();
+  const { id } = await call('alerts', { op: 'add', name: alertsName(), endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth });
+  localStorage.setItem(ALERTS_DEVICE, id);
+  localStorage.setItem(ALERTS_ADDRESS, j.endpoint);
+}
+/** A browser can give its push address up for another, and then alerts would stop without a word. */
+async function alertsMend() {
+  const old = alertsId();
+  if (!old || !alertsCan() || Notification.permission !== 'granted') return;
+  const sub = await (await alertsWorker()).pushManager.getSubscription();
+  if (sub?.endpoint === localStorage.getItem(ALERTS_ADDRESS)) return;
+  await alertsSignUp();
+  if (alertsId() !== old) await call('alerts', { op: 'remove', id: old });
+}
+
 /** Words for what went wrong, and what to do. */
 function alertsWhy(e) {
   if (e?.name === 'NotAllowedError') return 'Your browser blocks alerts from this page, so this device gets none. Allow them in its site settings, then press the button.';
@@ -54,6 +79,8 @@ function alertsKeep() {
 // After app.js, which has `headers`.
 addEventListener('load', () => {
   alertsKeep();
+  // Without a connection it is tried again when the page is opened next.
+  alertsMend().catch(() => {});
   document.addEventListener('visibilitychange', alertsKeep);
   addEventListener('pagehide', () => alertsFront(false));
 });
@@ -127,16 +154,7 @@ function alertsView(box) {
   async function turnOn() {
     const permission = await Notification.requestPermission();
     if (permission !== 'granted') throw Object.assign(new Error('not allowed'), { name: 'NotAllowedError' });
-    const reg = await alertsWorker();
-    const { key } = await call('alerts', { op: 'key' });
-    const want = alertsBytes(key);
-    let sub = await reg.pushManager.getSubscription();
-    // Made for another key of the server: it cannot be used any more.
-    if (sub && !alertsSame(sub.options.applicationServerKey, want)) { await sub.unsubscribe(); sub = null; }
-    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
-    const j = sub.toJSON();
-    const { id } = await call('alerts', { op: 'add', name: alertsName(), endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth });
-    localStorage.setItem(ALERTS_DEVICE, id);
+    await alertsSignUp();
     alertsKeep();
   }
 
@@ -145,6 +163,7 @@ function alertsView(box) {
     const sub = await (await alertsWorker()).pushManager.getSubscription();
     await sub?.unsubscribe();
     localStorage.removeItem(ALERTS_DEVICE);
+    localStorage.removeItem(ALERTS_ADDRESS);
   }
 
   async function turnOff() {
