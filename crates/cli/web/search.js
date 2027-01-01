@@ -19,7 +19,7 @@ const searchComputer = (host) => (host && typeof pc === 'function' ? pc(host) : 
 function searchHit(f) {
   const where = [searchAgent(f), f.project, searchComputer(f.host), searchDay(f.at)].filter(Boolean).join(', ');
   return h('li', {}, h('button', { type: 'button', class: 'search-hit', onclick: () => openAt({ worker: f.worker, task: f.task, seq: f.seq, host: f.host }) },
-    h('span', { class: 'search-title two-lines' }, f.title),
+    h('span', { class: 'search-title' }, f.title.replace(/`/g, '')),
     h('span', { class: 'search-line' }, f.line.map(([text, hit]) => [text.replace(/`/g, ''), hit]).map(([text, hit]) => (hit ? h('mark', {}, text) : text))),
     h('span', { class: 'search-where' }, where)));
 }

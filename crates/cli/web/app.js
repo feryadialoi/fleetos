@@ -356,6 +356,8 @@ async function openAt({ worker, task, seq, host }) {
 }
 /** Show a place: what `go` and the browser's Back and Forward end in. `inside`: on a phone its page, not the list. */
 function arrive(to, { at: where = {}, inside = false } = {}) {
+  // The alert of work whose agent is gone names its task (`place_of` in alerts.rs).
+  if (to.view === 'work' && to.id?.startsWith('task:')) { go({ view: 'work' }, { auto: true }); openAt({ task: to.id.slice(5) }); return; }
   place = to;
   view = to.view;
   chosen = nowOf(to.id);

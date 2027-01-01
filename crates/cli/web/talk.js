@@ -67,7 +67,7 @@ function talksHeard(ids) {
 // --- The conversation ---------------------------------------------------------------------------
 
 // Words longer than this are cut until the person asks for them.
-const CLAMP = 1400;
+const CLAMP = 700;
 const whoSaid = (name) => (!name || name === 'human' ? 'You' : name.split(', ').map((n) => { const a = by(n); return a ? nameOf(a) : short(n); }).join(', '));
 
 /** Words in a bubble, of the person or of an agent. */

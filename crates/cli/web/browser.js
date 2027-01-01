@@ -59,6 +59,8 @@ function browserView(box, agentId, { say }) {
 
   const send = (msg) => { if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg)); };
   const fail = (text) => set(error, text || '');
+  // With no website open there is nothing to see or to point at. It keeps its width, which the view follows.
+  const blank = (is) => { stage.classList.toggle('browser-blank', is); pointer.hidden = is; };
   const wide = () => Math.min(BROWSER_MOST, Math.max(200, Math.round(stage.getBoundingClientRect().width || 1024)));
   const high = (w) => Math.min(BROWSER_MOST, Math.max(200, Math.round(w * (phone() ? 1.25 : 0.625))));
 
@@ -112,6 +114,7 @@ function browserView(box, agentId, { say }) {
       if (document.activeElement !== address) address.value = m.at === 'about:blank' ? '' : m.at;
       set(title, m.title && m.title !== m.at ? m.title : '');
       fail('');
+      blank(m.at === 'about:blank');
       set(hint, m.at === 'about:blank' ? 'Type the address of a website above, for example localhost:3000.' : 'Click the picture to use the website, or press Point at a part to say what should change. Press Escape to come back to the buttons.');
     } else if (m.part && m.take === false) {
       state.hover = m.part;
@@ -315,7 +318,7 @@ function browserView(box, agentId, { say }) {
     if (state.hover && state.point && !state.marks.some((m) => m.box.every((v, i) => v === state.hover.box[i]))) {
       const b = state.hover.box;
       frame(b, 2, 'rgba(33,82,255,0.08)', [6, 4]);
-      label(`${state.hover.tag} ${state.hover.selector}`.slice(0, 60), b[0], b[1] > 24 ? b[1] - 22 : b[1] + b[3] + 2, 13);
+      label((state.hover.selector.startsWith(state.hover.tag) ? state.hover.selector : `${state.hover.tag} ${state.hover.selector}`).slice(0, 60), b[0], b[1] > 24 ? b[1] - 22 : b[1] + b[3] + 2, 13);
     }
   }
 
@@ -333,6 +336,8 @@ function browserView(box, agentId, { say }) {
   });
   watch.observe(stage);
 
+  blank(true);
+  set(hint, 'Opening the browser.');
   connect();
   return {
     close() {

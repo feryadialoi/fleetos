@@ -2,8 +2,8 @@
 // The service worker of FleetOS (specs/alerts.md): it shows an alert when the push service wakes
 // it, and opens the page at the work the alert is for. It caches nothing and serves no request.
 
-/** The address of the page at the work `at` (an agent id, `plan:`, `auto:` or `task:`). The one line to change when the page has its own addresses. */
-const addressOf = (at) => (at ? `/#${encodeURIComponent(at)}` : '/');
+/** The address of the page at the work `at` (an agent id, `plan:`, `auto:` or `task:`), as `addressOf` in nav.js writes it. */
+const addressOf = (at) => (at ? `/#/work/${encodeURIComponent(at)}` : '/');
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));

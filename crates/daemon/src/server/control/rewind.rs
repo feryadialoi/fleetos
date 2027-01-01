@@ -443,7 +443,12 @@ impl Daemon {
         if let Some(root) = &plan.root {
             left.extend(self.apply(root, &plan.changes).await);
         }
-        let said: String = plan.text.lines().next().unwrap_or("").chars().take(80).collect();
+        let first = plan.text.lines().next().unwrap_or("").trim();
+        let said = match first.char_indices().nth(80) {
+            // At the end of a word, when there is one.
+            Some((i, _)) => format!("{}...", first[..i].rsplit_once(' ').map_or(&first[..i], |(words, _)| words)),
+            None => first.to_owned(),
+        };
         let note = format!("You went back to before \"{said}\". The agent knows nothing of what came after it.");
         self.event(None, &worker, "went_back", json!({ "text": note, "from": seq }));
         if now {

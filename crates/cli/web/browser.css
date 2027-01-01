@@ -12,6 +12,7 @@
   border: 1px solid var(--ds-line-strong); border-radius: var(--ds-radius-card); overflow: hidden;
   background: light-dark(#ffffff, #000000);
 }
+.browser-blank { height: 0; border-width: 0; }
 .browser-picture, .browser-marks { display: block; width: 100%; height: auto; }
 .browser-marks { position: absolute; inset: 0; pointer-events: none; }
 .browser-picture { cursor: default; touch-action: none; }

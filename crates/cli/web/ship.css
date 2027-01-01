@@ -3,7 +3,8 @@
 .ship[hidden],.ship [hidden]{display:none!important}
 .ship h3{margin:0 0 8px}
 .ship-where{margin:0;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
-.ship-problem{margin:0;padding:10px 12px;border-radius:12px;background:color-mix(in srgb,var(--ds-warn) 12%,transparent);color:var(--ds-fg);font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.ship-problem{margin:0;padding:10px 12px;border-radius:12px;background:var(--ds-raised);color:var(--ds-fg);font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.ship-problem.ds-warn{background:color-mix(in srgb,var(--ds-warn) 12%,transparent)}
 .ship-form,.ship-pr{display:grid;gap:12px;padding:14px;border-radius:14px;background:var(--ds-card)}
 .ship-form h3,.ship-pr h3{margin:0}
 .ship-choose{margin:0;padding:0;border:0;min-width:0}
