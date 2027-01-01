@@ -8,6 +8,7 @@ mod hold;
 mod hook;
 mod login;
 mod models;
+mod publish;
 mod run;
 // Used by build.rs; here so its tests run.
 #[cfg(test)]
@@ -463,6 +464,19 @@ enum Cmd {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Give an HTML file to FleetOS as a page and print its address. The same name again is a
+    /// new version. Only the person shares or deletes a page.
+    #[command(display_order = 17)]
+    Publish {
+        /// The HTML file: one file, at most 5 MiB, with its styles, scripts and pictures inside.
+        file: std::path::PathBuf,
+        /// The page's title; default its own <title>.
+        #[arg(long)]
+        title: Option<String>,
+        /// The page's name: lowercase letters, digits, dots, dashes, underscores. Default from the file.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Follow a task's events until it finishes.
     #[command(display_order = 7)]
@@ -1090,6 +1104,12 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             events::run(Client::new(paths), follow, worker, kinds, json).await
         }
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Publish { file, title, name } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            publish::run(Client::new(paths), caller(), &file, title, name).await
+        }
         Cmd::Agent { cmd } => agent::run(cmd).await,
         Cmd::Models { kind, json } => {
             if let Err(e) = start_daemon(&paths).await {

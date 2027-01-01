@@ -2878,6 +2878,11 @@ impl Daemon {
         self.workers().get(name).map(|w| w.info.state.to_string())
     }
 
+    /// The lead at the top of a worker's chain and the task it runs now, when it is known.
+    pub(super) fn standing_of(&self, name: &str) -> Option<(String, Option<Uuid>)> {
+        self.workers().get(name).map(|w| (w.info.root.clone(), w.info.current_task))
+    }
+
     /// The copy of its repository a worker works in, when it has one.
     pub(super) fn copy_of(&self, name: &str) -> Option<String> {
         self.workers().get(name)?.info.worktree.clone()
@@ -4366,6 +4371,7 @@ pub(super) mod tests {
             triggers: Default::default(),
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
+            uploads: Default::default(),
         })
     }
 

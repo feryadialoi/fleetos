@@ -527,6 +527,11 @@ impl Daemon {
                 Ok(v) => json!({ "ok": true, "result": v }),
                 Err(e) => refusal(&e),
             },
+            // A page made on a computer that joined this one (specs/pages.md R-004).
+            Some("page_publish") => match self.on_page_publish(from, conn, req) {
+                Ok(v) => json!({ "ok": true, "result": v }),
+                Err(e) => refusal(&e),
+            },
             // It logged out: forget it here too. Only a computer that joined can.
             Some("leave") => {
                 let host = self.store().host(from).ok().flatten();

@@ -15,6 +15,7 @@ pub mod lineage;
 pub mod mailtext;
 pub mod models;
 pub mod pane;
+pub mod pages;
 pub mod paths;
 pub mod restart;
 pub mod rpc;
