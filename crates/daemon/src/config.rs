@@ -56,7 +56,8 @@
 //! mcp = ["memoryos"]
 //! mcp_allow = false     # true: claude may call every tool of those servers without asking
 //! close_idle_s = 86400          # close a worker that had nothing to do for a day (0: never)
-//! terminal = ["claude", "agy"] # these kinds run their real TUI, joinable with `fleetos attach`
+//! # These kinds run their real TUI, joinable with `fleetos attach`.
+//! terminal = ["claude", "agy", "agentos"]
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Permission mode of a spawn that names none: "ask" (the default), "worktree" or "auto".

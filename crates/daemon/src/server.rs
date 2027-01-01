@@ -625,8 +625,10 @@ impl Daemon {
                 Ok((req, Ok(()))) => {
                     let id = req.id.clone();
                     // A push takes mail when there is some, perhaps an hour from now: a session
-                    // that closed meanwhile would lose it (specs/messaging.md R-013).
-                    let waits = req.method == "push";
+                    // that closed meanwhile would lose it (specs/messaging.md R-013). A hook is
+                    // stopped when a person answers its call in the terminal
+                    // (specs/agentos.md R-010).
+                    let waits = matches!(req.method.as_str(), "push" | "terminal_hook");
                     let out = tokio::select! {
                         biased;
                         () = closed(lines.get_mut()), if waits => break,

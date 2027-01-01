@@ -129,6 +129,89 @@ for raw in sys.stdin:
         report("idle")
 "#;
 
+/// A stand-in AgentOS chat, as 0.1.67 behaves: it asks its terminal for the cursor and ends without
+/// an answer; `idle` comes again with the first key after a turn; `Stop` and then `done` end a
+/// turn; a new chat has a passing session id until its first tool call. `CARD` shows a card that its
+/// hook or a key answers, `SLOW` runs long enough for a message to join, `FAIL` ends in an error.
+const AGENTOS: &str = r#"#!/usr/bin/env python3
+import base64, json, os, select, signal, subprocess, sys, time, tty
+args = sys.argv[1:]
+open("args", "a").write(json.dumps(args) + "\n")
+if "--settings" not in args: sys.exit(2)
+settings = json.loads(args[args.index("--settings") + 1])
+tty.setraw(0)
+resumed = args[args.index("--session") + 1] if "--session" in args else None
+session = resumed or "passing"
+def out(text):
+    sys.stdout.write(text); sys.stdout.flush()
+def report(state, msg=""):
+    more = ":msg=" + base64.b64encode(msg[:160].encode()).decode() if msg else ""
+    out("\x1b]7501;state=" + state + ":app=agentos" + more + "\x1b\\")
+def start(event, data):
+    cmd = settings["hooks"][event][0]["hooks"][0]["command"]
+    p = subprocess.Popen(cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    p.stdin.write(json.dumps({"hook_event_name": event, "session_id": session, **data})); p.stdin.close()
+    return p
+def hook(event, **data):
+    p = start(event, data); said = p.stdout.read(); p.wait(); return said
+def keys(wait):
+    return os.read(0, 65536).decode() if select.select([0], [], [], wait)[0] else ""
+typed = ""
+def message(wait):
+    """One submitted message, "\x1b" for Esc, or None when nothing came."""
+    global typed
+    until = time.time() + wait
+    while time.time() < until:
+        typed += keys(0.05)
+        if typed.startswith("\x1b") and not typed.startswith("\x1b["):
+            typed = typed[1:]; open("escapes", "a").write("x"); return "\x1b"
+        if "\r" in typed:
+            line, typed = typed.split("\r", 1)
+            return line.replace("\x1b[200~", "").replace("\x1b[201~", "")
+    return None
+out("\x1b[?u\x1b[c\x1b[6n")
+asked = ""
+while "R" not in asked:
+    got = keys(3)
+    if not got: sys.exit("The cursor position could not be read within a normal duration")
+    asked += got
+hook("SessionStart", source="resume" if resumed else "startup")
+if os.path.exists("no-model"): report("error", "no model is configured")
+else: report("idle")
+def turn(line):
+    global session
+    open("prompts", "a").write(line + "\n")
+    report("idle"); report("working", line)
+    hook("UserPromptSubmit", prompt=line)
+    said = "did: " + line.strip() + " " + "long " * 60 + "END"
+    if "FAIL" in line: return report("error", "the provider is away")
+    if "SLOW" in line:
+        more = message(2)
+        if more == "\x1b": return report("idle")
+        said = "joined: " + str(more)
+    if "CARD" in line:
+        session = resumed or "lasting"
+        call = {"tool_name": "Bash", "tool_input": {"command": "git push origin main " + "x" * 300}}
+        hook("PreToolUse", **call)
+        report("blocked:kind=permission", "Allow it?")
+        asks = start("PermissionRequest", call)
+        while True:
+            key = keys(0.05)
+            if key:
+                os.killpg(asks.pid, signal.SIGKILL); answer = {"behavior": "allow" if key == "y" else "deny", "message": "by key"}
+                break
+            if asks.poll() is not None:
+                answer = json.loads(asks.stdout.read())["hookSpecificOutput"]["decision"]; break
+        report("working", line)
+        said = "card: " + json.dumps(answer, sort_keys=True)
+        if message(0.7) == "\x1b": return report("idle")
+    hook("Stop", last_assistant_message=said)
+    report("done", said)
+while True:
+    line = message(3600)
+    if line and line != "\x1b": turn(line)
+"#;
+
 /// A stand-in agy: OSC 7501 only. A prompt with `PERM` in it ends in agy's own permission dialog
 /// (`blocked`, `kind=permission`), whose answer is the next line read: a key from fleetosd would
 /// arrive there too. The answer is kept in `dialog-answer`; every prompt in `prompts`.
@@ -226,12 +309,15 @@ impl Daemon {
         common::write_script(&tui, TUI);
         let agy = dir.path().join("agy");
         common::write_script(&agy, AGY);
+        let agentos = dir.path().join("agentos");
+        common::write_script(&agentos, AGENTOS);
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\nagy = \"{}\"\n[workers]\nterminal = [\"claude\", \"agy\"]\n{workers}",
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\nagy = \"{}\"\nagentos = \"{}\"\n[workers]\nterminal = [\"claude\", \"agy\", \"agentos\"]\n{workers}",
                 tui.display(),
-                agy.display()
+                agy.display(),
+                agentos.display()
             ),
         )
         .expect("config");
@@ -659,8 +745,12 @@ impl Daemon {
 
 /// Keys typed in an attached viewer, then Enter.
 fn type_line(viewer: &mut std::os::unix::net::UnixStream, text: &str) {
+    press(viewer, &format!("{text}\r"));
+}
+
+/// Keys typed in an attached viewer.
+fn press(viewer: &mut std::os::unix::net::UnixStream, data: &str) {
     use std::io::Write;
-    let data = format!("{text}\r");
     let mut frame = vec![0u8];
     frame.extend((data.len() as u16).to_be_bytes());
     frame.extend(data.as_bytes());
@@ -806,4 +896,126 @@ fn agy_leaves_its_own_dialog_to_the_person_who_typed_the_turn() {
     assert!(d.open_requests().is_empty());
     type_line(&mut viewer, "y");
     wait_for("the answer", || d.file("dialog-answer") == "'y\\n'");
+}
+
+impl Daemon {
+    /// A task for an AgentOS worker, and its result once it has ended.
+    fn does(&self, worker: &str, prompt: &str) -> Value {
+        self.ended(&self.dispatch(worker, prompt))
+    }
+
+    fn open_request(&self) -> String {
+        wait_for("a request", || self.open_requests().len() == 1);
+        self.open_requests().remove(0)
+    }
+
+    fn approve(&self, allow: bool, note: Option<&str>) {
+        let request = self.open_request();
+        self.call("approve", json!({ "as": "human", "request_id": request, "allow": allow, "note": note }));
+    }
+}
+
+// spec: agentos.AC-009
+// spec: agentos.AC-010
+#[test]
+fn agentos_runs_its_chat_and_each_turn_ends_its_task() {
+    let d = Daemon::start();
+    let w = d.worker_of("agentos");
+    // More than the one line that its report holds, and the next task too.
+    for prompt in ["first", "/clear it"] {
+        let got = d.does(&w, prompt);
+        assert_eq!(got["state"], "done", "{got}");
+        assert!(got.to_string().contains("long END"), "{got}");
+    }
+    assert!(d.file("prompts").contains("Task: /clear it"), "{}", d.file("prompts"));
+    let got = d.does(&w, "FAIL now");
+    assert_eq!(got["state"], "failed", "{got}");
+    assert!(got.to_string().contains("the provider is away"), "{got}");
+    assert_eq!(d.does(&w, "and on")["state"], "done");
+}
+
+// spec: agentos.AC-009
+#[test]
+fn a_task_for_an_agentos_without_a_model_fails_with_its_words() {
+    let d = Daemon::start();
+    std::fs::write(d.cwd.join("no-model"), "").expect("file");
+    let w = d.worker_of("agentos");
+    let got = d.does(&w, "anything");
+    assert_eq!(got["state"], "failed", "{got}");
+    assert!(got.to_string().contains("no model is configured"), "{got}");
+}
+
+// spec: agentos.AC-011
+#[test]
+fn a_steer_joins_the_running_agentos_turn() {
+    let d = Daemon::start();
+    let w = d.worker_of("agentos");
+    let task = d.dispatch(&w, "SLOW work");
+    wait_for("the turn", || d.file("prompts").contains("SLOW"));
+    std::thread::sleep(Duration::from_millis(300));
+    let how = d.call("steer", json!({ "as": "human", "task": task, "text": "use tabs" }));
+    assert_eq!(how["how"], "in place");
+    let got = d.ended(&task);
+    assert_eq!(got["state"], "done", "{got}");
+    assert!(got.to_string().contains("joined: use tabs"), "{got}");
+    // At a card it is the answer.
+    let task = d.dispatch(&w, "CARD one");
+    d.open_request();
+    d.call("steer", json!({ "as": "human", "task": task, "text": "do not push" }));
+    let got = d.ended(&task).to_string();
+    assert!(got.contains("deny") && got.contains("do not push"), "{got}");
+    assert!(d.open_requests().is_empty());
+    assert!(d.file("escapes").is_empty(), "nothing was interrupted");
+}
+
+// spec: agentos.AC-012
+#[test]
+fn an_agentos_card_is_answered_by_the_supervisor_or_the_person_at_it() {
+    let d = Daemon::start();
+    let w = d.worker_of("agentos");
+    let task = d.dispatch(&w, "CARD one");
+    d.approve(true, None);
+    assert!(d.ended(&task).to_string().contains("allow"));
+    let task = d.dispatch(&w, "CARD two");
+    d.approve(false, Some("not on a Friday"));
+    let got = d.ended(&task).to_string();
+    assert!(got.contains("deny") && got.contains("not on a Friday"), "{got}");
+
+    let task = d.dispatch(&w, "CARD three");
+    d.open_request();
+    let mut viewer = d.attach(&w);
+    press(&mut viewer, "y");
+    assert!(d.ended(&task).to_string().contains("by key"));
+    assert!(d.open_requests().is_empty());
+}
+
+// spec: agentos.AC-013
+#[test]
+fn a_cancel_with_an_open_agentos_card_stops_the_turn() {
+    let d = Daemon::start();
+    let w = d.worker_of("agentos");
+    let task = d.dispatch(&w, "CARD one");
+    d.open_request();
+    d.call("cancel", json!({ "as": "human", "task": task }));
+    assert_eq!(d.ended(&task)["state"], "cancelled");
+    assert!(d.open_requests().is_empty());
+    wait_for("the worker free", || d.state(&w) == "idle");
+    assert_eq!(d.does(&w, "next")["state"], "done");
+}
+
+// spec: agentos.AC-014
+#[test]
+fn an_agentos_worker_is_known_by_the_lasting_id_of_its_conversation() {
+    let d = Daemon::start();
+    let w = d.worker_of("agentos");
+    let session = || {
+        let all = d.call("status", json!({ "as": "human" }));
+        let all = all.as_array().cloned().unwrap_or_default();
+        all.iter().find(|x| x["name"] == json!(w)).map(|x| x["session"].clone())
+    };
+    assert_eq!(session(), Some(Value::Null), "a passing id opens nothing");
+    let task = d.dispatch(&w, "CARD one");
+    d.approve(true, None);
+    d.ended(&task);
+    assert_eq!(session(), Some(json!("lasting")));
 }

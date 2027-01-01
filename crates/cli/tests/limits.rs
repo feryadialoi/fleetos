@@ -854,7 +854,7 @@ fn an_interactive_spawn_runs_in_a_terminal_whatever_the_config_says() {
         json!({ "as": "human", "kind": "pi", "cwd": d.cwd, "interactive": true }),
     );
     assert_eq!(reason, "", "{message}");
-    assert!(message.contains("only claude and agy"), "{message}");
+    assert!(message.contains("these can: claude, agy, agentos"), "{message}");
 
     let headless = d.spawn_kind("human", "claude");
     assert_ne!(d.status(&headless)["terminal"], json!(true));

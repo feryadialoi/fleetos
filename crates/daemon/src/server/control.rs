@@ -465,7 +465,8 @@ pub(super) struct SpawnParams {
     /// human may (DESIGN.md section 16.24).
     supervisor: Option<String>,
     /// Run its real TUI in a terminal (true) or headless (false), whatever config
-    /// `[workers] terminal` says. claude and agy only (DESIGN.md section 16.27).
+    /// `[workers] terminal` says. For the kinds whose definition has `terminal`
+    /// (DESIGN.md section 16.27).
     interactive: Option<bool>,
     /// `"all"`: start every MCP server the user's own session has, claude.ai connectors
     /// included, instead of only `[workers] mcp` (DESIGN.md section 16.32).
@@ -1545,8 +1546,9 @@ impl Daemon {
         let named = p.name.as_deref().map(name_part).transpose()?;
         if p.interactive == Some(true) && !p.kind.agent().terminal {
             return Err(RpcError::invalid_params(format!(
-                "interactive: only claude and agy run their real TUI as a worker, not {}",
-                p.kind
+                "interactive: {} cannot run its real TUI as a worker; these can: {}",
+                p.kind,
+                AgentKind::with_terminal()
             )));
         }
         // A worker has the user's own tools unless asked to be lean (specs/worker-tools.md).
@@ -3462,9 +3464,11 @@ impl Daemon {
             ));
         }
         let commands = self.controlled(&task.worker, &p.caller)?;
-        let kind = self.workers().get(&task.worker).map(|w| w.info.kind);
+        let in_place = self.workers().get(&task.worker).is_some_and(|w| {
+            fleetos_workers::native_steer(w.info.kind, w.terminal.is_some())
+        });
         let _ = commands.send(Command::Steer(p.text.clone()));
-        let how = if kind.is_some_and(fleetos_workers::native_steer) {
+        let how = if in_place {
             "in place"
         } else {
             "by interrupt"

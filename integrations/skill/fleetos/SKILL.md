@@ -110,7 +110,7 @@ you spawn anything. A plan that puts every worker on the top model is the mistak
 A worker is a persistent agent you drive across several tasks.
 
 **When your user wants a real interactive session**, spawn a worker anyway, with
-`interactive: true` (claude or agy): it runs its real interactive TUI whatever config.toml
+`interactive: true` (claude, agy or agentos): it runs its real interactive TUI whatever config.toml
 `[workers] terminal` says, in a pane beside yours in Rex or tmux, and `fleetos attach <worker>`
 joins it from any terminal. Tell your user that. It stays supervised: its approvals and end mail you. A session you start
 yourself outside FleetOS (`claude "<brief>"` in a new tab) is only a peer: you cannot watch,

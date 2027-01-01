@@ -410,10 +410,11 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
         "approval_needed" => ("ask", Color::Amber, call_text(data)),
         "approval_auto" => ("auto", Color::Green, call_text(data)),
         "approval_answered" => {
-            let (badge, color) = if data["allow"] == json!(true) {
-                ("allow", Color::Green)
-            } else {
-                ("deny", Color::Amber)
+            let (badge, color) = match data["allow"].as_bool() {
+                Some(true) => ("allow", Color::Green),
+                Some(false) => ("deny", Color::Amber),
+                // At the agent's own dialog, which does not say what the answer was.
+                None => ("answered", Color::Green),
             };
             let note = match field("note") {
                 "" => String::new(),
@@ -609,6 +610,9 @@ mod tests {
             color("approval_answered", json!({ "allow": false })),
             ("deny", amber.clone())
         );
+        // Answered in the terminal: not known to be a denial.
+        let at_dialog = json!({ "by": "terminal" });
+        assert_eq!(color("approval_answered", at_dialog), ("answered", green.clone()));
         assert_eq!(color("approval_needed", json!({})), ("ask", amber.clone()));
         assert_eq!(
             color("turn_ended", json!({ "outcome": "failed" })),

@@ -1509,7 +1509,7 @@ PTY that fleetosd holds, joinable from any terminal.
   `--settings {"agentMode":""}` (Default mode; its default, Auto, asks for almost nothing).
   Its hooks come only from hooks.json, so install.sh adds `SessionStart` and `PreToolUse`
   running `fleetos terminal-hook`, which acts only when `FLEETOS_TERMINAL` is set.
-- Not yet: codex, opencode and pi as terminal workers, attaching across the mesh, agy's token
+- Not yet: codex, opencode and pi as terminal workers (agentos: section 16.53), attaching across the mesh, agy's token
   counts, and background commands (a terminal worker's turn ends without waiting for them).
 - A spawn may name the worker for its job: `--name "add receipt function"` (MCP `name`) gives
   `claude.add-receipt-function`, at most 4 words of letters and digits, `-2` and on when the
@@ -1714,7 +1714,7 @@ Four gaps the same report named, after sections 16.23 to 16.26.
 - **An interactive worker without the config.** An agent asked for "a real interactive
   Claude" on a machine whose `[workers] terminal` was empty, so it opened `claude "<brief>"` in
   a tab: a peer it could not supervise. `spawn` takes `interactive` (`true` the real TUI,
-  `false` headless, absent the config), for claude and agy only. It is kept on the worker row
+  `false` headless, absent the config), for the kinds whose definition has `terminal`. It is kept on the worker row
   (`workers.terminal`), so a resume after a restart and `fresh` run it the same way.
 - **`fleetos config check [file]`** parses config.toml and compiles the hold rules, as fleetosd
   would (`fleetos_daemon::check_config`). It prints `ok: <path>`, or the error or warnings and
@@ -2281,3 +2281,31 @@ what to do (`specs/web-console.md`).
   and restarts `fleetos mcp` lost a message in 11 of 12 runs.
 - The connection now watches for its end while a `push` waits, and drops the wait (`closed` in `server.rs`,
   `specs/messaging.md` R-013). Other calls end soon and are answered as before.
+
+### 16.53 AgentOS as a terminal worker (built 2027-01-01)
+
+AgentOS could only run headless as a worker (`agentos acp`): the real TUI was refused for it and no text
+said why. Nothing prevented it but two things its chat lacked, now in AgentOS (its `specs/hooks.md` R-027 and
+R-028): a `PermissionRequest` hook, and `--settings` for one chat.
+
+- The worker is `agentos chat --settings <json>` in the PTY of section 16.19. The settings have the hooks
+  that run `fleetos terminal-hook`, `permissions.mode: "ask"`, and the `fleetos` server under the worker's own
+  name. AgentOS then leaves the channel of its FleetOS extension alone, so mail comes once.
+- OSC 7501 ends a turn (`done`, or `error` with why) and the `Stop` hook before it brings the whole reply: the
+  report holds one line of at most 160 characters. `idle` before the turn's first `working` is AgentOS's
+  answer to the paste, not an interruption.
+- AgentOS takes a message into its running turn, so a steer is typed and interrupts nothing. An open card takes
+  no typing: there the steer is the answer to the card, a "no" with the instruction.
+- Esc answers an open card "no" and only then stops a turn, so a cancel presses it once more for each.
+- A person may answer a card in the pane. AgentOS then stops the hook; fleetosd sees its connection end
+  (`closed`, section 16.52) and settles the request. This holds for Claude's hooks as well.
+- A new conversation has its lasting id only once its first message is stored. The worker keeps the id of the
+  hooks after that, so it goes on with the same conversation after a restart.
+- An answer given in the terminal is shown as `answered`: the feeds called it `deny`, also when the person had
+  allowed the call, because the event does not say which it was.
+- AgentOS asks its terminal for the cursor at its start and ends without an answer. Nobody may be attached
+  then, so fleetosd answers, and viewers do not get the question.
+- AgentOS reports no tokens and has no transcript, so a task shows none, and only tool calls and the final
+  reply are seen in `fleetos watch`. The pane shows everything.
+- A terminal worker of any kind now gets the variables its definition names (`env`), which only headless
+  ones got.

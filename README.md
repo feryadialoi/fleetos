@@ -341,8 +341,8 @@ cut; `--json` carries it whole as `model`.
 
 ### Join a worker from any terminal
 
-With `[workers] terminal = ["claude", "agy"]` in `~/.fleetos/config.toml`, claude and agy workers
-run their real TUI in a terminal that fleetosd holds, instead of headless. fleetosd keeps
+With `[workers] terminal = ["claude", "agy", "agentos"]` in `~/.fleetos/config.toml`, workers of these
+kinds run their real TUI in a terminal that fleetosd holds, instead of headless. fleetosd keeps
 driving them, and you can watch or take over from any terminal: Rex, Warp, iTerm, an ssh
 session.
 
@@ -352,8 +352,9 @@ fleetos attach claude.myproject.w1   # join it from any terminal; Ctrl-] leaves,
 fleetos screen claude.myproject.w1   # the screen as text, for a script or an agent
 ```
 
-`--interactive` (MCP `interactive: true`) runs one claude or agy worker this way without the
-config, and `--headless` runs one headless when the config lists its kind.
+`--interactive` (MCP `interactive: true`) runs one claude, agy or agentos worker this way
+without the config, and `--headless` runs one headless when the config lists its kind. AgentOS needs
+to know `agentos chat --settings`: an older one says so when it is spawned.
 
 A spawn from Rex or tmux opens a pane running `fleetos attach` (`--no-pane`, or `pane: false`
 for the MCP tool, skips it). The pane is only a view: closing it leaves the worker running,
