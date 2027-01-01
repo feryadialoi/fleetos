@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fleetos_daemon::{Client, is_unnamed, only_words};
+use fleetos_daemon::{Client, Subject, is_unnamed, only_words, subject};
 use fleetos_daemon::cron::Cron;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
@@ -23,6 +23,10 @@ pub const RUNS_READ: usize = 72;
 /// Tasks read for it. The person's own open work older than these is not listed.
 const TASKS_READ: u32 = 300;
 
+/// How long a session that ended is offered to go on here, and how many at most.
+const ENDED_FOR: time::Duration = time::Duration::days(3);
+const ENDED_SHOWN: usize = 12;
+
 /// What the board is made of, as read from the daemon.
 pub struct Desk<'a> {
     fleet: &'a Fleet,
@@ -38,6 +42,36 @@ pub struct Desk<'a> {
     told: Option<&'a [String]>,
     /// What this page calls each computer, and the agent work starts with there.
     kept: &'a [Value],
+    /// The version of FleetOS on each joined computer that answered; none where it does not say.
+    versions: &'a HashMap<String, Option<String>>,
+}
+
+/// A command that can be answered in the list is at most this long (R-033).
+const QUICK: usize = 60;
+
+/// Whether `full`, what an agent asks to run, is one short command and nothing beside it that
+/// the list would not show: the person sees all of what they allow.
+fn quick(tool: &str, full: &str) -> bool {
+    let Subject::Command(command) = subject(tool, full) else { return false };
+    let plain = |c: char| c == ' ' || c.is_ascii_graphic() || c.is_alphanumeric();
+    let known = match serde_json::from_str::<Value>(full) {
+        Ok(Value::Object(o)) => o.keys().all(|k| matches!(k.as_str(), "command" | "cmd" | "description" | "title" | "timeout")),
+        _ => false,
+    };
+    known && command.chars().count() <= QUICK && command.chars().all(plain)
+}
+
+/// Whether the FleetOS `theirs` is older than `ours`, by their release numbers. One that does not
+/// say its version is from before it was told.
+fn older(theirs: Option<&str>, ours: &str) -> bool {
+    fn number(v: &str) -> Option<Vec<u32>> {
+        let v = v.split(['-', ' ']).next()?;
+        v.split('.').map(|n| n.parse().ok()).collect()
+    }
+    match theirs.map(number) {
+        None => true,
+        Some(theirs) => matches!((theirs, number(ours)), (Some(a), Some(b)) if a < b),
+    }
 }
 
 fn finished(state: &str) -> bool {
@@ -239,7 +273,11 @@ impl Desk<'_> {
             .flat_map(|n| n["tasks"].as_array().into_iter().flatten())
             .filter_map(|t| t.as_str().map(str::to_owned))
             .collect();
+        let done = |t: &&Value| text(t, "state") == "done" && !shown.contains(&text(t, "id")) && self.today(t);
         json!({
+            "talks": self.talks(&agents),
+            "ended": self.ended(),
+            "done_today": self.fleet.tasks.iter().filter(done).count(),
             "host": self.host,
             "zone": self.now.offset().whole_minutes(),
             "now": now_ms,
@@ -256,6 +294,44 @@ impl Desk<'_> {
             "projects": self.projects(),
             "scripts": self.fleet.scripts,
         })
+    }
+
+    /// Whether `task` ended on the day the person's browser has now.
+    fn today(&self, task: &Value) -> bool {
+        OffsetDateTime::from_unix_timestamp(ms(task["updated_at"].as_str()) / 1000)
+            .is_ok_and(|t| t.to_offset(self.now.offset()).date() == self.now.date())
+    }
+
+    /// Sessions the person had in a terminal of their own that ended lately, latest first. They can go
+    /// on here (specs/conversation.md R-006); workers and woken agents are not theirs.
+    fn ended(&self) -> Vec<Value> {
+        let all = |key: fn(&Value) -> String, list: &[Value]| list.iter().map(key).filter(|s| !s.is_empty()).collect::<HashSet<_>>();
+        let workers = all(|w| text(w, "name"), &self.fleet.workers);
+        let session = |v: &Value| text(v, "session");
+        let mut open = all(session, &self.fleet.workers);
+        open.extend(self.fleet.peers.iter().filter(|p| p["live"] == json!(true)).map(session));
+        let since = self.now - ENDED_FOR;
+        let mut list: Vec<&Value> = self.fleet.peers.iter()
+            .filter(|p| p["live"] == json!(false) && !workers.contains(&text(p, "name")) && p["model"].is_string())
+            .filter(|p| !session(p).is_empty() && !text(p, "cwd").is_empty() && !open.contains(&session(p)))
+            .filter(|p| ms(p["last_seen"].as_str()) / 1000 > since.unix_timestamp())
+            .collect();
+        list.sort_by_key(|p| std::cmp::Reverse(ms(p["last_seen"].as_str())));
+        let mut seen = HashSet::new();
+        list.retain(|p| seen.insert(session(p)));
+        list.iter().take(ENDED_SHOWN).map(|p| {
+            let (name, cwd) = (text(p, "name"), text(p, "cwd"));
+            json!({ "id": name, "ended": ms(p["last_seen"].as_str()), "session": true, "kind": p["kind"], "session_id": p["session"],
+                "title": text(p, "title"), "who": who(&text(p, "kind"), &text(p, "model")), "project": folder(&cwd), "cwd": cwd,
+                "host": host_of(&name).unwrap_or(self.host), "remote": host_of(&name).is_some() })
+        }).collect()
+    }
+
+    /// The open questions between two agents that are both shown (R-039).
+    fn talks(&self, agents: &[Value]) -> Vec<Value> {
+        let here = |v: &Value| agents.iter().any(|a| a["id"] == *v);
+        let open = self.fleet.asks.iter().filter(|a| here(&a["from"]) && here(&a["to"]));
+        open.map(|a| json!({ "from": a["from"], "to": a["to"], "text": a["text"] })).collect()
     }
 
     fn agents(
@@ -338,6 +414,7 @@ impl Desk<'_> {
                 "title": self.plan_name(p), "doing": first_line(&text(p, "goal")), "who": "Plan",
                 "project": folder(&cwd), "cwd": cwd, "host": host_of(&text(p, "id")).unwrap_or(self.host),
                 "remote": host_of(&text(p, "id")).is_some(), "since": p["started"].as_i64().or(p["created_at"].as_i64()),
+                "born": p["created_at"],
             }));
         }
     }
@@ -425,6 +502,8 @@ impl Desk<'_> {
         };
         json!({
             "id": name, "under": null, "state": state, "word": word, "session": true,
+            // Its steps show only in its own window (R-035).
+            "unseen": true, "born": at("registered_at"), "kind": p["kind"], "session_id": p["session"],
             "title": text(p, "title"), "opened": at("registered_at"),
             "who": who(&text(p, "kind"), &text(p, "model")),
             "remote": host_of(name).is_some(),
@@ -449,7 +528,7 @@ impl Desk<'_> {
         let program = text(v, "program");
         json!({
             "id": format!("held:{name}"), "under": null, "state": state, "word": word, "session": true,
-            "held": format!("held:{name}"), "terminal": true, "program": true,
+            "held": format!("held:{name}"), "terminal": true, "program": true, "unseen": true, "born": v["since"],
             "kind": v["kind"].as_str().unwrap_or(&program), "who": v["called"].as_str().unwrap_or(&program),
             "title": text(says, "title"), "says": text(says, "message"), "resume": text(says, "resume"),
             "opened": v["since"], "since": since, "remote": host_of(&name).is_some(),
@@ -509,7 +588,7 @@ impl Desk<'_> {
         };
         let doing = match state {
             "wait" | "asks" => ask
-                .map(|a| format!("Wants to run {}", call_text(a)))
+                .map(|a| says(a).unwrap_or_else(|| format!("Wants to run {}", call_text(a))))
                 .unwrap_or_else(|| "Waits for an answer".into()),
             "starting" => "Starting up".into(),
             "idle" if w.title.is_empty() => "Has no work yet".into(),
@@ -525,7 +604,7 @@ impl Desk<'_> {
             "doing": first_line(&doing), "title": w.title,
             "project": folder(&cwd), "cwd": cwd, "branch": info["branch"],
             "host": host_of(&w.name).unwrap_or(self.host),
-            "since": w.since.map(|age| now - age),
+            "since": w.since.map(|age| now - age), "born": ms(info["started_at"].as_str()),
             "task": w.task.clone().or_else(|| crate::top::latest_task(&self.fleet.tasks, &w.name)),
             "running": w.task, "terminal": w.terminal && self.opens(&w.name), "remote": host_of(&w.name).is_some(),
             "ask": ask.map(|a| self.ask(a)), "back": self.back(w),
@@ -552,6 +631,7 @@ impl Desk<'_> {
             "request": a["request_id"], "tool": a["tool"], "text": words.unwrap_or_else(|| call_text(a)), "full": a["full"],
             // Raised with fleetos_request_approval: a question, not a tool call.
             "question": text(a, "tool") == "request_approval",
+            "says": says(a), "quick": quick(&text(a, "tool"), &text(a, "full")),
             "mine": text(a, "approvals") != "supervisor",
             "asked": asked_at(&text(a, "request_id")),
         })
@@ -733,6 +813,8 @@ impl Desk<'_> {
                 // Its FleetOS cannot tell what its sessions are called.
                 "nameless": self.fleet.peers.iter()
                     .any(|p| host_of(&text(p, "name")) == Some(label.as_str()) && p.get("working").is_none()),
+                "waiting": h["queued"],
+                "old": self.versions.get(&label).is_some_and(|v| older(v.as_deref(), crate::VERSION)),
                 "seen": h["seen_at"].as_i64().map(|s| s * 1000) }));
         }
         out
@@ -795,6 +877,13 @@ impl Desk<'_> {
     }
 }
 
+/// What an agent says its request is for, when it sends that beside the call (R-032).
+fn says(request: &Value) -> Option<String> {
+    let call: Value = serde_json::from_str(&text(request, "full")).ok()?;
+    let words = first_line(call["description"].as_str()?);
+    (!words.is_empty() && text(request, "tool") != "request_approval").then_some(words)
+}
+
 fn went_well(run: &Value) -> bool {
     text(run, "outcome") == "done"
 }
@@ -817,6 +906,7 @@ pub struct Read {
     plans: Vec<Value>,
     told: Vec<String>,
     kept: Vec<Value>,
+    versions: HashMap<String, Option<String>>,
 }
 
 /// How long a joined computer has to answer. One that fell asleep must not hold up the page.
@@ -848,6 +938,7 @@ struct There {
     fleet: Fleet,
     handled: HashSet<String>,
     zone: UtcOffset,
+    version: Option<String>,
     plans: Vec<Value>,
 }
 
@@ -899,7 +990,7 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
             tasks: named(&tasks, &["id", "worker", "supervisor"]),
             approvals: named(&approvals, &["request_id", "worker", "task"]),
             models: HashMap::new(),
-            asks_open: 0,
+            asks: named(&call("asks", json!({})).await.unwrap_or(Value::Null), &["from", "to"]),
             unreachable: Vec::new(),
             schedules,
             // Its own view of the person's other computers is not repeated here.
@@ -915,6 +1006,7 @@ async fn there(client: Client, label: &str) -> Result<There, String> {
             .filter_map(|h| Some(format!("{}@{label}", h.as_str()?)))
             .collect(),
         zone: UtcOffset::from_whole_seconds(minutes).unwrap_or(UtcOffset::UTC),
+        version: zone["version"].as_str().map(str::to_owned),
         plans,
     })
 }
@@ -935,6 +1027,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
     let told = own("hook", json!({ "as": "human", "op": "list" })).await?;
     let told = told.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     let mut zones = HashMap::from([(String::new(), zone)]);
+    let mut versions = HashMap::new();
     let mut reads = tokio::task::JoinSet::new();
     for h in joined(&hosts).filter(|h| h["connected"] == json!(true)) {
         let label = text(h, "label");
@@ -956,8 +1049,10 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
                 fleet.peers.extend(t.fleet.peers);
                 fleet.held.extend(t.fleet.held);
                 fleet.scripts.extend(t.fleet.scripts);
+                fleet.asks.extend(t.fleet.asks);
                 plans.extend(t.plans);
                 handled.extend(t.handled);
+                versions.insert(label.clone(), t.version);
                 zones.insert(label, t.zone);
             }
             Err(why) => fleet.unreachable.push((label, why)),
@@ -974,7 +1069,7 @@ pub async fn read(client: &Client, zone: UtcOffset) -> Result<Read, String> {
         fleet.scripts.sort_by_key(|s| std::cmp::Reverse(ms(s["created_at"].as_str())));
     }
     let kept = own("settings", json!({ "as": "human", "op": "computers" })).await?;
-    Ok(Read { fleet, hosts, handled, zones, plans, told, kept })
+    Ok(Read { fleet, hosts, handled, zones, plans, told, kept, versions })
 }
 
 /// Tokens of the last 24 hours by worker, most first, here and on the joined computers.
@@ -1020,6 +1115,7 @@ impl Read {
             plans: &self.plans,
             told: server.then_some(&self.told[..]),
             kept: &self.kept,
+            versions: &self.versions,
         }
         .json()
     }
@@ -1036,7 +1132,7 @@ mod tests {
             tasks: list("tasks"),
             approvals: list("approvals"),
             models: HashMap::new(),
-            asks_open: 0,
+            asks: list("asks"),
             unreachable: Vec::new(),
             schedules: list("schedules"),
             peers: list("peers"),
@@ -1048,11 +1144,13 @@ mod tests {
     fn board(v: Value, handled: &[&str]) -> Value {
         let plans = v["plans"].as_array().cloned().unwrap_or_default();
         let v_kept = v["computers"].clone();
+        let v_hosts = v["hosts"].as_array().cloned().unwrap_or_default();
         let f = fleet(v);
         Desk {
             fleet: &f,
             act: &Activity::default(),
-            hosts: &json!({ "hosts": [] }),
+            hosts: &json!({ "hosts": v_hosts }),
+            versions: &HashMap::from([("new".to_owned(), Some(crate::VERSION.to_owned())), ("old".to_owned(), None)]),
             handled: &handled.iter().map(|s| (*s).to_owned()).collect(),
             zones: &HashMap::new(),
             host: "mac",
@@ -1096,6 +1194,69 @@ mod tests {
         assert_eq!(step(r#"mcp__x__y {"n":1}"#), "Using mcp__x__y");
         assert_eq!(step("Bash cargo test"), "Running cargo test");
         assert_eq!(asked("FleetOS mail. A message from another agent is ...\n\nMessage from claude.a.1. No answer needed.\nFix the build"), "Fix the build");
+    }
+
+    // spec: web-console.AC-035 web-console.AC-036
+    #[test]
+    fn a_request_has_its_own_words_and_is_answered_in_the_list_only_when_it_is_short() {
+        let ask = |id: &str, call: Value| json!({ "request_id": id, "worker": "claude.x", "tool": "Bash", "detail": call.to_string(), "full": call.to_string() });
+        let long = "x".repeat(QUICK);
+        let b = board(json!({ "approvals": [
+            ask("a", json!({ "command": long, "description": "Run the checkout tests" })),
+            ask("b", json!({ "command": format!("{long}x") })),
+            ask("c", json!({ "command": "ls\nrm -r x" })),
+            // What the list would not show beside the command.
+            ask("d", json!({ "command": "ls", "dangerouslyDisableSandbox": true })),
+            ask("e", json!({ "command": "ls \u{202e}x" })),
+        ] }), &[]);
+        let n = b["needs"].as_array().expect("needs");
+        assert_eq!((&n[0]["says"], &n[0]["text"]), (&json!("Run the checkout tests"), &json!(long)));
+        assert_eq!(n[1]["says"], Value::Null);
+        let quick: Vec<bool> = n.iter().map(|n| n["quick"] == json!(true)).collect();
+        assert_eq!(quick, [true, false, false, false, false]);
+    }
+
+    // spec: web-console.AC-037
+    #[test]
+    fn all_work_done_today_is_counted_and_what_waits_is_not() {
+        let at = |id: String, by: &str, day: &str| {
+            let mut t = task(&id, by, "done");
+            t["updated_at"] = json!(format!("{day}T20:00:00Z"));
+            t
+        };
+        let today = OffsetDateTime::from_unix_timestamp(1_798_500_000).expect("time").date().to_string();
+        let mut tasks: Vec<Value> = (0..90).map(|i| at(format!("t{i}"), "claude.app.1", &today)).collect();
+        tasks.push(at("mine".into(), "human", &today));
+        tasks.push(at("before".into(), "claude.app.1", "2026-12-01"));
+        let b = board(json!({ "tasks": tasks }), &[]);
+        assert_eq!((&b["done_today"], b["history"].as_array().map(Vec::len)), (&json!(90), Some(HISTORY_SHOWN)));
+    }
+
+    // spec: web-console.AC-038 web-console.AC-040
+    #[test]
+    fn sessions_without_steps_say_so_and_open_questions_are_told() {
+        let worker = |name: &str, lead: &str| json!({ "name": name, "supervisor": lead, "state": "busy", "cwd": "/w/shop", "started_at": "2026-12-28T10:00:00Z" });
+        let b = board(json!({
+            "peers": [{ "name": "claude.shop.1", "kind": "claude", "cwd": "/w/shop", "live": true, "registered_at": "2026-12-28T10:00:00Z" }],
+            "workers": [worker("claude.a", "human"), worker("claude.a.w1", "claude.a"), worker("claude.a.w2", "claude.a")],
+            "asks": [{ "from": "claude.a.w1", "to": "claude.a.w2", "text": "Is it released?" }, { "from": "codex.gone", "to": "claude.a", "text": "?" }],
+        }), &[]);
+        let of = |id: &str| b["agents"].as_array().expect("agents").iter().find(|a| a["id"] == json!(id)).expect(id).clone();
+        assert_eq!((&of("claude.shop.1")["unseen"], &of("claude.a")["unseen"]), (&json!(true), &Value::Null));
+        assert_eq!((&of("claude.a")["under"], &of("claude.a.w1")["under"], &of("claude.a.w2")["under"]), (&Value::Null, &json!("claude.a"), &json!("claude.a")));
+        assert_eq!(b["talks"], json!([{ "from": "claude.a.w1", "to": "claude.a.w2", "text": "Is it released?" }]));
+    }
+
+    // spec: web-console.AC-044
+    #[test]
+    fn a_computer_says_what_is_wrong_there() {
+        let host = |label: &str, on: bool| json!({ "label": label, "link": "computer", "connected": on, "queued": 2, "seen_at": 5 });
+        let b = board(json!({ "hosts": [host("gone", false), host("new", true), host("old", true)] }), &[]);
+        let of = |id: &str| b["computers"].as_array().expect("computers").iter().find(|c| c["id"] == json!(id)).expect(id).clone();
+        assert_eq!((&of("gone")["state"], &of("gone")["waiting"], &of("gone")["seen"]), (&json!("offline"), &json!(2), &json!(5000)));
+        assert_eq!((&of("new")["old"], &of("old")["old"]), (&json!(false), &json!(true)));
+        assert!(older(Some("0.1.52"), "0.2.0 (local build)") && !older(Some("0.1.52-3-gabc (local build)"), "0.1.52"));
+        assert!(!older(Some("unknown"), "0.1.52"), "nothing is claimed of a version that cannot be read");
     }
 
     // spec: held-sessions.AC-008

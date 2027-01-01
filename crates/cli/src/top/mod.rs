@@ -104,7 +104,7 @@ pub(crate) async fn read_tasks(client: &Client, limit: u32) -> Result<Fleet, Str
                 .map_err(|e| e.to_string())?,
         ),
         models: HashMap::new(),
-        asks_open: 0,
+        asks: Vec::new(),
         unreachable: Vec::new(),
         schedules: list(
             client
@@ -129,7 +129,7 @@ pub(crate) async fn read_tasks(client: &Client, limit: u32) -> Result<Fleet, Str
             fleet.models.insert(name.to_owned(), model.to_owned());
         }
     }
-    fleet.asks_open = list(client.call("asks", json!({})).await.unwrap_or(Value::Null)).len();
+    fleet.asks = list(client.call("asks", json!({})).await.unwrap_or(Value::Null));
     let hosts = client.call("hosts", json!({})).await.unwrap_or(Value::Null);
     for host in hosts["hosts"].as_array().into_iter().flatten() {
         let Some(label) = host["label"].as_str() else {

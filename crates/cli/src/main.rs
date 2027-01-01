@@ -856,6 +856,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
     };
     match cmd {
         Cmd::Daemon { idle_exit } => {
+            let _ = fleetos_daemon::VERSION.set(VERSION);
             let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
             match fleetos_daemon::serve_with_page(zone, paths, idle_exit, Some(web::host)).await {
                 Ok(()) => ExitCode::SUCCESS,

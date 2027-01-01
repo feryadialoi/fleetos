@@ -114,9 +114,9 @@ pub(super) async fn relay(
 }
 
 impl Daemon {
-    /// Which computer this is, and its time zone: its schedules run in it.
+    /// This computer's time zone, which its schedules run in, and the version of its FleetOS.
     pub(super) fn computer(&self) -> RpcResult {
-        Ok(json!({ "zone": (self.clock)().offset().whole_minutes() }))
+        Ok(json!({ "zone": (self.clock)().offset().whole_minutes(), "version": crate::VERSION.get() }))
     }
 
     /// Connect anew to the host this computer joined: its page reads this computer again then.
