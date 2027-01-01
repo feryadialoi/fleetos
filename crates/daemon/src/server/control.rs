@@ -4364,6 +4364,7 @@ pub(super) mod tests {
             schedules: schedule::SchedState::default(),
             plans: Default::default(),
             triggers: Default::default(),
+            ship: Default::default(),
             scripts: super::script::ScriptState::default(),
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
         })

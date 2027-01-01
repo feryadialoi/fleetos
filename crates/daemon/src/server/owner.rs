@@ -24,10 +24,10 @@ pub(super) const COMPUTER: &str = "computer";
 
 /// What the owner may call on a joined computer: what the console calls. Pairing, login and
 /// standalone are not among them: who controls a computer is decided on that computer.
-const CALLS: [&str; 33] = [
+const CALLS: [&str; 34] = [
     "approvals", "approve", "asks", "cancel", "changes", "computer", "dispatch", "events", "handle", "handled", "held",
     "kill", "limits", "github_connect", "models", "peers", "plan", "result", "schedule", "screen", "script_run", "scripts", "settings",
-    "send", "spawn", "stats", "status", "steer", "talk", "tasks", "trigger", "usage", "watch",
+    "send", "ship", "spawn", "stats", "status", "steer", "talk", "tasks", "trigger", "usage", "watch",
 ];
 
 /// How long a browser stays signed in.

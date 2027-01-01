@@ -66,7 +66,7 @@ fn of_github(event: &str) -> bool {
 }
 
 /// `owner/name` of a GitHub address.
-fn github_repo(url: &str) -> Option<String> {
+pub(super) fn github_repo(url: &str) -> Option<String> {
     let rest = url.split_once("github.com")?.1.trim_start_matches([':', '/']);
     // ssh://git@github.com:22/owner/name
     let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('/');
@@ -477,6 +477,7 @@ impl Daemon {
         if !signed(&secret, p["signature"].as_str().unwrap_or(""), text) {
             return Err(refused());
         }
+        self.ship_told(&repo);
         let Some(event) = read_github(p["event"].as_str().unwrap_or(""), &body) else {
             return Ok(json!({ "ok": true }));
         };
