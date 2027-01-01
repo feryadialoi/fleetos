@@ -286,8 +286,10 @@ A worker's program can be given options of its own. Put them after `--` (`fleeto
 them as `args`, a list of strings), or name in config.toml those every worker of a kind gets:
 
 ```sh
-fleetos spawn --kind agentos --interactive -- --mascot red --nickname Long
+fleetos spawn --kind agentos -- --mascot red --nickname Long
 ```
+
+AgentOS then runs its real screen, which these options are for; `--headless` says otherwise.
 
 ```toml
 [workers.args]            # every worker of the kind
@@ -501,6 +503,25 @@ own; a computer's page sets its name, the agent new work starts with, how many a
 what they may do, and when idle ones are closed (`[workers] close_idle_s`, 0 is never). It
 starts a small server on `127.0.0.1` (port 7480, or a free one when 7480 is taken; `--port` picks
 one), prints its URL and opens the browser (`--no-open` only prints). Ctrl-C stops it.
+
+**Your agents.** Each agent's page is its whole conversation: what it was told, said and ran, with the
+box that sends to it, whatever it does. It takes pictures and files, and its model can be changed there.
+
+- **Tool calls** shows every call on one line of time, with what it gave.
+- **Changes** takes notes on lines for the agent, commits, pushes and opens the pull request with your
+  `gh`, and sends failed checks back to the agent. It never writes to `main` or `master`.
+- **Browser** opens a website on the agent's computer in an empty Chrome. Point at a part and say what to
+  change.
+- **Go back to here**, at each of your messages, puts the files and what the agent knows back to that
+  point. Commits, pushes and what was done outside the folder stay.
+- **Graph** shows who works for whom, left to right or top to bottom, and you can answer there.
+- **Search** finds old conversations on all connected computers.
+- **Alerts**, under More, tell your phone when something needs you. This needs the page on `https`, and on
+  an iPhone the page added to the home screen.
+
+**Pages.** An agent of any kind can give you a web page: `fleetos publish report.html`, or the tool
+`fleetos_publish`. It opens in the console under Pages, private until you share its link, and its code
+runs apart from the console and cannot reach other servers.
 
 **Plans.** For work with several parts, choose "Several agents" in New work. One reads the project
 and proposes steps; you change them, in words or one by one, and press Start. Steps that do not need

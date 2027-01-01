@@ -50,6 +50,8 @@ sequenceDiagram
     conversation is read, then it has these four in that order, each with its time.
   - AC-013: Given words that are told of after the call they came with, as Claude Code writes them, when the
     conversation is shown, then they stand before that call.
+  - AC-015: Given a worker at work when fleetosd stops, when it is back, then its conversation says that the
+    work ended there and why; a task that only waited still starts.
 - R-002: The box at its end sends to the agent, whatever it does: at work, it reads it at its next step; waiting
   for an answer, the request is denied with that text; idle or finished, it starts a new turn. The box says
   which one it will be before it is sent.

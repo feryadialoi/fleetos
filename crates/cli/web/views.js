@@ -284,9 +284,11 @@ async function openUsage() {
   if (!w) return;
   try {
     const got = await api('/api/stats'), u = got.usage, most = u.workers[0]?.tokens || 1;
+    const all = h('pre', { class: 'stats', hidden: true }, got.text), word = () => `${all.hidden ? 'Show' : 'Hide'} waiting times, approvals and more`;
+    const more = btn(word(), () => { all.hidden = !all.hidden; set(more, word()); more.setAttribute('aria-expanded', String(!all.hidden)); });
     w.body.append(h('p', { class: 'big' }, `${amount(u.tokens)} tokens`), h('p', { class: 'sub' }, u.workers.length ? 'Read and written by your workers, cached ones included.' : 'No worker finished a turn in the last 24 hours.'),
       ...u.workers.slice(0, 12).map((x) => { const i = h('i', { style: `width:${(x.tokens / most) * 100}%` }); const r = row(marked(x.worker, full(x.worker)), amount(x.tokens), ''); r.append(h('div', { class: 'meter' }, i)); return r; }),
-      h('details', {}, h('summary', {}, 'Waiting times, approvals and more'), h('pre', { class: 'stats' }, got.text)));
+      h('div', { class: 'acts' }, more), all);
   } catch (e) { w.body.append(h('p', { class: 'prose' }, e.message)); }
 }
 

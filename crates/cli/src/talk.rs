@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::board::who;
+use crate::board::{reason, who};
 use crate::events::relative;
 use crate::work::verb;
 
@@ -143,7 +143,10 @@ impl Talk<'_> {
             _ => "failed",
         };
         // The end repeats its last words.
-        let said = (last != self.said && !last.is_empty()).then_some(last);
+        let said = (last != self.said && !last.is_empty()).then(|| match last {
+            "fleetosd restarted" => reason(last),
+            _ => last.to_owned(),
+        });
         self.add(e, "end", json!({ "state": state, "text": said }));
         self.said.clear();
     }
@@ -415,6 +418,17 @@ mod tests {
         let v = talk(&events(&list), false, None);
         assert_eq!(v["items"][1]["call"]["state"], json!("unknown"));
         assert_eq!(v["items"][3]["end"], json!({ "state": "done", "text": null }), "its last words are not said twice");
+    }
+
+    // spec: conversation.AC-015
+    #[test]
+    fn work_that_a_restart_ended_says_so() {
+        let v = talk(&events(&[
+            ("tool", json!({ "call": "c1", "name": "Bash", "detail": "make" })),
+            ("turn_ended", json!({ "outcome": "failed", "text": "fleetosd restarted" })),
+        ]), false, None);
+        assert_eq!(v["items"][0]["call"]["state"], json!("unknown"));
+        assert_eq!(v["items"][1]["end"], json!({ "state": "failed", "text": "FleetOS restarted while it worked, so it did not finish." }));
     }
 
     #[test]

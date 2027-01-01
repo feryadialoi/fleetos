@@ -234,6 +234,9 @@ struct Exiting {
     model: Option<String>,
     /// Its unfinished tasks.
     orphans: Vec<Uuid>,
+    /// How they end: a worker that was told to stop did not fail. The kill can reach it before the
+    /// prompt of a task that just started, so it does not say so itself.
+    outcome: &'static str,
 }
 
 #[derive(Clone)]
@@ -2592,6 +2595,7 @@ impl Daemon {
             return Exiting {
                 model: None,
                 orphans: Vec::new(),
+                outcome: "failed",
             };
         };
         reserved.insert(name.to_owned(), None);
@@ -2605,6 +2609,7 @@ impl Daemon {
         w.info.queued = 0;
         Exiting {
             model: Some(w.info.stamp()),
+            outcome: if w.stopping { "cancelled" } else { "failed" },
             orphans: w
                 .info
                 .current_task
@@ -2638,7 +2643,7 @@ impl Daemon {
         for t in exiting.orphans {
             let _ = self.store().set_task_state(
                 t,
-                "failed",
+                exiting.outcome,
                 Some(&why),
                 OffsetDateTime::now_utc(),
             );
@@ -2647,7 +2652,7 @@ impl Daemon {
                 name,
                 model,
                 "turn_ended",
-                json!({ "outcome": "failed", "text": why }),
+                json!({ "outcome": exiting.outcome, "text": why }),
             );
         }
         eprintln!("fleetosd: {why}");

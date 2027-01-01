@@ -184,7 +184,7 @@ fn step(note: &str) -> String {
 }
 
 /// Why a run or a task failed, in one line.
-fn reason(raw: &str) -> String {
+pub(crate) fn reason(raw: &str) -> String {
     let line = first_line(raw);
     let line = line
         .trim_start_matches(['*', '`', '#', ' '])

@@ -2320,3 +2320,66 @@ R-028): a `PermissionRequest` hook, and `--settings` for one chat.
   `agentos.jsonc` is not seen.
 - The page keeps the pictures of each computer apart, so a mark is that of the computer the agent is on, and changes the
   marks it shows in place. Before, the picture told last was used for all computers.
+
+### 16.55 Working with agents from the page (built 2027-01-01)
+
+The page shows a whole conversation with each agent, so that a person need not open a terminal on each computer.
+The specs are `conversation`, `web-console`, `pages`, `alerts`, `ship`, `message-files`, `search`, `rewind`,
+`browser` and `agent-args`.
+
+**Conversation** (`talk.rs`, `web/talk.js`, `web/tools.js`)
+
+- It is made from the events fleetosd keeps, for every agent the same. New is `tool_end`: the call, whether it went
+  well, its time, and at most 8 KiB of what it gave, for 30 days. Only the person reads results.
+- Claude Code writes the words of a turn after the call they came with. They carry that call, and the page puts
+  them before it.
+- A request stands once: its call is hidden while it waits for an answer.
+- A restart of fleetosd ends the work that ran, and now an event says so (`fail_unfinished_tasks`).
+- A view follows new words only from its end, and stays at its end when the window changes its size.
+- An address names each place (`#/work/<id>`), so the browser's own back and forward work.
+- The worker loop takes commands first, then a kill, then the program's lines (`biased` in `workers/src/lib.rs`). A kill that
+  came just as a task began could be handled first, and the task ended as failed.
+- The joined terminal flickered because one drawing arrived in several pieces. Pieces are held until the
+  drawing is whole.
+
+**The graph** (`web/graph.js`) draws the same board as the list, left to right or top to bottom. It has no library.
+
+**Pages of agents** (`server/pages.rs`, `web/pages.rs`)
+
+- `fleetos publish` and `fleetos_publish` take one HTML file from any agent. The server that computers join keeps it.
+- A page is code nobody checked. It is always served with a `sandbox` policy, so it has an origin of its own and reads
+  neither the console nor its cookie, and it loads and sends nothing elsewhere.
+
+**Alerts** (`web/alerts.rs`): Web Push with our own encryption (RFC 8291) and signature (RFC 8292). One never has the
+command, because a lock screen shows it.
+
+**Commit and pull request** (`server/ship.rs`) run git and the person's `gh` on the computer of the work. Nothing goes to the
+default branch. Checks come by the webhook where there is one, else from one `gh` watch that ends with the page.
+
+**Files in a message** lie in `$FLEETOS_HOME/files/<task>` on the computer of the agent, and the message names their paths, so
+that every kind of agent can read them.
+
+**Search** is an SQLite full text index that is written in the same transaction as the event.
+
+**Going back** (`control/rewind.rs`)
+
+- Before each turn the files are kept as a git tree, with an index file of its own. The person's index, branches and stash are not
+  touched.
+- Only files this agent changed since are put back. Work that is undone no longer waits for a review.
+
+**Browser** (`server/browser.rs`)
+
+- It is Chrome without a window, driven over a pipe and not a port, with an empty profile that is deleted after. At most 3
+  are open, and one closes when nobody looked for 10 minutes.
+- Only the person uses it. What a website says is marked as text of that website for the agent.
+
+**Options of an agent's program** (`agent_args.rs`)
+
+- `spawn` takes `args`, which go after FleetOS's own. `[workers] args` and `terminal_args` come before them.
+- The worker's row keeps the given ones. Those of config.toml are read again at each start.
+- Options for model, effort, session, settings, MCP, output format and skipping permissions are refused, because FleetOS sets them.
+- With options, `spawn` waits until the program is ready or has ended, at most 20 s. One that ended leaves no slot, row or
+  worktree, and the answer has its words.
+- An ACP agent without its screen is another command (`agentos acp`), which does not know `--mascot`. Given options, it starts
+  with its screen unless it was asked to be headless.
+- Between computers it is `spawn_args`, so that an older fleetosd, which does not know them, is found out.

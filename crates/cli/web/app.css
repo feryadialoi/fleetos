@@ -157,7 +157,6 @@ body{display:flex;flex-direction:column;overflow:hidden}
 :is(.page) .row{background:var(--ds-panel);border:1px solid var(--ds-line)}
 .more{margin-top:6px;font-size:13px;color:var(--ds-subtle)}
 .big{font-size:28px;font-weight:600;letter-spacing:-.04em}.sub{margin:2px 0 14px;font-size:13px;color:var(--ds-subtle)}
-details{margin-top:16px;font-size:13px}summary{cursor:pointer;color:var(--ds-accent-text)}
 #toast{position:fixed;left:14px;bottom:16px;z-index:99;max-width:min(400px,calc(100vw - 28px));padding:10px 16px;border-radius:18px;background:var(--ds-fg);color:var(--ds-bg);font-size:13px;font-weight:500;overflow-wrap:anywhere;opacity:0;transition:opacity .25s;pointer-events:none}
 #toast.on{opacity:1}#toast.bad{background:var(--ds-bad);color:var(--ds-bg)}
 

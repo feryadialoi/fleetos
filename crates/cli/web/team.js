@@ -71,7 +71,10 @@ const sessionState = (a) => (a.program && a.state !== 'turn' ? `${a.word}, ${tim
 const stateOf = (a) => a.session ? (asksYou(a) ? 'Asks you' : sessionState(a)) : `${asksYou(a) ? 'Asks you' : a.word}${a.since && !a.plan && !['idle', 'open'].includes(a.state) ? `, ${time(now() - a.since)}` : ''}`;
 const idle = (a) => a.state === 'idle';
 // Failed work an agent gave is that agent's to look at; the person's own is in what needs them.
-const busy = (a) => !['idle', 'open', 'turn', 'fail'].includes(a.state) || kidsOf(a.id).some(busy);
+const OVER = ['idle', 'open', 'turn', 'fail'];
+const busy = (a) => !OVER.includes(a.state) || kidsOf(a.id).some(busy);
+/** Somebody there works or waits for an answer now; a team that only waits to be looked at does not. */
+const active = (a) => !['ready', ...OVER].includes(a.state) ||kidsOf(a.id).some(active);
 /** What `a` does, or did last, in words (R-035). */
 function workingOn(a) {
   if (a.plan) return a.doing;
@@ -194,7 +197,7 @@ function sorted() {
 /** What the page opens on: what works now, else what waits for the person. */
 function firstPlace() {
   const { working, turn } = sorted(), need = needing()[0];
-  return working[0]?.id || (need && placeOf(need)) || turn[0]?.id || 'new';
+  return working.find(active)?.id || (need && placeOf(need)) || turn[0]?.id || 'new';
 }
 function listModels() {
   const list = needing(), told = new Set(list.map(placeOf)), out = [];
@@ -204,7 +207,8 @@ function listModels() {
   if (list.length) out.push(heading('Needs you'), ...list.map(needRow));
   // The graph has all else.
   if (look === 'graph') return out.length ? out : [note(away() || 'Nothing needs you now.')];
-  if (at.length) out.push(heading('Working now'), ...at.map((a) => branch(a)));
+  for (const [words, those] of [['Working now', at.filter(active)], ['Finished teams', at.filter((a) => !active(a))]])
+    if (those.length) out.push(heading(words), ...those.map((a) => branch(a)));
   if (turn.length) out.push(heading('Your turn'), ...turn.map((a) => branch(a)));
   if (plans.length) out.push(heading('Stopped plans'), ...plans.map((p) => item(`plan:${p.id}`, { kind: 'plan', title: p.name, word: 'Stopped', sub: gist(p.goal), chosen: chosen === `plan:${p.id}`, open: () => select(`plan:${p.id}`) })));
   const group = (key, all, one, many) => {

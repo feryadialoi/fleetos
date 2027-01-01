@@ -1252,16 +1252,30 @@ impl Store {
 
     /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
-        // No event records these ends, so their measures are ended here.
+        let why = "fleetosd restarted";
+        // In the conversation too, or its last call would stand there without an end.
+        let cut: Vec<(String, String, Option<String>)> = self
+            .conn
+            .prepare(
+                "SELECT id, worker, (SELECT model FROM events WHERE task = tasks.id ORDER BY seq DESC LIMIT 1)
+                 FROM tasks WHERE state IN ('running', 'awaiting_approval') ORDER BY created_at, id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, worker, model) in cut {
+            let data = serde_json::json!({ "outcome": "failed", "text": why });
+            self.add_event(Uuid::parse_str(&id).ok(), &worker, "turn_ended", &data, model.as_deref(), now)?;
+        }
+        // These events pass no daemon that measures, so their measures are ended here.
         self.conn.execute(
             "UPDATE metrics SET data = json_patch(?1, data) WHERE kind = 'task' AND id IN
                 (SELECT id FROM tasks WHERE state IN ('running', 'awaiting_approval'))",
             params![serde_json::json!({ "ended": unix_ms(now), "outcome": "failed" }).to_string()],
         )?;
         Ok(self.conn.execute(
-            "UPDATE tasks SET state = 'failed', result = 'fleetosd restarted', updated_at = ?1
+            "UPDATE tasks SET state = 'failed', result = ?2, updated_at = ?1
              WHERE state IN ('running', 'awaiting_approval')",
-            params![ts(now)?],
+            params![ts(now)?, why],
         )?)
     }
 
@@ -3666,6 +3680,10 @@ mod tests {
         t.state = "queued".into();
         s.insert_task(&t).expect("queued");
         assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        // spec: conversation.AC-015
+        let ends = s.all_events(None, Some(&t.worker), &["turn_ended".into()], 9).expect("events");
+        assert_eq!(ends.len(), 1, "only the one that ran was cut off");
+        assert_eq!(ends[0].data["text"], "fleetosd restarted");
         assert_eq!(
             s.task(t.id).expect("queued row").expect("queued").state,
             "queued"

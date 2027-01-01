@@ -21,7 +21,7 @@
 .looks{display:flex;margin-top:12px}.looks .ds-tab{flex:1;text-align:center;justify-content:center}
 .sum{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;margin:14px 10px 0;font-size:13.5px;color:var(--ds-muted)}
 .sum b{font-weight:600;color:var(--ds-fg);font-variant-numeric:tabular-nums}.sum .hot b{color:var(--ds-warn)}
-.sum .ds-btn{margin-left:auto;height:28px;padding:0 11px}
+.sum .ds-btn{height:28px;padding:0 11px}
 .ask{margin:0 0 8px;padding:12px 14px 13px;border:1px solid var(--ds-line);border-radius:14px;background:var(--ds-panel)}
 .ask[aria-current=true]{background:var(--ds-raised);border-color:var(--ds-line-strong)}.ask:hover{background:var(--ds-raised)}
 .ask-open{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:2px 10px;width:100%;line-height:20px}

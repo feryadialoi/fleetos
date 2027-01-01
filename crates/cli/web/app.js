@@ -269,7 +269,7 @@ function fillNeed(item, n) {
     const answer = (allow, more = {}) => (e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow, ...more }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`);
     said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text), ...(n.change ? diffLines(n.change) : []));
     if (n.words) said.push(h('p', {}, `These are ${agentName(kindOf(n.agent))}'s own words. It did not send the command or file itself, so FleetOS cannot check them.`));
-    if (!n.mine) said.push(h('p', {}, `${short(n.lead)}, its lead, can answer this too. It has waited ${time(now() - n.asked)}.`));
+    if (!n.mine) said.push(h('p', {}, `${short(n.lead)}, its lead, can answer this too.`));
     const no = () => {
       item.writing = true;
       const why = h('textarea', { class: 'ds-input', 'aria-label': 'Why not', placeholder: 'Tell it why, or what to do instead' });
@@ -389,9 +389,15 @@ function fillPane(where = {}) {
 function drawPages() {
   sideWork.hidden = sideHosts.hidden = true;
   sidePages.hidden = false;
-  if (!sidePages.firstChild) pagesView(sidePages, goPage, () => { if (view === 'pages' && !chosen) draw(); });
+  if (!sidePages.firstChild) pagesView(sidePages, goPage, () => { pagesRead = true; if (view === 'pages' && !chosen) draw(); });
   pagesChosen(chosen);
+  if (!pagesRead || chosen || phone() || firstPage()) noPages.remove();
+  else if (!noPages.isConnected) $('pane').append(noPages);
 }
+let pagesRead = false;
+const noPages = h('div', { class: 'page sheetpage' }, h('h2', {}, 'Your agents can show you things as a web page'),
+  h('p', { class: 'prose' }, 'A report, a chart, a mockup or a plan: ask any agent to "show it to me as a page". It opens here, and only you can see it until you share its link.'),
+  h('div', { class: 'acts' }, btn('New work', () => select('new'), 'ds-btn-primary')));
 function openPage(id) { pageView($('pane').appendChild(h('div')), id, { back, gone: () => go({ view: 'pages' }, { auto: true }) }); }
 /** What is searched for is in the address, so coming back shows it again. */
 function openSearch() {

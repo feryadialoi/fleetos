@@ -126,11 +126,12 @@ function talkView(box, d, scroller, back_) {
   below.hidden = nowLine.hidden = true;
   box.replaceChildren(h('div', { class: 'talk-box' }, h('div', { class: 'talk-first' }, earlier), why, none, list, nowLine), h('div', { class: 'talk-over' }, below));
   const rows = new Map();
-  let first = true, last = 0;
-  const near = () => { const s = scroller(); return s.scrollHeight - s.scrollTop - s.clientHeight < 60; };
+  let first = true, last = 0, atEnd = false;
+  const near =() => { const s = scroller(); return s.scrollHeight - s.scrollTop - s.clientHeight < 60; };
   function end(press) {
     const s = scroller();
     s.scrollTop = s.scrollHeight;
+    atEnd = true;
     below.hidden = true;
     if (press) s.focus?.({ preventScroll: true });
   }
@@ -172,16 +173,20 @@ function talkView(box, d, scroller, back_) {
     if (d.loaded) first = false;
   }
   function tick() {
-    const a = by(d.id), asks = Boolean(a) && asksYou(a), works = a && (a.running || a.state === 'starting') && !asks;
+    // Also one its lead may answer: its request is shown here too.
+    const a = by(d.id), asks = Boolean(a) && board.needs.some((n) => n.type === 'approval' && n.agent === a.id), works = a && (a.running || a.state === 'starting') && !asks;
     // A call that waits for the person stands in its request, and here once it is answered.
     for (const i of d.list) if (i.call) { const r = rows.get(i.id); if (r) r.el.hidden = asks && Boolean(i.call.asks); }
     nowLine.hidden = !works;
     if (works) { set(does, a.state === 'starting' ? 'Starting up' : doing(a) || 'Working'); set(since, a.since ? time(now() - a.since) : ''); }
     for (const i of d.list.slice(-40)) if (i.call?.state === 'running') rows.get(i.id)?.tick();
   }
-  const scrolled = () => { if (near()) below.hidden = true; };
+  const scrolled = () => { atEnd = near(); if (atEnd) below.hidden = true; };
   const s = scroller();
   s.addEventListener('scroll', scrolled, { passive: true });
+  // A phone that is turned, or its keyboard: who was at the end stays there.
+  const resized = new ResizeObserver(() => { if (atEnd) end(); });
+  resized.observe(s);
   const stop = d.watch(draw);
   draw();
   return {
@@ -199,7 +204,7 @@ function talkView(box, d, scroller, back_) {
     },
     /** It is scrolled to somewhere else than its end: stay there. */
     hold() { first = false; last = d.newest || 0; },
-    close() { stop(); s.removeEventListener('scroll', scrolled); },
+    close() { stop(); resized.disconnect(); s.removeEventListener('scroll', scrolled); },
   };
 }
 

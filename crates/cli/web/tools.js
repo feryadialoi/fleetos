@@ -55,7 +55,7 @@ function output(text) {
 /** What came of a call, in one look. */
 function glance(call) {
   const word = (text, tone = '') => h('span', { class: tone }, text);
-  if (call.asks) return [word('Asks you', 't-wait')];
+  if (call.asks) return [word('Waits for an answer', 't-wait')];
   const out = [];
   if (call.tests) {
     const { passed, failed, of } = call.tests, n = passed + failed;
