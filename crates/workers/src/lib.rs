@@ -304,8 +304,9 @@ pub(crate) fn go_on_after_denial(why: &str) -> String {
 }
 
 /// Whether `Command::Steer` changes the running turn in place rather than interrupting it.
-pub fn native_steer(kind: AgentKind) -> bool {
-    kind.agent().steers
+/// The chat of AgentOS does; over ACP it cannot.
+pub fn native_steer(kind: AgentKind, in_terminal: bool) -> bool {
+    kind.agent().steers || (in_terminal && kind == AgentKind::Agentos)
 }
 
 /// Whether the agent asks its host before risky tool calls. pi runs tools without asking a

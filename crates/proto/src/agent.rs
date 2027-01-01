@@ -38,6 +38,13 @@ impl AgentKind {
         AgentKind::Agentos,
     ];
 
+    /// Those that can run their real screen as a worker, as a person reads them.
+    pub fn with_terminal() -> String {
+        let all = Self::all();
+        let ids: Vec<&str> = all.iter().filter(|k| k.agent().terminal).map(|k| k.0).collect();
+        ids.join(", ")
+    }
+
     /// Every agent that can be named, in the order they are offered: those, then the person's own.
     pub fn all() -> Vec<AgentKind> {
         let known = known();

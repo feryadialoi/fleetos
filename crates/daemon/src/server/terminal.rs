@@ -132,8 +132,9 @@ impl Daemon {
             RpcError::app(
                 "not_a_terminal",
                 format!(
-                    "{worker} runs headless; `[workers] terminal = [\"claude\", \"agy\"]` starts \
-                     those kinds in a terminal you can attach to"
+                    "{worker} runs headless; spawn with interactive: true, or `[workers] terminal`, \
+                     starts one in a terminal you can attach to (kinds: {})",
+                    fleetos_proto::AgentKind::with_terminal()
                 ),
             )
         })

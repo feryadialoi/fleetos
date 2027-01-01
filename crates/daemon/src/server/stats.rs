@@ -235,7 +235,7 @@ impl Daemon {
                     return;
                 };
                 let who = data["by"].as_str().unwrap_or("");
-                let human = who == control::HUMAN || who.starts_with("human@");
+                let human = who == control::HUMAN || who == "terminal" || who.starts_with("human@");
                 let by = if human { "human" } else { "supervisor" };
                 let more = json!({ "answered": at, "allow": data["allow"], "by": by });
                 Self::measured(kind, self.store().metric_add("approval", id, &more));

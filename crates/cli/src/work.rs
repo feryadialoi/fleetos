@@ -185,10 +185,10 @@ impl Work {
                         "human" | "" => "you".to_owned(),
                         by => by.to_owned(),
                     };
-                    let (note, color) = if data["allow"] == json!(true) {
-                        (format!("{by} allowed"), Color::Green)
-                    } else {
-                        (format!("{by} denied"), Color::Amber)
+                    let (note, color) = match data["allow"].as_bool() {
+                        Some(true) => (format!("{by} allowed"), Color::Green),
+                        Some(false) => (format!("{by} denied"), Color::Amber),
+                        None => ("answered in the terminal".to_owned(), Color::Green),
                     };
                     w.note_tool(data, &note, color);
                 }

@@ -259,7 +259,7 @@ enum Cmd {
         /// or an agent session, fleetos spawns under that one.
         #[arg(long, conflicts_with = "host")]
         supervisor: Option<String>,
-        /// Run the agent's real interactive TUI (claude, agy), whatever config
+        /// Run the agent's real interactive TUI (claude, agy, agentos), whatever config
         /// `[workers] terminal` says; a pane opens on it in Rex or tmux.
         #[arg(long, conflicts_with = "headless")]
         interactive: bool,

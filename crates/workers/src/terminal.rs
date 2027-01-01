@@ -34,6 +34,13 @@
 //! asks. Checked on 2026-12-06 with agy 1.5.25 and Gemini 4 Hydrogen: a new folder reports
 //! `blocked` with `msg` "Trust this folder?" (Enter trusts), and a deny ends the turn with
 //! "What should Antigravity CLI do instead?".
+//!
+//! AgentOS runs its plain chat (`agentos chat`), whose hooks have Claude Code's format and come
+//! with `--settings` too (specs/agentos.md R-008). Where it differs: OSC 7501 ends its turn
+//! (`done`, or `error` with why), `Stop` brings the whole text before that; it takes a message
+//! into the running turn, so a steer interrupts nothing; Esc answers an open card "no" and only
+//! then stops a turn; it has no permission bypass, so each request is allowed here; and it has no
+//! transcript, so what it says between tool calls and its tokens are not reported.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -57,6 +64,8 @@ const COLS: u16 = 120;
 const SCROLLBACK: usize = 2000;
 /// A TUI tells a paste and the Enter after it apart only when they arrive apart.
 const PASTE_GAP: Duration = Duration::from_millis(300);
+/// Keys pressed one after the other, so that a TUI reads each alone.
+const KEY_GAP: Duration = Duration::from_millis(60);
 /// With no OSC 7501 from the CLI, how long after `SessionStart` it is taken to be ready.
 const READY_FALLBACK: Duration = Duration::from_secs(10);
 /// How long the hook of a held approval may wait for its answer.
@@ -98,12 +107,19 @@ pub const HOOK_EVENTS: [&str; 7] = [
     "StopFailure",
 ];
 
+/// Those of an AgentOS worker: how a turn failed, its OSC 7501 report says.
+const AGENTOS_EVENTS: [&str; 5] =
+    ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop"];
+
 /// A terminal worker's PTY, shared by fleetosd's driver and everyone attached.
 pub struct Terminal {
     inner: Mutex<Inner>,
-    hooks: mpsc::UnboundedSender<HookCall>,
+    hooks: mpsc::UnboundedSender<Hook>,
     /// The folder trust dialog has been answered, or the worker got past it.
     trusted: AtomicBool,
+    /// fleetosd answers what the agent asks its terminal, as AgentOS does and ends without an
+    /// answer: perhaps nobody is attached, and two viewers would answer twice.
+    answers: bool,
     /// The agent's side of the PTY closed: nothing more comes, and viewers are let go.
     closed: AtomicBool,
 }
@@ -141,6 +157,22 @@ struct Viewer {
     size: (u16, u16),
     /// Attached by the person, not by a worker or an agent session above this worker.
     person: bool,
+}
+
+enum Hook {
+    Call(HookCall),
+    /// The process of a hook is gone. When it was an open approval, a person answered that in
+    /// the agent's own dialog.
+    Gone,
+}
+
+/// Says that a hook's process is gone, when dropped.
+struct OnGone<'a>(&'a mpsc::UnboundedSender<Hook>);
+
+impl Drop for OnGone<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(Hook::Gone);
+    }
 }
 
 struct HookCall {
@@ -243,15 +275,17 @@ impl Terminal {
     }
 
     /// Hand a hook's input to the driver and wait for what the hook prints. Empty when the
-    /// worker is gone.
+    /// worker is gone. Dropped when the hook's process ends before that.
     pub async fn hook(&self, event: &str, input: Value) -> String {
+        // Before `answer`, so that it is dropped after it.
+        let _gone = OnGone(&self.hooks);
         let (reply, answer) = oneshot::channel();
         let call = HookCall {
             event: event.to_owned(),
             input,
             reply,
         };
-        if self.hooks.send(call).is_err() {
+        if self.hooks.send(Hook::Call(call)).is_err() {
             return String::new();
         }
         answer.await.unwrap_or_default()
@@ -388,6 +422,32 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What a TUI asks its terminal at its start: its keyboard modes, what it is, and where the
+/// cursor is.
+const ASKS_KEYBOARD: &[u8] = b"\x1b[?u";
+const ASKS_KIND: &[u8] = b"\x1b[c";
+const ASKS_CURSOR: &[u8] = b"\x1b[6n";
+
+/// Takes the questions out of `buf`, and with them the start of one that the read cut: what is
+/// left to draw, the questions, and that start.
+fn questions(buf: &[u8]) -> (Vec<u8>, Vec<&'static [u8]>, Vec<u8>) {
+    let all = [ASKS_KEYBOARD, ASKS_KIND, ASKS_CURSOR];
+    let (mut draw, mut asked, mut at) = (Vec::with_capacity(buf.len()), Vec::new(), 0);
+    while at < buf.len() {
+        let rest = &buf[at..];
+        if let Some(q) = all.into_iter().find(|q| rest.starts_with(q)) {
+            asked.push(q);
+            at += q.len();
+        } else if all.iter().any(|q| q.starts_with(rest)) {
+            return (draw, asked, rest.to_vec());
+        } else {
+            draw.push(buf[at]);
+            at += 1;
+        }
+    }
+    (draw, asked, Vec::new())
+}
+
 /// The agent's output: into the screen model, out to every viewer, and its OSC 7501 reports to
 /// the driver. Ends when the PTY closes.
 fn read_pty(
@@ -397,6 +457,7 @@ fn read_pty(
 ) {
     let mut buf = [0u8; 8192];
     let mut carry: Vec<u8> = Vec::new();
+    let mut cut: Vec<u8> = Vec::new();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -417,8 +478,28 @@ fn read_pty(
             Some(at) if carry.len() - at <= 4096 => carry.split_off(at),
             _ => Vec::new(),
         };
+        let mut asked = Vec::new();
+        let drawn;
+        let chunk = if term.answers {
+            cut.extend_from_slice(chunk);
+            (drawn, asked, cut) = questions(&cut);
+            &drawn[..]
+        } else {
+            chunk
+        };
         let mut inner = term.lock();
         inner.screen.process(chunk);
+        for question in asked {
+            let (row, col) = inner.screen.screen().cursor_position();
+            let answer = match question {
+                ASKS_KIND => "\x1b[?62;22c".to_owned(),
+                ASKS_CURSOR => format!("\x1b[{};{}R", row + 1, col + 1),
+                // No answer is a "no" to the keyboard modes.
+                _ => continue,
+            };
+            let _ = inner.writer.write_all(answer.as_bytes());
+            let _ = inner.writer.flush();
+        }
         inner
             .viewers
             .retain(|v| v.tx.send(Out::Bytes(chunk.to_vec())).is_ok());
@@ -456,8 +537,7 @@ fn answer_trust(inner: &mut Inner) {
     let _ = inner.writer.flush();
 }
 
-/// `claude` or `agy` as a terminal worker. `exe` is the fleetos binary claude's hooks run,
-/// `home` the FLEETOS_HOME they reach fleetosd through.
+/// An agent's real TUI as a terminal worker. `exe` is the fleetos binary its hooks run, `home` the FLEETOS_HOME they reach fleetosd through.
 pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -470,9 +550,17 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     let mut cmd = CommandBuilder::new(&spec.program);
     match spec.kind {
         AgentKind::Agy => cmd.args(agy_args(spec)),
+        AgentKind::Agentos => cmd.args(agentos_args(spec, exe)),
         _ => cmd.args(args(spec, exe)),
     }
     cmd.cwd(&spec.cwd);
+    if spec.kind == AgentKind::Agentos {
+        // It would ask the terminal for its picture format, which depends on who is attached.
+        cmd.env("AGENTOS_TUI_IMAGES", "off");
+    }
+    for (name, value) in &spec.env {
+        cmd.env(name, value);
+    }
     cmd.env("PWD", &spec.cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("FLEETOS_MANAGED", "1");
@@ -524,6 +612,7 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
         hooks: hook_tx,
         // agy's trust dialog is answered from its OSC 7501 report, not the screen.
         trusted: AtomicBool::new(spec.kind != AgentKind::Claude),
+        answers: spec.kind == AgentKind::Agentos,
         closed: AtomicBool::new(false),
     });
 
@@ -542,6 +631,8 @@ pub fn spawn(spec: &Spec, exe: &Path, home: &Path) -> std::io::Result<Handle> {
     let (kill_tx, kill_rx) = oneshot::channel();
     let driver = Driver {
         kind: spec.kind,
+        bypass: spec.bypass,
+        unusable: None,
         dialog: None,
         term: term.clone(),
         ev: ev_tx,
@@ -588,7 +679,7 @@ fn args(spec: &Spec, exe: &Path) -> Vec<String> {
     if let Some(e) = &spec.effort {
         a.extend(["--effort".into(), e.clone()]);
     }
-    a.extend(["--settings".into(), hook_settings(exe).to_string()]);
+    a.extend(["--settings".into(), hook_settings(exe, &HOOK_EVENTS).to_string()]);
     if !spec.mcp_all {
         a.push("--strict-mcp-config".into());
     }
@@ -657,11 +748,41 @@ fn agy_args(spec: &Spec) -> Vec<String> {
     a
 }
 
-/// `--settings` that run `fleetos terminal-hook <event>` on each hook event.
-fn hook_settings(exe: &Path) -> Value {
+/// argv after `agentos`.
+fn agentos_args(spec: &Spec, exe: &Path) -> Vec<String> {
+    let mut settings = hook_settings(exe, &AGENTOS_EVENTS);
+    // Whatever the user's default mode, the policy sees every gated call.
+    settings["permissions"] = json!({ "mode": "ask" });
+    if let Some(mcp) = &spec.mcp {
+        // In place of the extension's server and its channel: FleetOS types the mail itself.
+        let env: serde_json::Map<String, Value> =
+            mcp.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        settings["mcpServers"] = json!({ "fleetos": {
+            "command": mcp.exe, "args": ["mcp", "--kind", "agentos"], "env": env } });
+    }
+    let mut a: Vec<String> = vec!["chat".into(), "--settings".into(), settings.to_string()];
+    if let Some(m) = &spec.model {
+        a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(s) = &spec.resume {
+        a.extend(["--session".into(), s.clone()]);
+    }
+    a
+}
+
+/// A prompt as AgentOS's input takes it for a message: at its start `/` is a command of the chat
+/// and `!` one of the shell, at its end `\\` makes Enter a new line and `@name` opens a list.
+fn agentos_prompt(text: &str) -> String {
+    let text = text.trim();
+    let task = if text.starts_with(['/', '!']) { "Task: " } else { "" };
+    format!("{task}{text} ")
+}
+
+/// `--settings` that run `fleetos terminal-hook <event>` on each of `events`.
+fn hook_settings(exe: &Path, events: &[&str]) -> Value {
     let quoted = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
     let mut hooks = serde_json::Map::new();
-    for event in HOOK_EVENTS {
+    for &event in events {
         let mut hook =
             json!({ "type": "command", "command": format!("{quoted} terminal-hook {event}") });
         if event == "PermissionRequest" {
@@ -674,6 +795,16 @@ fn hook_settings(exe: &Path) -> Value {
         hooks.insert(event.into(), json!([group]));
     }
     json!({ "hooks": hooks })
+}
+
+/// What a `PermissionRequest` hook prints to answer the call.
+fn permission(allow: bool, note: Option<String>) -> String {
+    let mut decision = json!({ "behavior": if allow { "allow" } else { "deny" } });
+    if !allow {
+        decision["message"] = json!(note.unwrap_or_else(|| "denied by fleetosd".into()));
+    }
+    json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })
+        .to_string()
 }
 
 /// The running turn.
@@ -693,6 +824,11 @@ struct Turn {
     /// Stopped with background commands running: the text it stopped with. The task goes on
     /// until a stop with none running (specs/background-turn.md).
     waiting: Option<String>,
+    /// AgentOS reported `working` in this turn. Before that, `idle` is only its answer to the
+    /// first key after the last turn.
+    begun: bool,
+    /// What AgentOS's `Stop` hook said; the turn ends with the report after it.
+    stopped: Option<String>,
 }
 
 impl Turn {
@@ -702,6 +838,8 @@ impl Turn {
             typed: false,
             cancelling: false,
             waiting: None,
+            begun: false,
+            stopped: None,
             after: None,
             text: String::new(),
             usage: HashMap::new(),
@@ -711,6 +849,10 @@ impl Turn {
 
 struct Driver {
     kind: AgentKind,
+    /// Every permission request of AgentOS is allowed at once: it has no flag for that.
+    bypass: bool,
+    /// Why AgentOS takes no message, such as no model: each task fails with it.
+    unusable: Option<String>,
     /// agy's own permission dialog is up: the request it was reported as.
     dialog: Option<String>,
     term: Arc<Terminal>,
@@ -746,7 +888,7 @@ impl Driver {
     async fn run(
         mut self,
         mut commands: mpsc::UnboundedReceiver<Command>,
-        mut hooks: mpsc::UnboundedReceiver<HookCall>,
+        mut hooks: mpsc::UnboundedReceiver<Hook>,
         mut status: mpsc::UnboundedReceiver<Status>,
         mut kill: oneshot::Receiver<()>,
         mut exit: oneshot::Receiver<Option<i32>>,
@@ -769,7 +911,10 @@ impl Driver {
                     Some(c) => self.on_command(c).await,
                     None => commands_open = false,
                 },
-                Some(call) = hooks.recv() => self.on_hook(call).await,
+                Some(hook) = hooks.recv() => match hook {
+                    Hook::Call(call) => self.on_hook(call).await,
+                    Hook::Gone => self.release_gone(),
+                },
                 Some(s) = status.recv() => self.on_status(s).await,
                 _ = async { tokio::time::sleep_until(fallback.unwrap_or_else(tokio::time::Instant::now)).await },
                     if fallback.is_some() && !self.ready => self.become_ready().await,
@@ -783,7 +928,12 @@ impl Driver {
         }
         let screen = self.term.screen();
         let tail: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
-        let stderr = tail[tail.len().saturating_sub(15)..].join("\n");
+        let mut stderr = tail[tail.len().saturating_sub(15)..].join("\n");
+        if self.kind == AgentKind::Agentos && stderr.contains("unexpected argument '--settings'") {
+            stderr = "this AgentOS is too old to run in a terminal (it does not know `agentos chat \
+                      --settings`): update it, or spawn it with interactive: false"
+                .into();
+        }
         let _ = self.ev.send(Event::Exited { code, stderr });
     }
 
@@ -869,6 +1019,19 @@ impl Driver {
         match cmd {
             Command::Prompt(text) => self.start_turn(&text).await,
             Command::Steer(text) if self.turn.is_none() => self.start_turn(&text).await,
+            Command::Steer(text) if self.kind == AgentKind::Agentos => {
+                // A message joins its running turn. A card takes no typing, so there the
+                // instruction is the answer to the card.
+                let Some(request) = self.perms.keys().next().cloned() else {
+                    self.type_text(&text).await;
+                    return;
+                };
+                self.perm_calls.remove(&request);
+                if let Some(reply) = self.perms.remove(&request) {
+                    let _ = reply.send(permission(false, Some(text)));
+                }
+                self.emit(Event::ApprovalSettled { request });
+            }
             Command::Steer(text) => {
                 // A message typed during a turn waits for the turn to end, so interrupt it and
                 // go on with the new instruction once it has stopped, as one task.
@@ -881,6 +1044,13 @@ impl Driver {
                 if let Some(t) = self.turn.as_mut() {
                     t.cancelling = true;
                     self.term.write(b"\x1b");
+                    if self.kind == AgentKind::Agentos {
+                        // Each open card takes one Esc as its "no".
+                        for _ in 0..self.perms.len() {
+                            tokio::time::sleep(KEY_GAP).await;
+                            self.term.write(b"\x1b");
+                        }
+                    }
                 }
             }
             Command::StopBackground => {}
@@ -908,14 +1078,7 @@ impl Driver {
                     });
                     return;
                 };
-                let mut decision = json!({ "behavior": if allow { "allow" } else { "deny" } });
-                if !allow {
-                    decision["message"] =
-                        json!(note.unwrap_or_else(|| "denied by fleetosd".into()));
-                }
-                let out = json!({ "hookSpecificOutput": {
-                    "hookEventName": "PermissionRequest", "decision": decision } });
-                let _ = reply.send(out.to_string());
+                let _ = reply.send(permission(allow, note));
             }
         }
     }
@@ -924,6 +1087,10 @@ impl Driver {
         // What the transcript gained since the last turn belongs to that turn.
         self.read_transcript(false);
         self.turn = Some(Turn::new(true));
+        if let Some(why) = self.unusable.clone() {
+            self.end_turn(Outcome::Failed, Some(why));
+            return;
+        }
         // An Enter of the person's from before is not this turn's.
         self.term.person_typed(Duration::ZERO);
         self.type_text(text).await;
@@ -981,6 +1148,10 @@ impl Driver {
 
     /// Paste `text` into the prompt and press Enter.
     async fn type_text(&self, text: &str) {
+        let text = match self.kind {
+            AgentKind::Agentos => agentos_prompt(text),
+            _ => text.to_owned(),
+        };
         let mut paste = b"\x1b[200~".to_vec();
         paste.extend(text.replace("\x1b", "").as_bytes());
         paste.extend(b"\x1b[201~");
@@ -1011,13 +1182,18 @@ impl Driver {
         if self.kind == AgentKind::Agy {
             self.on_agy_status(&s).await;
         }
+        if self.kind == AgentKind::Agentos {
+            self.on_agentos_status(&s).await;
+        }
         match s.state.as_str() {
             // The input box is up.
             "idle" if !self.ready => self.become_ready().await,
             "idle" => {
                 // Idle in the middle of a turn: it was interrupted (Esc), which no hook reports.
                 // A turn waiting on background commands stopped already and goes on.
-                let waiting = self.turn.as_ref().is_some_and(|t| t.waiting.is_some());
+                let waiting = self.turn.as_ref().is_some_and(|t| {
+                    t.waiting.is_some() || (self.kind == AgentKind::Agentos && !t.begun)
+                });
                 if self.turn.is_some() && !waiting && !self.go_on().await {
                     self.release_perms();
                     self.end_turn(Outcome::Cancelled, None);
@@ -1027,7 +1203,55 @@ impl Driver {
                 // A turn fleetosd did not start: a person typed a prompt in the terminal, or
                 // the CLI began one of its own.
                 self.turn = Some(Turn::new(false));
+                if let Some(t) = self.turn.as_mut() {
+                    t.begun = true;
+                }
                 self.adopt_typed();
+            }
+            _ => {}
+        }
+    }
+
+    /// What AgentOS reports beyond what the others report: how a turn ended, and that it cannot
+    /// take one.
+    async fn on_agentos_status(&mut self, s: &Status) {
+        match s.state.as_str() {
+            "working" | "blocked" => {
+                self.unusable = None;
+                if let Some(t) = self.turn.as_mut() {
+                    t.begun = true;
+                    // The Esc of the cancel was taken by a card, as its answer.
+                    if t.cancelling {
+                        self.term.write(b"\x1b");
+                    }
+                }
+            }
+            // A person's key in the moment the turn ended clears `done` before it is reported.
+            "idle" => {
+                self.unusable = None;
+                if let Some(said) = self.turn.as_mut().and_then(|t| t.stopped.take()) {
+                    self.end_turn(Outcome::Done, Some(said));
+                    self.idle_seen = true;
+                }
+            }
+            "done" => {
+                let said = self.turn.as_mut().and_then(|t| t.stopped.take());
+                self.release_perms();
+                self.end_turn(Outcome::Done, said.or_else(|| s.msg.clone()));
+                // It takes a message now: `idle` comes only with the next key.
+                self.idle_seen = true;
+            }
+            "error" => {
+                let why = s.msg.clone().unwrap_or_else(|| "AgentOS reported an error".into());
+                self.release_perms();
+                if self.turn.is_some() {
+                    self.end_turn(Outcome::Failed, Some(why));
+                } else {
+                    self.emit(Event::Note { text: format!("AgentOS takes no task: {why}") });
+                    self.unusable = Some(why);
+                }
+                self.idle_seen = true;
+                self.become_ready().await;
             }
             _ => {}
         }
@@ -1083,7 +1307,7 @@ impl Driver {
         let key: &[u8] = if to > at { b"\x1b[B" } else { b"\x1b[A" };
         for _ in 0..at.abs_diff(to) {
             self.term.write(key);
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(KEY_GAP).await;
         }
         self.term.write(b"\r");
         if !allow && let Some(t) = self.turn.as_mut() {
@@ -1123,6 +1347,10 @@ impl Driver {
             let _ = reply.send(String::new());
             return;
         }
+        if self.kind == AgentKind::Agentos {
+            self.on_agentos_hook(&event, &input, reply);
+            return;
+        }
         match event.as_str() {
             "SessionStart" => {
                 self.session = str_at(&input, "/session_id").map(str::to_owned);
@@ -1159,20 +1387,7 @@ impl Driver {
                 });
                 let _ = reply.send(String::new());
             }
-            "PermissionRequest" => {
-                self.next += 1;
-                let request = format!("terminal-{}", self.next);
-                let tool_input = input.get("tool_input").cloned().unwrap_or(json!({}));
-                self.ask(
-                    request.clone(),
-                    str_at(&input, "/tool_name").unwrap_or("tool").to_owned(),
-                    crate::claude::approval_detail(&tool_input),
-                    text_of(&tool_input),
-                );
-                // Answered by Command::Answer, or released once answered in the terminal.
-                self.perm_calls.insert(request.clone(), call_of(&input));
-                self.perms.insert(request, reply);
-            }
+            "PermissionRequest" => self.on_permission(&input, reply),
             "PostToolUse" => {
                 // This call's request, still open here, was answered in Claude's own dialog.
                 // A parallel call's end says nothing about the others.
@@ -1240,6 +1455,86 @@ impl Driver {
             _ => {
                 let _ = reply.send(String::new());
             }
+        }
+    }
+
+    fn on_agentos_hook(&mut self, event: &str, input: &Value, reply: oneshot::Sender<String>) {
+        // A new conversation has a passing id until its first message is stored.
+        let passing = match event {
+            "SessionStart" => str_at(input, "/source") != Some("resume"),
+            other => other == "UserPromptSubmit",
+        };
+        let id = str_at(input, "/session_id").filter(|_| !passing);
+        if id.is_some() && self.session.as_deref() != id {
+            self.session = id.map(str::to_owned);
+            if self.ready {
+                self.emit(Event::Ready {
+                    session: self.session.clone(),
+                    model: self.model.clone(),
+                });
+            }
+        }
+        match event {
+            "SessionStart" if !self.ready && self.ready_by.is_none() => {
+                self.ready_by = Some(tokio::time::Instant::now() + READY_FALLBACK);
+            }
+            "UserPromptSubmit" => {
+                if self.turn.is_none() {
+                    self.turn = Some(Turn::new(false));
+                }
+                self.adopt_typed();
+            }
+            "PreToolUse" => {
+                if let Some(t) = self.turn.as_mut() {
+                    t.stopped = None;
+                }
+                self.emit(Event::Tool {
+                    name: str_at(input, "/tool_name").unwrap_or("tool").to_owned(),
+                    detail: input.get("tool_input").map(compact).unwrap_or_default(),
+                });
+            }
+            "PermissionRequest" if self.bypass => {
+                let _ = reply.send(permission(true, None));
+                return;
+            }
+            "PermissionRequest" => return self.on_permission(input, reply),
+            "Stop" => {
+                let said = str_at(input, "/last_assistant_message").unwrap_or_default();
+                if let Some(t) = self.turn.as_mut() {
+                    t.stopped = Some(said.to_owned());
+                }
+            }
+            _ => {}
+        }
+        let _ = reply.send(String::new());
+    }
+
+    /// A call waits for an answer, by Command::Answer or in the terminal.
+    fn on_permission(&mut self, input: &Value, reply: oneshot::Sender<String>) {
+        self.next += 1;
+        let request = format!("terminal-{}", self.next);
+        let tool_input = input.get("tool_input").cloned().unwrap_or(json!({}));
+        self.ask(
+            request.clone(),
+            str_at(input, "/tool_name").unwrap_or("tool").to_owned(),
+            crate::claude::approval_detail(&tool_input),
+            text_of(&tool_input),
+        );
+        self.perm_calls.insert(request.clone(), call_of(input));
+        self.perms.insert(request, reply);
+    }
+
+    /// Let go of the approvals whose hooks are gone: the agent stopped them, because the call
+    /// was answered in the terminal.
+    fn release_gone(&mut self) {
+        let gone: Vec<String> = self
+            .perms
+            .iter()
+            .filter(|(_, reply)| reply.is_closed())
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in gone {
+            self.release_perm(&request);
         }
     }
 
@@ -1481,9 +1776,53 @@ mod tests {
             }),
             hooks,
             trusted: AtomicBool::new(true),
+            answers: false,
             closed: AtomicBool::new(false),
         });
         (term, child)
+    }
+
+    // spec: agentos.AC-008
+    #[test]
+    fn agentos_gets_its_hooks_and_fleetos_for_this_chat_only() {
+        let mut spec = crate::tests::spec(fleetos_proto::AgentKind::Agentos);
+        spec.model = Some("claude/haiku".into());
+        spec.resume = Some("s1".into());
+        spec.mcp = Some(crate::Mcp {
+            exe: "/bin/fleetos".into(),
+            env: vec![("FLEETOS_ENDPOINT".into(), "agentos.a".into())],
+        });
+        let a = agentos_args(&spec, Path::new("/bin/fleetos"));
+        assert_eq!(a[..2], ["chat", "--settings"]);
+        assert_eq!(a[3..], ["--model", "claude/haiku", "--session", "s1"]);
+        let settings: Value = serde_json::from_str(&a[2]).expect("json");
+        assert_eq!(settings["permissions"]["mode"], "ask");
+        let server = &settings["mcpServers"]["fleetos"];
+        assert_eq!(server["args"], json!(["mcp", "--kind", "agentos"]));
+        assert_eq!(server["env"], json!({ "FLEETOS_ENDPOINT": "agentos.a" }));
+        let ask = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(ask["command"], "'/bin/fleetos' terminal-hook PermissionRequest");
+        assert_eq!(ask["timeout"], APPROVAL_HOOK_TIMEOUT_S);
+    }
+
+    // spec: agentos.AC-008
+    #[test]
+    fn what_agentos_asks_its_terminal_is_taken_out_also_when_cut() {
+        let (draw, asked, cut) = questions(b"a\x1b[?u\x1b[c\x1b[2Jb\x1b[6n\x1b[");
+        assert_eq!(draw, b"a\x1b[2Jb");
+        assert_eq!(asked, [ASKS_KEYBOARD, ASKS_KIND, ASKS_CURSOR]);
+        assert_eq!(cut, b"\x1b[");
+        let (draw, asked, cut) = questions(b"\x1b[1mx");
+        assert_eq!((draw.as_slice(), asked.len(), cut.len()), (&b"\x1b[1mx"[..], 0, 0));
+    }
+
+    // spec: agentos.AC-010
+    #[test]
+    fn a_task_is_never_a_command_of_the_agentos_chat() {
+        assert_eq!(agentos_prompt("fix it\nnow\n"), "fix it\nnow ");
+        assert_eq!(agentos_prompt("/clear"), "Task: /clear ");
+        assert_eq!(agentos_prompt("!rm -rf x"), "Task: !rm -rf x ");
+        assert_eq!(agentos_prompt("look in C:\\"), "look in C:\\ ");
     }
 
     // spec: typed-prompt.AC-001

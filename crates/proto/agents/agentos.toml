@@ -7,6 +7,7 @@ models = ["models", "list"]
 tools = "none"
 one_shot = true
 warm = false
+terminal = true
 
 # Checked on 2026-12-29 with 0.1.43. It always asks before changes and commands, and has no flag for
 # bypass, so its requests are allowed by FleetOS then.
