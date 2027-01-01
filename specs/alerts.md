@@ -45,6 +45,27 @@ sequenceDiagram
 
 ## API
 
-`alerts` (only the human): `{op: "key"}` gives `{key}`; `{op: "add", name, endpoint, p256dh, auth}` gives `{id}`;
-`{op: "list"}` gives `[{id, name, added_at, last_at}]`; `{op: "remove", id}`; `{op: "try", id}`;
-`{op: "front", id, front: bool}`. Web: `POST /api/call` with method `alerts`; `GET /sw.js`, `GET /manifest.webmanifest`.
+`alerts` (only the human): `{op: "key"}` gives `{key}`; `{op: "add", name, endpoint, p256dh, auth}` gives `{id}`
+(the same endpoint again is the same device); `{op: "list"}` gives `[{id, name, added_at, last_at}]` (times in
+milliseconds, `last_at` null before the first alert); `{op: "remove", id}`; `{op: "try", id}`; `{op: "front", id, front: bool}`.
+Web: `POST /api/call` with method `alerts`; `GET /sw.js`, `GET /manifest.webmanifest` and the icons
+`/logo/fleetos-192.png`, `/logo/fleetos-512.png`, `/logo/fleetos-maskable.png`, none of them behind the sign in
+(a browser asks for them without it). The page has `alertsView(box)` in `alerts.js`.
+
+How it runs. The web server process (the page server, in fleetosd on a server or `fleetos console --web`) reads the
+board when an event comes, and when the 60 seconds of one held back request are over (a deadline of that entry, not
+a timer that asks). It tells fleetosd with `{op: "notify", entries: [{key, title, body, at}], present: [key], away: [label]}`:
+`entries` are those that are due, `present` the key of every entry on the board, `away` the joined computers it could
+not read. fleetosd keeps the keys it alerted, so an entry is alerted once, also over a restart and when two page
+servers see it, and forgets a key when its entry is gone (not one of a computer in `away`), so that a later entry with
+the same key is new. The key is the type and id of the entry, and for a failing automation its run. The content is
+`{title, body, at, tag}`: `at` is the work the page opens (`placeOf` in app.js) and `tag` the key.
+
+The first device to sign up does not get what is on the board then: the page server is woken at once by the event
+`alerts_changed`, and that look is taken as what the device starts from. With no device, the board is not read.
+
+A page in front says `front` when it shows, and again every 45 seconds while it does, and not in front when it hides or
+closes. It counts as in front for 90 seconds after it says so, because no event says that a tab was killed.
+
+Options only tests set: `FLEETOS_TEST_PUSH_ALLOW_LOCAL=1` lets a push service on this computer, with `http`, be an
+address (R-007); `FLEETOS_TEST_LEAD_FIRST_MS` is the wait of a lead in the page server, in place of the 60 seconds.

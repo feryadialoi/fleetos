@@ -17,6 +17,7 @@ pub mod models;
 pub mod pane;
 pub mod pages;
 pub mod paths;
+pub mod push;
 pub mod restart;
 pub mod rpc;
 pub mod server;

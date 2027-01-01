@@ -55,6 +55,7 @@ const FEED_WAIT_S: u64 = 30;
 const CALLS: [&str; 10] =
     ["approve", "cancel", "handle", "kill", "model", "plan", "resume", "schedule", "settings", "unpair"];
 const CALLS: [&str; 9] = ["approve", "cancel", "handle", "kill", "pages", "plan", "schedule", "settings", "unpair"];
+const CALLS: [&str; 9] = ["alerts", "approve", "cancel", "handle", "kill", "plan", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -80,8 +81,13 @@ const PAGE: [(&str, &str); 7] = [
     ("nav.js", include_str!("../web/nav.js")),
     ("work.css", include_str!("../web/work.css")),
 ];
+const ALERTS_JS: &str = include_str!("../web/alerts.js");
+const ALERTS_CSS: &str = include_str!("../web/alerts.css");
+/// What a browser asks for without signing in, so that it can install the page and run its alerts.
+const SW_JS: &str = include_str!("../web/sw.js");
+const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 /// The marks of the agents FleetOS knows (where each is from: docs/DESIGN.md 16.49), and its own.
-const LOGOS: [(&str, &[u8]); 12] = [
+const LOGOS: [(&str, &[u8]); 15] = [
     ("agentos.svg", include_bytes!("../web/logo/agentos.svg")),
     ("agy.png", include_bytes!("../web/logo/agy.png")),
     ("claude.svg", include_bytes!("../web/logo/claude.svg")),
@@ -89,6 +95,9 @@ const LOGOS: [(&str, &[u8]); 12] = [
     ("copilot.svg", include_bytes!("../web/logo/copilot.svg")),
     ("cursor.svg", include_bytes!("../web/logo/cursor.svg")),
     ("fleetos.svg", include_bytes!("../web/logo/fleetos.svg")),
+    ("fleetos-192.png", include_bytes!("../web/logo/fleetos-192.png")),
+    ("fleetos-512.png", include_bytes!("../web/logo/fleetos-512.png")),
+    ("fleetos-maskable.png", include_bytes!("../web/logo/fleetos-maskable.png")),
     ("gemini.svg", include_bytes!("../web/logo/gemini.svg")),
     ("kimi.svg", include_bytes!("../web/logo/kimi.svg")),
     ("opencode.svg", include_bytes!("../web/logo/opencode.svg")),
@@ -127,6 +136,7 @@ struct Web {
     changed: broadcast::Sender<Value>,
 }
 
+mod alerts;
 mod door;
 mod ship;
 const SHIP_JS: &str = include_str!("../web/ship.js");
@@ -501,6 +511,10 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
         "ship.js" => asset("text/javascript; charset=utf-8", SHIP_JS),
         "ship.css" => asset("text/css; charset=utf-8", SHIP_CSS),
+        "alerts.js" => asset("text/javascript; charset=utf-8", ALERTS_JS),
+        "alerts.css" => asset("text/css; charset=utf-8", ALERTS_CSS),
+        "sw.js" => asset("text/javascript; charset=utf-8", SW_JS),
+        "manifest.webmanifest" => asset("application/manifest+json", MANIFEST),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
         "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
@@ -1134,6 +1148,7 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
         };
     }
     let about = if of_computer { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
+    let about = if matches!(r.method.as_str(), "settings" | "alerts") { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
     if let Some(key) = about {
         let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
         if joined.is_some() {
@@ -1461,6 +1476,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
     kinds.push("agents_changed");
     // What a conversation has and the feed does not.
     kinds.extend(["tool_end", "went_back", "mail_delivered", "approval_blocked", "model_changed", "page"].iter().filter(|k| !kinds.contains(k)).copied().collect::<Vec<_>>());
+    kinds.push("alerts_changed");
     let (changed, _) = broadcast::channel(64);
     let web = Arc::new(Web {
         paths,
@@ -1482,6 +1498,7 @@ async fn web(paths: Paths, access: Access, port: u16, zone: UtcOffset, cwd: Stri
         .unwrap_or(Value::Null);
     web.heard(first["events"].as_array().cloned().unwrap_or_default(), None);
     follow(web.clone(), None, first["cursor"].as_i64());
+    alerts::start(web.clone());
     let hosts = web.client.call("hosts", json!({})).await.unwrap_or(Value::Null);
     for h in crate::board::joined(&hosts).filter(|h| h["connected"] == json!(true)) {
         web.follow_joined(h["label"].as_str().unwrap_or(""));
@@ -1503,6 +1520,10 @@ fn router(web: Arc<Web>) -> Router {
         .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
         .route("/ship.js", get(|s, h| static_file(s, h, "ship.js")))
         .route("/ship.css", get(|s, h| static_file(s, h, "ship.css")))
+        .route("/alerts.js", get(|s, h| static_file(s, h, "alerts.js")))
+        .route("/alerts.css", get(|s, h| static_file(s, h, "alerts.css")))
+        .route("/sw.js", get(|s, h| static_file(s, h, "sw.js")))
+        .route("/manifest.webmanifest", get(|s, h| static_file(s, h, "manifest.webmanifest")))
         .route("/logo/{name}", get(logo))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))

@@ -36,6 +36,7 @@ vt100 = "0.16"
 [dev-dependencies]
 base64 = "0.23"
 chrono = "0.4"
+p256 = "0.14"
 portable-pty = "0.9"
 rsa = "0.9"
 tokio-tungstenite = "0.29"

@@ -15,6 +15,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+mod alerts;
+pub use alerts::Device;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -609,6 +612,18 @@ CREATE TABLE IF NOT EXISTS hook_events (
     event TEXT NOT NULL,
     at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alert_devices (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    endpoint    TEXT NOT NULL UNIQUE,
+    p256dh      TEXT NOT NULL,
+    auth        TEXT NOT NULL,
+    added_at    TEXT NOT NULL,
+    last_at     TEXT,
+    front_until INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS alert_sent (key TEXT PRIMARY KEY, at TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS alert_flags (name TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
 /// What the person accepted or dismissed (specs/web-console.md R-002): `task:<id>`, `run:<id>`.

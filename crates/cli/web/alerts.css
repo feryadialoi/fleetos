@@ -1,0 +1,13 @@
+/* The alerts box (specs/alerts.md): what ds.css does not have. */
+.alerts { display: grid; gap: 12px; }
+.alerts-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.alerts-devices { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.alerts-device { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--ds-line); border-radius: var(--ds-radius-card); background: var(--ds-card); }
+.alerts-name { font-weight: 600; overflow-wrap: anywhere; }
+.alerts-last { color: var(--ds-subtle); font-size: 0.9em; }
+.alerts-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.alerts-note { min-height: 0; margin: 0; overflow-wrap: anywhere; }
+.alerts-note:empty { display: none; }
+.alerts-note.bad { color: var(--ds-bad); }
+.alerts-help { margin: 0; color: var(--ds-muted); overflow-wrap: anywhere; }
+.alerts-state { margin: 0; }
