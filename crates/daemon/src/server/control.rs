@@ -4461,6 +4461,7 @@ pub(super) mod tests {
             page: crate::server::page::PageState::new(None, time::UtcOffset::UTC),
             uploads: Default::default(),
             rewinding: Default::default(),
+            browsers: Default::default(),
         })
     }
 

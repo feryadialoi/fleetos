@@ -55,7 +55,8 @@ const tree = (key, row, kids) => ({
 const kidsOf = (id) => board.agents.filter((a) => (a.under || null) === id);
 const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
 // The first line of a report, as plain words; the whole of it is on its page.
-const gist = (text) => (text || '').split('\n').map((l) => l.replace(/^\s*(?:#+|[-*])\s+/, '').replace(/[`*]/g, '').trim()).find(Boolean) || '';
+const plain = (l) => l.replace(/^\s*(?:#+|[-*])\s+/, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/`/g, '').trim();
+const gist = (text) => (text || '').split('\n').map(plain).find(Boolean) || '';
 /** What `a` does now. A planner's own words are those of its long instructions. */
 const doing = (a) => (planOf((a.under || '').slice(5))?.planner === a.id ? 'Reads the project and writes the steps' : gist(a.doing));
 /** A plan by its name, who works on a step by the step, anybody else by their own. */

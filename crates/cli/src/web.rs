@@ -136,6 +136,7 @@ struct Web {
 }
 
 mod alerts;
+mod browser;
 mod door;
 mod ship;
 const SHIP_JS: &str = include_str!("../web/ship.js");
@@ -1578,6 +1579,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/form", get(form_get).post(form_send))
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))
+        .merge(browser::routes())
         .merge(door::routes())
         .merge(ship::routes())
         .merge(pages::routes())

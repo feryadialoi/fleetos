@@ -247,7 +247,7 @@ impl Store {
                     }
                 };
                 Ok(Found {
-                    title: title.unwrap_or(&worker).trim().chars().take(120).collect(),
+                    title: title.unwrap_or(&worker).trim().chars().take(400).collect(),
                     task: task.and_then(|t| t.parse().ok()),
                     project,
                     worker,

@@ -202,6 +202,8 @@ function shipView(box, task) {
     set(where, bits.join(' '));
     set(problem, s.why || '');
     problem.hidden = !s.why;
+    // With no GitHub to send to, commits still work: that is a fact and no warning.
+    problem.classList.toggle('ds-warn', s.missing !== 'remote');
 
     const git = s.missing !== 'git';
     fileRows(git ? s.files : []);

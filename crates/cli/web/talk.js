@@ -433,7 +433,23 @@ function openAgent(id, at = {}) {
 }
 
 /** More tabs of a worker, of the other parts of the console: `{ word, has(id), open(box, id, tell) }`. */
-const AGENT_TABS = {};
+const AGENT_TABS = {
+  // A website the agent works on, on its own computer, to point in (specs/browser.md).
+  Browser: {
+    has: (id) => Boolean(by(id)),
+    open(box, id) {
+      const el = h('div');
+      box.replaceChildren(el);
+      return browserView(el, id, { say: async (text, pictures) => {
+        const files = filesBox();
+        filesAdd(files, pictures.map((p) => new File([Uint8Array.from(atob(p.data), (c) => c.charCodeAt(0))], p.name, { type: p.type })));
+        const got = await post('/api/tell', { agent: id, text, files: await filesOf(files, id) });
+        toast(got.message || 'Sent');
+        read();
+      } });
+    },
+  },
+};
 const agentTabs = (id) => Object.keys(AGENT_TABS).filter((n) => AGENT_TABS[n].has?.(id) ?? true);
 const tabWord = (n, id) => AGENT_TABS[n]?.word?.(id) || n;
 const agentTab = (n, box, id, tell) => (n === 'Changes' ? changesView(box, id, tell) : AGENT_TABS[n].open(box, id, tell));
