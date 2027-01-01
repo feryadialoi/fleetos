@@ -12,7 +12,7 @@ use fleetos_proto::agent::{self, Agent, Checked, Driver};
 use fleetos_workers::probe::{Probed, probe};
 use serde::Serialize;
 
-use crate::Paths;
+use crate::{Paths, agentos_logo};
 
 /// More than any definition needs; a bigger file is something else.
 const FILE_MAX: u64 = 64 * 1024;
@@ -161,16 +161,24 @@ pub fn is_plain(home: &Path, id: &str) -> bool {
     text.is_ok_and(|t| t.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')))
 }
 
-/// The picture a definition names, beside its file, as the page can show it.
-pub fn picture(home: &Path, agent: &Agent) -> Option<String> {
-    use base64::Engine;
-    let name = agent.logo.as_deref()?;
+/// The picture of `id` as the page can show it: the one its definition names, beside its file, or
+/// the logo of AgentOS in the color the person chose there.
+pub fn picture(home: &Path, id: &str, agent: &Agent) -> Option<String> {
+    let Some(name) = agent.logo.as_deref() else {
+        let svg = (id == AgentKind::Agentos.as_str()).then(agentos_logo::chosen)??;
+        return Some(data_url("svg+xml", svg.as_bytes()));
+    };
     let path = folder(home).join(name);
     if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= PICTURE_MAX) {
         return None;
     }
     let kind = if name.ends_with(".png") { "png" } else { "svg+xml" };
-    Some(format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).ok()?)))
+    Some(data_url(kind, &std::fs::read(path).ok()?))
+}
+
+fn data_url(kind: &str, picture: &[u8]) -> String {
+    use base64::Engine;
+    format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(picture))
 }
 
 /// Write `text` as the definition of `id`, when it is a good one and the agent has none yet.

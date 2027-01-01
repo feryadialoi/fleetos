@@ -117,4 +117,4 @@ function placePicker({ changed }) {
   };
 }
 /** One of several choices, with a second line. */
-const opt = (is, title, sub, onclick, tip, kind) => h('button', { type: 'button', class: 'opt', 'aria-pressed': String(is), title: tip, onclick }, kind && mark(kind), h('span', {}, title, sub ? h('small', {}, sub) : ''));
+const opt = (is, title, sub, onclick, tip, kind, host) => h('button', { type: 'button', class: 'opt', 'aria-pressed': String(is), title: tip, onclick }, kind && mark(kind, host), h('span', {}, title, sub ? h('small', {}, sub) : ''));

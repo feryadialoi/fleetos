@@ -121,8 +121,8 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
 
   function draw() {
     const c = current(), its = listOf(c.kind)?.got;
-    const label = agentName(c.kind), sig = `${c.kind} ${AGENTS[c.kind]?.[1]}`;
-    if (logo.dataset.sig !== sig) { logo.dataset.sig = sig; logo.replaceChildren(mark(c.kind)); }
+    const label = agentName(c.kind), sig = `${c.kind} ${picture(c.kind, computer())}`;
+    if (logo.dataset.sig !== sig) { logo.dataset.sig = sig; logo.replaceChildren(mark(c.kind, computer())); }
     const model = c.model || its?.tiers?.[c.tier]?.model;
     const text = listOf(c.kind)?.error ? `${label} is not ready` : (model ? nameOf(its, model) : its ? 'Its own model' : `${label}, ${c.tier}`) + (c.effort ? `, ${(EFFORTS[c.effort] || c.effort).toLowerCase()}` : '');
     set(name, text);
@@ -130,11 +130,11 @@ function agentPicker({ computer, changed, kept: keeps = true, tabs: kindTabs = t
     button.title = text;
     if (!panel.matches(':popover-open')) return;
 
-    const can = offered(computer()), names = can.map((k) => AGENTS[k]).join();
+    const can = offered(computer()), names = can.map((k) => [agentName(k), picture(k, computer())]).join();
     if (kinds.dataset.sig !== names) {
       const on = kinds.contains(document.activeElement);
       kinds.dataset.sig = names;
-      kinds.replaceChildren(...can.map((k) => h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, mark(k), agentName(k))));
+      kinds.replaceChildren(...can.map((k) => h('button', { type: 'button', role: 'tab', 'data-kind': k, onclick: () => { shown = k; search.value = ''; draw(); load(k); } }, mark(k, computer()), agentName(k))));
       if (on) kinds.querySelector(`[data-kind="${shown}"]`)?.focus();
     }
     for (const b of kinds.children) b.setAttribute('aria-selected', String(b.dataset.kind === shown));

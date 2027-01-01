@@ -23,9 +23,14 @@ const AGENTS = {
   qwen: ['Qwen Code', '/logo/qwen.svg'], kimi: ['Kimi', '/logo/kimi.svg'], cursor: ['Cursor', '/logo/cursor.svg'], droid: ['Droid'],
 };
 const agentName = (kind) => (Object.hasOwn(AGENTS, kind) ? AGENTS[kind][0] : kind);
-function mark(kind) {
-  const src = Object.hasOwn(AGENTS, kind) && AGENTS[kind][1];
-  return src ? h('img', { class: 'mark', src, alt: '' }) : h('i', { class: 'mark letter', 'data-letter': cap(agentName(kind))[0], 'aria-hidden': 'true' });
+// The pictures each computer has of its own for its agents: a logo beside a definition, or AgentOS in
+// the color chosen there. They stay while a computer is asked again or is away.
+const pictures = new Map();
+/** The picture of `kind` on the computer `host`. */
+const picture = (kind, host = '') => pictures.get(host)?.get(kind) || (Object.hasOwn(AGENTS, kind) && AGENTS[kind][1]) || '';
+function mark(kind, host = '') {
+  const src = picture(kind, host);
+  return src ? h('img', { class: 'mark', src, alt: '', 'data-of': kind, 'data-on': host }) : h('i', { class: 'mark letter', 'data-letter': cap(agentName(kind))[0], 'aria-hidden': 'true' });
 }
 
 // The agents of each computer ('' is this one), as it told: `{ agents, problems }`. One with an
@@ -44,8 +49,14 @@ async function learn(host) {
     const got = await call('settings', { op: 'agents', ...(host ? { host } : {}) });
     // Another question was asked meanwhile, or the computer went away.
     if (here.get(host) !== asked) return;
-    for (const a of got.agents) if (a.on) AGENTS[a.id] = [a.name, a.picture || AGENTS[a.id]?.[1]];
+    for (const a of got.agents) if (a.on) AGENTS[a.id] = [a.name, AGENTS[a.id]?.[1] || a.picture];
     here.set(host, got);
+    pictures.set(host, new Map(got.agents.filter((a) => a.picture).map((a) => [a.id, a.picture])));
+    // Marks that are on the page already get the new picture where they are.
+    for (const el of document.querySelectorAll('img.mark')) {
+      const src = picture(el.dataset.of, el.dataset.on);
+      if (src && el.getAttribute('src') !== src) el.src = src;
+    }
   } catch { return; }
   dispatchEvent(new Event('agents'));
 }
@@ -60,7 +71,7 @@ function learnAll() {
 /** The kind of the agent `id`, such as claude.fix-login; nothing for a name that is no agent's. */
 const kindOf = (id) => { if (id.startsWith('held:')) return by(id)?.kind || null; const [kind, rest] = id.split(/\.(.*)/s); return rest && Object.hasOwn(AGENTS, kind) ? kind : null; };
 /** `text`, the name of the agent `id`, with its mark before it. */
-const marked = (id, text) => { const kind = kindOf(id); return [kind && mark(kind), text]; };
+const marked = (id, text) => { const kind = kindOf(id); return [kind && mark(kind, at(id)[1]), text]; };
 
 // Every list the page opens (specs/web-console.md R-019): one look, one set of keys. `dropdown`
 // is a button with the name, value and change event of a <select>; `suggest` offers words for
@@ -76,8 +87,8 @@ function placeBy(panel, anchor, width) {
     maxHeight: `${Math.max(120, up ? above : below)}px`,
   });
 }
-const choiceRow = (title, sub, on, onclick, kind) =>
-  h('button', { type: 'button', class: 'choice', role: 'option', 'aria-selected': String(on), onclick }, h('span', {}, kind && mark(kind), title), sub ? h('small', {}, sub) : '');
+const choiceRow = (title, sub, on, onclick, kind, host) =>
+  h('button', { type: 'button', class: 'choice', role: 'option', 'aria-selected': String(on), onclick }, h('span', {}, kind && mark(kind, host), title), sub ? h('small', {}, sub) : '');
 /** Up and Down go through `rows`; a letter goes to the next one that starts with it. */
 function rowKeys(e, rows) {
   const at = rows.indexOf(document.activeElement);
@@ -104,13 +115,13 @@ listPanel.addEventListener('keydown', (e) => {
 });
 addEventListener('resize', () => { if (listOf) placeBy(listPanel, listOf, listPanel.offsetWidth); });
 const listOpen = (el) => listOf === el && listPanel.matches(':popover-open');
-/** Open the panel for `anchor` with `choices`: `{ group }` or `{ value, text, label, sub, kind }`, with the
- * mark of `kind` before it. */
+/** Open the panel for `anchor` with `choices`: `{ group }` or `{ value, text, label, sub, kind, host }`, with
+ * the mark of `kind` on `host` before it. */
 function openList(anchor, choices, value, pick) {
   // Inside a dialog only what is in the dialog can be used.
   const place = anchor.closest('dialog') || document.body;
   if (listPanel.parentNode !== place) { if (listPanel.matches(':popover-open')) listPanel.hidePopover(); place.append(listPanel); }
-  listPanel.replaceChildren(...choices.map((c) => (c.group ? h('h3', {}, c.group) : choiceRow(c.label ?? c.text, c.sub, c.value === value, () => { listPanel.hidePopover(); pick(c.value); }, c.kind))));
+  listPanel.replaceChildren(...choices.map((c) => (c.group ? h('h3', {}, c.group) : choiceRow(c.label ?? c.text, c.sub, c.value === value, () => { listPanel.hidePopover(); pick(c.value); }, c.kind, c.host))));
   if (listPanel.matches(':popover-open') && listOf !== anchor) listPanel.hidePopover();
   listOf = anchor;
   listPanel.style.width = 'max-content';
@@ -132,7 +143,7 @@ function dropdown(attrs, choices = [], first) {
     if (kind !== (named()?.kind ?? null)) {
       kind = named()?.kind ?? null;
       el.querySelector('.mark')?.remove();
-      if (kind) el.prepend(mark(kind));
+      if (kind) el.prepend(mark(kind, named().host));
     }
     el.title = now;
     if (attrs['aria-label']) el.setAttribute('aria-label', `${attrs['aria-label']}: ${now}`);

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use super::control::HUMAN;
 use super::{Daemon, RpcResult};
+use crate::agentos_logo;
 use crate::agents::{self, Problem};
 use crate::rpc::RpcError;
 
@@ -21,6 +22,8 @@ pub(super) struct Own {
     problems: Vec<Problem>,
     /// Held so that it goes on.
     watcher: Option<notify::RecommendedWatcher>,
+    /// The same for the configuration of AgentOS.
+    colors: Option<notify::RecommendedWatcher>,
 }
 
 impl Daemon {
@@ -32,6 +35,8 @@ impl Daemon {
         self.own().watcher = watcher;
         // After the watch began, so nothing saved in between is missed.
         self.read_agents();
+        let colors = self.watch_color().map_err(|e| eprintln!("fleetosd: the color of AgentOS: {e}")).ok().flatten();
+        self.own().colors = colors;
     }
 
     fn own(&self) -> std::sync::MutexGuard<'_, Own> {
@@ -39,13 +44,47 @@ impl Daemon {
     }
 
     fn watch_agents(self: &Arc<Self>, dir: &Path) -> notify::Result<notify::RecommendedWatcher> {
+        self.watch_folder(dir, RecursiveMode::Recursive, |_| true, |d| {
+            d.read_agents();
+            d.event(None, HUMAN, "agents_changed", json!({}));
+        })
+    }
+
+    /// Follow the color a person chooses in AgentOS, which its logo has on the page. Without a folder
+    /// for its configuration there is nothing to follow; the color is then read when a page opens.
+    fn watch_color(self: &Arc<Self>) -> notify::Result<Option<notify::RecommendedWatcher>> {
+        let Some(file) = agentos_logo::config() else { return Ok(None) };
+        let (Some(dir), Some(name)) = (file.parent().filter(|d| d.is_dir()), file.file_name()) else { return Ok(None) };
+        let (name, file) = (name.to_owned(), file.clone());
+        let mut last = agentos_logo::color(&file).ok().flatten();
+        // AgentOS keeps its database in that folder too, which changes all the time.
+        let of_it = move |e: &notify::Event| e.need_rescan() || e.paths.iter().any(|p| p.file_name() == Some(&name));
+        let watcher = self.watch_folder(dir, RecursiveMode::NonRecursive, of_it, move |d| {
+            // What cannot be read now is being written: another event follows.
+            let Ok(now) = agentos_logo::color(&file) else { return };
+            if now != last {
+                last = now;
+                d.event(None, HUMAN, "agents_changed", json!({}));
+            }
+        })?;
+        Ok(Some(watcher))
+    }
+
+    /// Call `then` after changes in `dir` that are `wanted`, once for those that come together.
+    fn watch_folder(
+        self: &Arc<Self>,
+        dir: &Path,
+        mode: RecursiveMode,
+        wanted: impl Fn(&notify::Event) -> bool + Send + 'static,
+        mut then: impl FnMut(&Arc<Daemon>) + Send + 'static,
+    ) -> notify::Result<notify::RecommendedWatcher> {
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
         let mut watcher = notify::recommended_watcher(move |got: notify::Result<notify::Event>| {
-            if got.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_))) {
+            if got.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_)) && wanted(&e)) {
                 let _ = tx.send(());
             }
         })?;
-        watcher.watch(dir, RecursiveMode::Recursive)?;
+        watcher.watch(dir, mode)?;
         // Weak: a daemon that ends is not held by what it watches.
         let d = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -53,8 +92,7 @@ impl Daemon {
                 // One save is several events.
                 while rx.try_recv().is_ok() {}
                 let Some(d) = d.upgrade() else { return };
-                d.read_agents();
-                d.event(None, HUMAN, "agents_changed", json!({}));
+                then(&d);
             }
         });
         Ok(watcher)
@@ -79,7 +117,7 @@ impl Daemon {
                 a.found = agents::find(program).is_some();
             }
             a.plain = !a.built_in && agents::is_plain(&self.home, &a.id);
-            a.picture = agents::picture(&self.home, kind.agent());
+            a.picture = agents::picture(&self.home, &a.id, kind.agent());
         }
         json!({ "agents": agents, "problems": self.own().problems })
     }

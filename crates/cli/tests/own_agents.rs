@@ -106,6 +106,8 @@ impl Fleet {
             .env("PATH", path)
             // The daemon adds the PATH of the login shell: only what the test has is to be found.
             .env("SHELL", "")
+            // Not the AgentOS of who runs the tests.
+            .env("AGENTOS_USER_CONFIG", self.at("agentos/agentos.jsonc"))
             .env_remove("FLEETOS_WORKER")
             .env_remove("FLEETOS_ENDPOINT")
             .output()
@@ -181,6 +183,53 @@ fn a_saved_file_is_an_agent_at_once() {
     assert!(worker.starts_with("stub."), "{worker}");
     let got = f.done(&task);
     assert_eq!((&got["state"], &got["result"]), (&json!("done"), &json!("It is done.")), "{got}");
+}
+
+// spec: agentos.AC-015
+#[test]
+fn agentos_has_the_color_of_its_dragon() {
+    use base64::Engine;
+    let f = Fleet::new("");
+    let config = f.at("agentos/agentos.jsonc");
+    std::fs::create_dir_all(f.at("agentos")).expect("folder");
+    let write = |text: &str| {
+        // As AgentOS saves it: a file beside it that takes its place.
+        let part = f.at("agentos/.part");
+        std::fs::write(&part, text).expect("config");
+        std::fs::rename(&part, &config).expect("config");
+    };
+    let picture = || f.listed("agentos").expect("agentos")["picture"].as_str().map(str::to_owned);
+    let drawn = || {
+        let url = picture().expect("a picture");
+        let code = url.strip_prefix("data:image/svg+xml;base64,").expect("svg");
+        String::from_utf8(base64::engine::general_purpose::STANDARD.decode(code).expect("base64")).expect("text")
+    };
+    let told = || f.call("events", json!({ "since": 0, "kinds": ["agents_changed"] }))["events"].as_array().expect("events").len();
+
+    write("{ \"model\": \"a/b\" }");
+    f.up();
+    assert_eq!(picture(), None, "no color: the gray one of the page");
+
+    write("{ // mine\n \"mascotColor\": \"obsidian\" }");
+    wait_for("the page being told", || (told() == 1).then_some(()));
+    let svg = drawn();
+    assert!(svg.contains("#868c9e") && svg.contains("#a73a46") && !svg.contains("#b9bbc3"), "{svg}");
+
+    // Neither another setting nor its database beside the file is news.
+    write("{ \"mascotColor\": \"obsidian\", \"model\": \"a/b\" }");
+    std::fs::write(f.at("agentos/sessions.sqlite3-wal"), "x").expect("database");
+    write("{ \"mascotColor\": \"gold\" }");
+    wait_for("the page being told again", || (told() == 2).then_some(()));
+    assert!(drawn().contains("#ecb23e"));
+
+    write("{ \"mascotColor\": \"plaid\" }");
+    assert_eq!(picture(), None, "a color FleetOS does not know");
+
+    // A logo of the person's own goes before it.
+    write("{ \"mascotColor\": \"gold\" }");
+    f.file("agentos", "logo = \"mine.svg\"\n");
+    std::fs::write(f.home.join("agents/mine.svg"), "<svg/>").expect("picture");
+    wait_for("their own logo", || (drawn() == "<svg/>").then_some(()));
 }
 
 // spec: own-agents.AC-002
