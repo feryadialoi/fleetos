@@ -24,6 +24,7 @@ mod check;
 mod control;
 mod desk;
 mod exchange;
+mod files;
 mod human_ask;
 mod identity;
 mod live;
@@ -39,6 +40,7 @@ mod result;
 mod plan;
 mod schedule;
 mod script;
+mod search;
 mod settings;
 mod ship;
 mod stats;
@@ -333,6 +335,7 @@ pub async fn serve_with_page(
     daemon.interrupt_scripts();
     daemon.ship_reap();
     daemon.start_closing_idle();
+    daemon.backfill_search();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -474,6 +477,9 @@ struct SendParams {
     /// new thread, so asking and collecting the reply is one call.
     #[serde(default)]
     wait_s: u64,
+    /// Files put here with `files`, that go with the message (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -728,6 +734,8 @@ impl Daemon {
             "changes" => self.changes(params(req.params)?).await,
             "ship" => self.ship(params(req.params)?).await,
             "talk" => self.talk(&params(req.params)?),
+            "files" => self.files(params(req.params)?),
+            "search" => self.search(params(req.params)?).await,
             "model" => self.change_model(params(req.params)?),
             "resume" => self.resume_session(params(req.params)?),
             "sessions" => self.ended_sessions(req.params["as"].as_str().unwrap_or("")),
@@ -918,7 +926,14 @@ impl Daemon {
             name: p.caller.clone(),
             host: None,
         };
-        let mut env = Envelope::new(from, to.clone(), p.kind, p.text);
+        let files = self.files_of(&p.caller, &p.files)?;
+        if to.host().is_some() && !files.is_empty() {
+            return Err(RpcError::invalid_params("files: they stay on this computer, so send them to an agent here"));
+        }
+        let mut env = Envelope::new(from, to.clone(), p.kind, files::with_paths(&p.text, &files));
+        if !files.is_empty() {
+            env.data = Some(files::add_to(json!({}), &files));
+        }
         env.body.refs = exchange::checked_refs(p.refs, self.cwd_of(&p.caller).as_deref())?;
         if p.kind == MessageKind::Ask {
             env.expects = p.expects;
@@ -972,6 +987,7 @@ impl Daemon {
             self.check_caller(&self.store(), &p.caller)?;
         }
         let (to_endpoint, woken) = self.deliver_local(&env, Some(&p.caller))?;
+        self.sent(&files, &to_endpoint, None);
         Ok(
             json!({ "id": env.id, "thread": env.thread, "to_endpoint": to_endpoint, "woken": woken }),
         )

@@ -210,6 +210,7 @@ function heard(got) {
     w.heard?.(got);
   }
   if (got.pages) pagesHeard();
+  shipHeard(got);
   read();
 }
 
@@ -386,11 +387,14 @@ function fillPane(where = {}) {
 function drawPages() {
   sideWork.hidden = sideHosts.hidden = true;
   sidePages.hidden = false;
-  if (!sidePages.firstChild) pagesView(sidePages, goPage);
+  if (!sidePages.firstChild) pagesView(sidePages, goPage, () => { if (view === 'pages' && !chosen) draw(); });
   pagesChosen(chosen);
 }
-function openPage(id) { pageView($('pane').appendChild(h('div')), id, { back }); }
-function openSearch() { searchView(openWindow('search', 'Search', 'Everything your agents were asked, said and did').body); }
+function openPage(id) { pageView($('pane').appendChild(h('div')), id, { back, gone: () => go({ view: 'pages' }, { auto: true }) }); }
+/** What is searched for is in the address, so coming back shows it again. */
+function openSearch() {
+  searchView(openWindow('search', 'Search', 'What your agents were asked, said and changed').body, place.id || '', (q) => { place = { ...place, id: q || null }; chosen = place.id; history.replaceState(history.state, '', addressOf(place)); });
+}
 function openAlerts() { const w = openWindow('alerts', 'Alerts', ''); if (w) alertsView(w.body); }
 
 const compose = composer();

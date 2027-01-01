@@ -52,10 +52,8 @@ const FEED_KEPT: usize = 500;
 const FEED_WAIT_S: u64 = 30;
 
 /// The daemon methods the page may call by name, besides reading.
-const CALLS: [&str; 10] =
-    ["approve", "cancel", "handle", "kill", "model", "plan", "resume", "schedule", "settings", "unpair"];
-const CALLS: [&str; 9] = ["approve", "cancel", "handle", "kill", "pages", "plan", "schedule", "settings", "unpair"];
-const CALLS: [&str; 9] = ["alerts", "approve", "cancel", "handle", "kill", "plan", "schedule", "settings", "unpair"];
+const CALLS: &[&str] =
+    &["alerts", "approve", "cancel", "handle", "kill", "model", "pages", "plan", "resume", "schedule", "settings", "unpair"];
 
 /// Input to a worker goes in frames under 64 KiB.
 const CHUNK: usize = 32 * 1024;
@@ -142,6 +140,8 @@ mod ship;
 const SHIP_JS: &str = include_str!("../web/ship.js");
 const SHIP_CSS: &str = include_str!("../web/ship.css");
 mod pages;
+mod files;
+mod search;
 
 #[derive(Default)]
 struct Live {
@@ -419,8 +419,7 @@ impl Web {
             }
         }
         // No page open is no error.
-        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "talks": talks, "agents": agents }));
-        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "agents": agents, "pages": pages }));
+        let _ = self.changed.send(json!({ "events": shown, "tasks": tasks, "talks": talks, "agents": agents, "pages": pages }));
     }
 
     /// Follow the events of `label` when it joined with `fleetos login` and is not followed yet.
@@ -589,6 +588,9 @@ async fn changes(State(web): Shared, headers: HeaderMap, Query(q): Query<TaskQue
 struct TellRequest {
     agent: String,
     text: String,
+    /// Files put there with `/api/file` (specs/message-files.md).
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// Say something to an agent (R-011): into the task it runs, as its next task when it has none,
@@ -597,7 +599,7 @@ async fn tell(State(web): Shared, headers: HeaderMap, Json(r): Json<TellRequest>
     if let Err(code) = web.check(&headers, None, true).await {
         return code.into_response();
     }
-    match web.tell(r.agent.trim(), r.text.trim()).await {
+    match web.tell(r.agent.trim(), r.text.trim(), &r.files).await {
         Ok(message) => Json(json!({ "message": message })).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
@@ -627,6 +629,9 @@ struct StartRequest {
     /// Split it into steps first, and start nothing.
     #[serde(default)]
     plan: bool,
+    /// Files put there with `/api/file`, for work that starts now.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// What GitHub sends (specs/triggers.md R-008). No session: its signature says whose it is, and
@@ -745,7 +750,8 @@ impl Web {
         Ok(repo.to_owned())
     }
 
-    async fn tell(&self, agent: &str, said: &str) -> Result<String, String> {
+    async fn tell(&self, agent: &str, said: &str, files: &[String]) -> Result<String, String> {
+        let said = if said.is_empty() && !files.is_empty() { "See the attached files." } else { said };
         if said.is_empty() {
             return Err("say something first".into());
         }
@@ -755,7 +761,7 @@ impl Web {
         };
         let read = crate::board::read(&self.client, self.zone).await?;
         let Some(worker) = read.fleet.workers.iter().find(|w| w["name"] == json!(agent)) else {
-            call("send", json!({ "as": "human", "to": name, "kind": "tell", "text": said })).await?;
+            call("send", json!({ "as": "human", "to": name, "kind": "tell", "text": said, "files": files })).await?;
             return Ok(format!("Sent to {agent}. It reads it at its next step."));
         };
         // Its task on a paired host is reached there.
@@ -776,15 +782,16 @@ impl Web {
                 open.as_array().into_iter().flatten().filter(|r| r["worker"] == json!(name)).collect();
             for (i, r) in asked.iter().enumerate() {
                 let note = (i == 0).then_some(said);
-                call("approve", json!({ "as": "human", "request_id": r["request_id"], "allow": false, "note": note })).await?;
+                let with: &[String] = if i == 0 { files } else { &[] };
+                call("approve", json!({ "as": "human", "request_id": r["request_id"], "allow": false, "note": note, "files": with })).await?;
             }
             if !asked.is_empty() {
                 return Ok(format!("{agent} was told to do this instead"));
             }
-            call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said })).await?;
+            call("steer", json!({ "as": "human", "host": host, "task": there(&json!(task)), "text": said, "files": files })).await?;
             return Ok(format!("{agent} was told"));
         }
-        call("dispatch", json!({ "as": "human", "worker": name, "prompt": said })).await?;
+        call("dispatch", json!({ "as": "human", "worker": name, "prompt": said, "files": files })).await?;
         // Told what to change: the work that waited to be looked at was looked at.
         for t in read.fleet.tasks.iter().filter(|t| {
             t["worker"] == json!(agent) && matches!(t["state"].as_str(), Some("done" | "failed" | "cancelled"))
@@ -810,6 +817,9 @@ impl Web {
         let call = |method: &'static str, params: Value| async move {
             client.call(method, params).await.map_err(|e| e.to_string())
         };
+        if !r.files.is_empty() && (r.plan || r.when.is_some() || r.on.is_some()) {
+            return Err("Files go only with work that starts now. Take them out, or start it now.".into());
+        }
         if r.plan {
             let p = call("plan", json!({ "as": "human", "op": "add", "goal": goal, "kind": r.kind, "tier": r.tier,
                 "model": r.model, "effort": r.effort, "cwd": r.cwd })).await?;
@@ -836,7 +846,7 @@ impl Web {
             "model": r.model, "effort": r.effort, "cwd": r.cwd }))
         .await?;
         let worker = w["name"].as_str().ok_or("fleetosd named no worker")?.to_owned();
-        if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal })).await {
+        if let Err(e) = call("dispatch", json!({ "as": "human", "worker": worker, "prompt": goal, "files": r.files })).await {
             // A worker nobody gave work would stay up for nothing.
             let _ = call("kill", json!({ "as": "human", "worker": worker })).await;
             return Err(e);
@@ -1147,8 +1157,7 @@ async fn call(State(web): Shared, headers: HeaderMap, Json(r): Json<CallRequest>
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
     }
-    let about = if of_computer { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
-    let about = if matches!(r.method.as_str(), "settings" | "alerts") { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
+    let about = if of_computer || r.method == "alerts" { None } else { ["request_id", "task", "worker", "schedule", "plan", "name"].into_iter().find(|k| params.contains_key(*k)) };
     if let Some(key) = about {
         let (there, id, joined) = web.at(params[key].as_str().unwrap_or("")).await;
         if joined.is_some() {
@@ -1559,6 +1568,8 @@ fn router(web: Arc<Web>) -> Router {
         .merge(door::routes())
         .merge(ship::routes())
         .merge(pages::routes())
+        .merge(files::routes())
+        .merge(search::routes())
         .with_state(web)
 }
 

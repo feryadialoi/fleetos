@@ -1,0 +1,21 @@
+/* Pictures and files in a message (specs/message-files.md). */
+.files-box { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.files-pick { display: none; }
+.files-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; min-width: 0; max-width: 100%; }
+.files-list:empty { display: none; }
+.files-list li { display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 6px 8px; border-radius: var(--ds-radius-card); background: var(--ds-card); }
+.files-small { width: 36px; height: 36px; flex: none; border-radius: 8px; object-fit: cover; }
+span.files-small { display: none; }
+.files-name { display: flex; flex-direction: column; min-width: 0; line-height: 18px; overflow-wrap: anywhere; }
+.files-name b { font-weight: 500; }
+.files-name small { font-size: 12px; color: var(--ds-subtle); }
+.files-why { flex-basis: 100%; margin: 0; }
+.files-why[hidden] { display: none; }
+.files-over { outline: 2px dashed var(--ds-accent-text); outline-offset: 2px; }
+.files-cards { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.files-card { display: flex; align-items: center; gap: 12px; max-width: 100%; padding: 8px 12px; border: 1px solid var(--ds-line-strong); border-radius: var(--ds-radius-card); color: var(--ds-fg); text-decoration: none; }
+.files-card:hover { background: var(--ds-raised); }
+.files-card:focus-visible { outline: 2px solid var(--ds-accent-text); outline-offset: 2px; }
+.files-get { color: var(--ds-accent-text); font-weight: 500; }
+.files-picture { flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px; }
+.files-picture img { display: block; max-width: min(320px, 100%); max-height: 240px; border-radius: 8px; }

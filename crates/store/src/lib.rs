@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 mod alerts;
 pub use alerts::Device;
+mod search;
+pub use search::Found;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -760,6 +762,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
+        search::prepare(&conn)?;
         Ok(Store { conn })
     }
 
@@ -768,6 +771,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(pages::SCHEMA)?;
         migrate(&conn)?;
+        search::prepare(&conn)?;
         Ok(Store { conn })
     }
 
@@ -1312,11 +1316,14 @@ impl Store {
         model: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<i64> {
-        self.conn.execute(
+        // One transaction with its words in the index (specs/search.md).
+        let tx = self.conn.unchecked_transaction()?;
+        let task = task.map(|t| t.to_string());
+        tx.execute(
             "INSERT INTO events (task, worker, kind, data, at, model)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                task.map(|t| t.to_string()),
+                task,
                 worker,
                 kind,
                 data.to_string(),
@@ -1324,7 +1331,10 @@ impl Store {
                 model
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let seq = tx.last_insert_rowid();
+        search::index(&tx, seq, task.as_deref(), worker, kind, data)?;
+        tx.commit()?;
+        Ok(seq)
     }
 
     /// Events of one task after cursor `since`, oldest first.

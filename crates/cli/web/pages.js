@@ -54,9 +54,9 @@ const pagesAbsolute = (link) => (link.startsWith('/') ? location.origin + link :
 
 /**
  * Fill `box` with the pages, the newest first. `open(id)` is called when one is chosen; without
- * it the page opens in the same box, with a way back.
+ * it the page opens in the same box, with a way back. `changed()` is called after the list changed.
  */
-function pagesView(box, open) {
+function pagesView(box, open, changed) {
   const list = h('div', { class: 'pages-list', role: 'list' });
   const words = h('p', { class: 'meta pages-words' });
   const rows = new Map();
@@ -66,7 +66,8 @@ function pagesView(box, open) {
   const choose = open || ((id) => {
     const back = h('div');
     box.replaceChildren(back);
-    pageView(back, id, { back: () => pagesView(box, open) });
+    const list = () => pagesView(box, open);
+    pageView(back, id, { back: () => h('div', { class: 'nav named' }, btn('Back to pages', list, 'back')), gone: list });
   });
 
   function row(p) {
@@ -107,17 +108,31 @@ function pagesView(box, open) {
       if (el.nextSibling !== after || el.parentNode !== list) list.insertBefore(el, after);
       after = el;
     }
+    first = got[0]?.id || null;
+    mark_(chosen_);
+    changed?.();
   });
 
-  pagesMounted.add({ root: list, refresh });
+  let first = null, chosen_ = null;
+  const mark_ = (id) => { chosen_ = id; for (const [k, r] of rows) r.el.setAttribute('aria-current', String(k === id)); };
+  pagesMounted.add({ root: list, refresh, choose: mark_, first: () => first });
   refresh();
 }
+
+
+/** Show in the list which page is open. */
+function pagesChosen(id) {
+  for (const m of pagesMounted) m.choose?.(id);
+}
+/** The newest page, which the list opens on; none while they are not read. */
+const firstPage = () => [...pagesMounted].find((m) => m.first)?.first() || null;
 
 // --- One page --------------------------------------------------------------------------------
 
 /**
  * Show the page `id` in `box`: its title, who made it, its versions, Share and Delete, the page in
- * a frame, and a box that asks its agent for a change. `opts.back` adds a way back to the list.
+ * a frame, and a box that asks its agent for a change. `opts.back()` makes the way back at its top, and
+ * `opts.gone()` is called once it is deleted.
  */
 function pageView(box, id, opts = {}) {
   const title = h('h2'), meta = h('p', { class: 'meta' });
@@ -125,8 +140,7 @@ function pageView(box, id, opts = {}) {
   const link = h('div', { class: 'pages-link' });
   const frame = h('iframe', { class: 'pages-frame', sandbox: 'allow-scripts', referrerpolicy: 'no-referrer', allow: '', title: 'The page' });
   const tell = h('div');
-  const back = opts.back ? h('div', { class: 'nav' }, btn('Back to pages', opts.back)) : null;
-  const page_root = h('div', { class: 'page sheetpage pages-page' }, back, title, meta, acts, link, versions, frame, tell);
+  const page_root = h('div', { class: 'page sheetpage pages-page' }, opts.back?.(), title, meta, acts, link, versions, frame, tell);
   box.replaceChildren(page_root);
   box.classList.add('pages-box');
 
@@ -144,7 +158,7 @@ function pageView(box, id, opts = {}) {
   });
   const remove = sure('Delete', 'Delete it for good?', (b) => act(b, async () => {
     await call('pages', { op: 'remove', id });
-    opts.back ? opts.back() : await refresh();
+    if (opts.gone) opts.gone(); else await refresh();
     return { message: 'The page is deleted' };
   }));
   acts.append(open, shareBtn, copy, remove);
