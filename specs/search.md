@@ -24,3 +24,13 @@ The person finds what an agent did or said, on any of their computers. Asked for
 
 `search` (only the human): `{text, limit}` gives `{found: [{task, worker, title, project, at, seq, line: [[text, hit]]}]}`.
 Web: `GET /api/search?q=` gives the same with `host`, and `missing: [label]`.
+
+## As built
+
+- One line for each piece of work, the one that fits best. Of a word found in very many places, the newest 5,000
+  are ranked. With several computers, the best of each comes first, then the second of each.
+- A text with no letters or digits (`*`, an emoji) finds nothing. Of a very long text the first 32 words count.
+- `found` on the page has `host`: the label of the joined computer, or empty for this one. `task` and `worker`
+  are that computer's own names.
+- A computer whose FleetOS is too old to search is named in `missing` too.
+- After an update, earlier work is added while the daemon runs, so for a short time not all of it is found yet.

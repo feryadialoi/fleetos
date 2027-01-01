@@ -686,3 +686,32 @@ fn a_file_for_an_agent_on_a_joined_computer_is_kept_there() {
     let tasks = w.call(&laptop, "tasks", json!({})).expect("tasks");
     assert!(tasks[0]["prompt"].as_str().is_some_and(|p| p.contains(&there.display().to_string())), "{tasks}");
 }
+
+// spec: search.AC-003
+#[test]
+fn a_search_has_what_a_connected_computer_found_and_names_one_that_is_away() {
+    let w = World::new();
+    let server = w.computer("server", ASKS, &format!("[mesh]\nlisten = \"127.0.0.1:0\"\n{}", w.login_config()));
+    let laptop = w.computer("laptop", ASKS, "[workers]\nterminal = []\n");
+    let desktop = w.computer("desktop", ASKS, "[workers]\nterminal = []\n");
+    w.page_up();
+    let session = w.sign_in();
+    join(&w, &laptop, &session);
+    let hosts = || w.call(&server, "hosts", json!({})).expect("hosts")["hosts"].clone();
+    let first = hosts()[0]["label"].as_str().expect("a label").to_owned();
+    join(&w, &desktop, &session);
+    let second = hosts().as_array().into_iter().flatten().filter_map(|h| h["label"].as_str()).find(|l| *l != first).expect("another").to_owned();
+    for c in [&laptop, &desktop] {
+        let spawn = json!({ "as": "human", "kind": "claude", "tier": "standard", "name": "site", "cwd": c.home });
+        w.call(c, "spawn", spawn).expect("spawn");
+        w.call(c, "dispatch", json!({ "as": "human", "worker": "claude.site", "prompt": "Paint the lighthouse" })).expect("dispatch");
+    }
+    let search = || w.get("/api/search?q=lightho", &session).json();
+    wait_for("both computers", || search()["found"].as_array().is_some_and(|f| f.len() == 2));
+    common::stop_daemon(&desktop.home);
+    wait_for("the computer that is away being named", || search()["missing"] == json!([second]));
+    let got = search();
+    assert_eq!(got["found"].as_array().map(Vec::len), Some(1), "{got}");
+    assert_eq!((&got["found"][0]["host"], &got["found"][0]["title"]), (&json!(first), &json!("Paint the lighthouse")), "{got}");
+    assert_eq!(w.get("/api/search?q=", &session).status, 400);
+}

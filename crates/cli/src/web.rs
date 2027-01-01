@@ -117,6 +117,7 @@ struct Web {
 
 mod door;
 mod files;
+mod search;
 
 #[derive(Default)]
 struct Live {
@@ -1469,6 +1470,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/attach", get(attach_ws))
         .merge(door::routes())
         .merge(files::routes())
+        .merge(search::routes())
         .with_state(web)
 }
 

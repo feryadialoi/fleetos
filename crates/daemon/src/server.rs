@@ -38,6 +38,7 @@ mod result;
 mod plan;
 mod schedule;
 mod script;
+mod search;
 mod settings;
 mod stats;
 mod steps;
@@ -324,6 +325,7 @@ pub async fn serve_with_page(
     daemon.restore_plans();
     daemon.interrupt_scripts();
     daemon.start_closing_idle();
+    daemon.backfill_search();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -722,6 +724,7 @@ impl Daemon {
             "changes" => self.changes(params(req.params)?).await,
             "talk" => self.talk(&params(req.params)?),
             "files" => self.files(params(req.params)?),
+            "search" => self.search(params(req.params)?).await,
             "model" => self.change_model(params(req.params)?),
             "resume" => self.resume_session(params(req.params)?),
             "handled" => self.handled(),
