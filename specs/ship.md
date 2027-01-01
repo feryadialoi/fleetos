@@ -44,8 +44,28 @@ stateDiagram-v2
 
 ## API
 
-`ship` (only the human): `{op: "state", task}` gives `{branch, default, repo, files: [{path, state, mine, secret}],
+`ship` (only the human): `{op: "state", task, paths}` (`paths`: the files the agent's tools wrote, which the page's server
+adds, as it does for `changes`; without them no file is `mine`) gives `{branch, default, repo, files: [{path, state, mine, secret}],
 unpushed, missing: null | "git" | "remote" | "gh", why, draft: {message, branch}, pr: null | {number, url, title, state,
 draft, checks: [{name, state, url}], comments: [{by, path, line, text}]}}`; `{op: "commit", task, message, paths, branch}`
 gives `{commit, branch}`; `{op: "open", task, title, body, base, draft}` gives `{number, url}`; `{op: "send", task, what:
-"checks" | "comments"}` gives `{message}`; `{op: "watch", task, on: bool}`. Event `ship` on the task when something changed.
+"checks" | "comments"}` gives `{message, how}` after the message went to the agent (`how`: `steered` into the task it runs,
+or `started` as a new task); `{op: "watch", task, on: bool}` gives `{watching, by}` (`by`: `webhook` on a server that has a
+webhook for the repository, else `gh`). `why` also says when GitHub could not be read for the pull request. Event `ship` on the
+task when something changed, with `what`: `committed`, `opened`, `sent`, `checks` or `github`.
+
+## When something goes wrong
+
+- R-009: A failure is said in plain words beside what failed, and leaves everything as it was: gh missing, signed out or
+  not answering in time; a push refused or a remote that is gone; a hook, a signing or a merge that refuses the commit;
+  a folder, a branch or a change that is gone since the page looked.
+  - AC-007: Given each of these, then the person reads why, the files, the index and the branch are as before, and no
+    pull request was opened.
+- R-010: A second press is refused, not queued: one commit or push at a time in a folder, and one watch for a task
+  (`busy`). A file with a merge conflict is named and not committed (`conflict`). A watch that ended is not started
+  again within 15 seconds, and `state` says `watching`.
+  - AC-008: Given a commit that is still running, when a second one is asked, then it is refused and one commit exists.
+- R-011: No `gh` watch stays behind. It ends with the page, with its time cap (2 hours), when the daemon stops, and when
+  a daemon that was killed starts again (it ends the processes it noted in `ship-watch.pids`, only those that are still
+  a `gh pr checks --watch`).
+  - AC-009: Given a killed daemon with a watch, when the next one starts, then that `gh` is gone.

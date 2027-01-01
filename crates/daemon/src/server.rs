@@ -38,6 +38,7 @@ mod plan;
 mod schedule;
 mod script;
 mod settings;
+mod ship;
 mod stats;
 mod steps;
 mod talk;
@@ -131,6 +132,8 @@ struct Daemon {
     plans: plan::PlanState,
     /// What automations with a trigger wait for (specs/triggers.md).
     triggers: trigger::TriggerState,
+    /// Pages that look at a pull request, and the default branch of each repository (specs/ship.md).
+    ship: ship::ShipState,
     /// Scripts running now (DESIGN.md section 16.34).
     scripts: script::ScriptState,
     /// The console page this daemon serves while standalone (specs/console-access.md).
@@ -306,6 +309,7 @@ pub async fn serve_with_page(
         schedules: schedule::SchedState::default(),
         plans: plan::PlanState::default(),
         triggers: trigger::TriggerState::default(),
+        ship: ship::ShipState::default(),
         scripts: script::ScriptState::default(),
         page: page::PageState::new(page, zone),
     });
@@ -322,6 +326,7 @@ pub async fn serve_with_page(
     daemon.start_schedules();
     daemon.restore_plans();
     daemon.interrupt_scripts();
+    daemon.ship_reap();
     daemon.start_closing_idle();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
@@ -716,6 +721,7 @@ impl Daemon {
             "plan" => self.plan(params(req.params)?).await,
             "handle" => self.handle(params(req.params)?),
             "changes" => self.changes(params(req.params)?).await,
+            "ship" => self.ship(params(req.params)?).await,
             "talk" => self.talk(&params(req.params)?),
             "model" => self.change_model(params(req.params)?),
             "resume" => self.resume_session(params(req.params)?),

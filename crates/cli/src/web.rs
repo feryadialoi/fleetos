@@ -127,6 +127,9 @@ struct Web {
 }
 
 mod door;
+mod ship;
+const SHIP_JS: &str = include_str!("../web/ship.js");
+const SHIP_CSS: &str = include_str!("../web/ship.css");
 
 #[derive(Default)]
 struct Live {
@@ -491,6 +494,8 @@ async fn static_file(State(web): Shared, headers: HeaderMap, path: &'static str)
         "new.js" => asset("text/javascript; charset=utf-8", NEW_JS),
         "team.js" => asset("text/javascript; charset=utf-8", TEAM_JS),
         "terminal.js" => asset("text/javascript; charset=utf-8", TERMINAL_JS),
+        "ship.js" => asset("text/javascript; charset=utf-8", SHIP_JS),
+        "ship.css" => asset("text/css; charset=utf-8", SHIP_CSS),
         "app.css" => asset("text/css; charset=utf-8", APP_CSS),
         "door.js" => asset("text/javascript; charset=utf-8", DOOR_JS),
         "ds.css" => asset("text/css; charset=utf-8", DS_CSS),
@@ -1490,6 +1495,8 @@ fn router(web: Arc<Web>) -> Router {
         .route("/new.js", get(|s, h| static_file(s, h, "new.js")))
         .route("/team.js", get(|s, h| static_file(s, h, "team.js")))
         .route("/terminal.js", get(|s, h| static_file(s, h, "terminal.js")))
+        .route("/ship.js", get(|s, h| static_file(s, h, "ship.js")))
+        .route("/ship.css", get(|s, h| static_file(s, h, "ship.css")))
         .route("/logo/{name}", get(logo))
         .route("/door.js", get(|s, h| static_file(s, h, "door.js")))
         .route("/app.css", get(|s, h| static_file(s, h, "app.css")))
@@ -1523,6 +1530,7 @@ fn router(web: Arc<Web>) -> Router {
         .route("/api/call", post(call))
         .route("/api/attach", get(attach_ws))
         .merge(door::routes())
+        .merge(ship::routes())
         .with_state(web)
 }
 
