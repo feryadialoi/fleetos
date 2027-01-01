@@ -403,6 +403,7 @@ impl Protocol for Codex {
                     if !t.trim().is_empty() {
                         out.event(Event::Said {
                             text: t.trim().to_owned(),
+                            before: None,
                         });
                     }
                     self.turn.text = t.to_owned();

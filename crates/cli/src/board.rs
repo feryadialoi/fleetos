@@ -574,7 +574,7 @@ impl Desk<'_> {
         };
         let doing = match state {
             "wait" | "asks" => ask
-                .map(|a| says(a).unwrap_or_else(|| format!("Wants to run {}", call_text(a))))
+                .map(|a| says(a).unwrap_or_else(|| wants(&self.placed(a))))
                 .unwrap_or_else(|| "Waits for an answer".into()),
             "starting" => "Starting up".into(),
             "idle" if w.title.is_empty() => "Has no work yet".into(),
@@ -609,10 +609,21 @@ impl Desk<'_> {
         })
     }
 
+    /// The request `a` with the folder its worker is in, so its paths are shown from there.
+    fn placed(&self, a: &Value) -> Value {
+        let mut a = a.clone();
+        if let Some(w) = self.fleet.workers.iter().find(|w| w["name"] == a["worker"]) {
+            a["cwd"] = w["cwd"].clone();
+        }
+        a
+    }
+
     fn ask(&self, a: &Value) -> Value {
+        let a = &self.placed(a);
         // All the agent sent is its own description: shown as that (specs/own-agents.md R-007).
         let words = only_words(&text(a, "detail"));
         json!({
+            "kind": aim(a), "wants": wants(a), "change": change(&text(a, "tool"), &text(a, "full")),
             "words": words.is_some(), "unnamed": is_unnamed(&text(a, "tool")),
             "request": a["request_id"], "tool": a["tool"], "text": words.unwrap_or_else(|| call_text(a)), "full": a["full"],
             // Raised with fleetos_request_approval: a question, not a tool call.
@@ -868,6 +879,46 @@ fn says(request: &Value) -> Option<String> {
     let call: Value = serde_json::from_str(&text(request, "full")).ok()?;
     let words = first_line(call["description"].as_str()?);
     (!words.is_empty() && text(request, "tool") != "request_approval").then_some(words)
+}
+
+/// What a request is about: `edit` or `read` of files, else `run`.
+fn aim(request: &Value) -> &'static str {
+    let (tool, full) = (text(request, "tool"), text(request, "full"));
+    match subject(&tool, &full) {
+        Subject::Paths(_) => match crate::talk::kind_of(&tool, &full) {
+            kind @ ("edit" | "read") => kind,
+            _ => "run",
+        },
+        _ => "run",
+    }
+}
+
+/// A request in words, for an agent that gave none of its own.
+fn wants(request: &Value) -> String {
+    let verb = match aim(request) {
+        "edit" => "change",
+        kind => kind,
+    };
+    format!("Wants to {verb} {}", call_text(request))
+}
+
+/// The lines a file edit would take out and put in, when its input says them: what the person
+/// allows. Nothing when it has more in it than is shown here.
+fn change(tool: &str, full: &str) -> Option<Vec<String>> {
+    if !matches!(subject(tool, full), Subject::Paths(_)) {
+        return None;
+    }
+    let input: Value = serde_json::from_str(full).ok()?;
+    let lines = |sign: char, t: &str| t.lines().map(|l| format!("{sign}{l}")).collect::<Vec<_>>();
+    let one = |v: &Value| match (v["old_string"].as_str(), v["new_string"].as_str()) {
+        (Some(old), Some(new)) => Some([lines('-', old), lines('+', new)].concat()),
+        _ => None,
+    };
+    match (&input["edits"], input["content"].as_str()) {
+        (Value::Array(edits), _) => edits.iter().map(one).collect::<Option<Vec<_>>>().map(|e| e.concat()),
+        (_, Some(new)) => Some(lines('+', new)),
+        _ => one(&input),
+    }
 }
 
 fn went_well(run: &Value) -> bool {
@@ -1208,6 +1259,21 @@ mod tests {
         assert_eq!(n[1]["says"], Value::Null);
         let quick: Vec<bool> = n.iter().map(|n| n["quick"] == json!(true)).collect();
         assert_eq!(quick, [true, false, false, false, false]);
+    }
+
+    // spec: web-console.AC-035
+    #[test]
+    fn a_request_to_change_a_file_says_so_and_shows_the_change() {
+        let ask = |tool: &str, call: Value| json!({ "request_id": tool, "worker": "claude.x", "tool": tool, "detail": call.to_string(), "full": call.to_string() });
+        let b = board(json!({ "approvals": [
+            ask("Write", json!({ "file_path": "/w/a.js", "content": "one\ntwo\n" })),
+            ask("Edit", json!({ "file_path": "/w/a.js", "old_string": "one", "new_string": "1" })),
+            ask("Bash", json!({ "command": "ls" })),
+        ] }), &[]);
+        let n = b["needs"].as_array().expect("needs");
+        assert_eq!((&n[0]["wants"], &n[0]["change"]), (&json!("Wants to change /w/a.js"), &json!(["+one", "+two"])));
+        assert_eq!((&n[1]["kind"], &n[1]["change"]), (&json!("edit"), &json!(["-one", "+1"])));
+        assert_eq!((&n[2]["wants"], &n[2]["change"]), (&json!("Wants to run ls"), &Value::Null));
     }
 
     // spec: web-console.AC-037

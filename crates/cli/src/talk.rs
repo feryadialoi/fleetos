@@ -65,12 +65,13 @@ impl Talk<'_> {
             "said" => {
                 let words = text("text").to_owned();
                 if !words.is_empty() {
-                    self.add(e, "said", json!({ "text": words }));
+                    self.add(e, "said", json!({ "text": words, "before": data["before"] }));
                     self.said = words;
                 }
             }
             "tool" => {
-                let call = call(data, self.cwd);
+                let mut call = call(data, self.cwd);
+                call["call"] = data["call"].clone();
                 self.add(e, "call", call);
                 // A call with no id cannot be told from another: it stands without an end.
                 match data["call"].as_str().filter(|c| !c.is_empty()) {
@@ -106,7 +107,8 @@ impl Talk<'_> {
             "check" => self.add(e, "check", json!({ "passed": data["passed"] == json!(true), "text": text("output") })),
             "turn_ended" => self.turn_ended(e, text("outcome"), text("text")),
             "model_changed" => self.note(e, format!("From here on it runs {}", model_name(data["model"].as_str()))),
-            "went_back" => self.note(e, text("text")),
+            // `gone`: from that message up to here it knows nothing any more; `undid`: again it does.
+            "went_back" => self.add(e, "note", json!({ "text": text("text"), "gone": data["from"], "undid": data["undid"] })),
             "stalled" => self.note(e, text("note")),
             "retrying" => self.note(e, format!("It is tried again: {}", text("error"))),
             "scheduled" => self.note(e, format!("Started by {}: {}", text("schedule"), text("why"))),
@@ -152,7 +154,7 @@ impl Talk<'_> {
 }
 
 /// What kind of work a call is, for how it is drawn.
-fn kind_of(tool: &str, detail: &str) -> &'static str {
+pub fn kind_of(tool: &str, detail: &str) -> &'static str {
     let bare = tool.rsplit("__").next().unwrap_or(tool).to_ascii_lowercase();
     if bare == "run_code" {
         return "code";

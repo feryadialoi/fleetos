@@ -46,10 +46,16 @@ function composer() {
     const { kind, ...rest } = picker.value();
     showForm(days === 'Now' ? 'spawn' : 'schedule', where.cwd(), where.host(), null, kind, { ...rest, repeat: days.toLowerCase().replace(/^(?!week)(\w+day)s$/, '$1'), at: clock.value });
   }, 'ds-btn-ghost');
-  const form = h('form', { class: 'page compose', 'aria-label': 'New work' }, back(), h('h2', {}, 'What do you want done?'), said,
-    h('h3', {}, 'Where'), where.el, h('h3', {}, 'Who does it'), how, h('div', { class: 'opts agents' }, kinds, picker.button), whenBox,
+  // Pictures and files go with work that starts now, options with an agent that is started now.
+  const beside = filesBox(() => draw()), extra = argsField(), options = btn('Give it options of its own', () => { asksArgs = true; draw(); extra.el.querySelector('input').focus(); });
+  let asksArgs = false;
+  const form = h('form', { class: 'page compose', 'aria-label': 'New work' }, back(), h('h2', {}, 'What do you want done?'), said, h('div', { class: 'beside-work' }, beside),
+    h('h3', {}, 'Where'), where.el, h('h3', {}, 'Who does it'), how, h('div', { class: 'opts agents' }, kinds, picker.button), h('div', { class: 'beside-work' }, options), extra.el, whenBox,
     h('div', { class: 'go' }, sum, more, go));
 
+  filesConnect(beside, form);
+
+  const starts = () => !several && days === 'Now';
   const event = () => TRIGGERS[days], atTime = () => days !== 'Now' && days !== 'Every hour' && !event();
   function setDays(d) { days = d; picked = true; heard = false; draw(); }
   later.addEventListener('change', () => { if (later.value) setDays(later.value); });
@@ -91,6 +97,10 @@ function composer() {
     });
     timed.hidden = !atTime();
     files.hidden = days !== 'When files change';
+    // Chosen files stay in sight, so that what does not go along is seen and said.
+    beside.hidden = !starts() && !filesCount(beside);
+    options.parentNode.hidden = !starts() || asksArgs;
+    extra.el.hidden = !starts() || !asksArgs;
     // The full form is for work that starts now or at a time.
     more.hidden = several || Boolean(event());
     if (!board) return;
@@ -106,12 +116,19 @@ function composer() {
     if (!where.cwd()) { where.ask(); return; }
     if (picker.refuses()) return;
     const time = heard && !several && heardWhen(text), on = !several && event();
-    const got = await act(go, () => post('/api/start', { goal: (time && time.rest) || text, cwd: where.cwd(), host: where.host() || null, ...picker.value(), plan: several,
+    if (!starts() && filesCount(beside)) { toast('Files go only with work that one agent starts now. Take them out first.', true); return; }
+    let args = [];
+    if (starts() && asksArgs) try { args = extra.value(); } catch { return; }
+    const got = await act(go, async () => post('/api/start', { goal: (time && time.rest) || text, cwd: where.cwd(), host: where.host() || null, ...picker.value(), plan: several,
+      ...(filesCount(beside) ? { files: await filesOf(beside, '', where.host() || '') } : {}), ...(args.length ? { args } : {}),
       on: on ? { event: on, files: on === 'files' ? which.value.trim() || null : null } : null, when: several || on || days === 'Now' ? null : atTime() ? `${days} at ${clock.value}` : days }),
     several ? 'An agent makes the plan' : days === 'Now' ? 'It has started' : 'It is on');
     if (!got) return;
     said.value = '';
     which.value = '';
+    filesClear(beside);
+    extra.el.querySelector('input').value = '';
+    asksArgs = false;
     days = 'Now';
     several = picked = heard = false;
     draw();

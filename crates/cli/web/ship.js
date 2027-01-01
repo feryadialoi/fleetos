@@ -191,6 +191,8 @@ function shipView(box, task) {
 
   function apply(s) {
     v.state = s;
+    // Outside git there is nothing to commit; the changes beneath say so.
+    box.hidden = s.missing === 'git';
     const bits = [];
     if (s.branch) bits.push(`On branch ${s.branch}.`); else if (s.missing !== 'git') bits.push('Not on a branch.');
     if (s.missing !== 'git') {

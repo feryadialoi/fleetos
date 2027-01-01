@@ -174,8 +174,9 @@ pub enum Event {
         left_out: usize,
         diff: Vec<result::FileDiff>,
     },
-    /// What the agent wrote between its tool calls: its narration of the work.
-    Said { text: String },
+    /// What the agent wrote between its tool calls: its narration of the work. `before` is the
+    /// call that followed it, when the words were only found after that call was reported.
+    Said { text: String, before: Option<String> },
     /// The tokens the agent's last model call read: how big its context is now.
     Context { tokens: u64 },
     /// The agent wants permission for a tool call; answer with [`Command::Answer`].

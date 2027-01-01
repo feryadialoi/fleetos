@@ -1684,6 +1684,9 @@ impl Driver {
             return;
         };
         self.offset += end as u64 + 1;
+        // Claude writes its words a moment after the hook of the call that follows them, so they
+        // wait here for that call, whose place they get (specs/conversation.md R-001).
+        let mut words: Vec<String> = Vec::new();
         for line in buf[..end].split(|b| *b == b'\n') {
             let Ok(v) = serde_json::from_slice::<Value>(line) else {
                 continue;
@@ -1724,10 +1727,17 @@ impl Driver {
                         if let Some(turn) = self.turn.as_mut() {
                             turn.text = text.clone();
                         }
-                        self.emit(Event::Said { text });
+                        words.push(text);
+                    }
+                } else if let Some(call) = str_at(&b, "/id").filter(|_| str_at(&b, "/type") == Some("tool_use")) {
+                    for text in words.drain(..) {
+                        self.emit(Event::Said { text, before: Some(call.to_owned()) });
                     }
                 }
             }
+        }
+        for text in words {
+            self.emit(Event::Said { text, before: None });
         }
     }
 }

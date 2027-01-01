@@ -18,7 +18,13 @@ function talkOf(id) {
   const ask = (q) => api(`/api/talk?${new URLSearchParams({ agent: id, cwd: by(id)?.cwd || '', ...q })}`);
   function take(got) {
     for (const i of got.items) items.set(i.id, i);
-    d.list = [...items.values()].sort((a, b) => a.id - b.id);
+    // Words can be told of after the call that followed them: they stand before it.
+    const calls = new Map();
+    for (const i of items.values()) if (i.call?.call) calls.set(i.call.call, i.id);
+    const at = (i) => { const c = i.said?.before && calls.get(i.said.before); return c && c < i.id ? c - 0.5 : i.id; };
+    d.list = [...items.values()].sort((a, b) => at(a) - at(b) || a.id - b.id);
+    d.first = Math.min(...items.keys());
+    d.newest = Math.max(0, ...items.keys());
   }
   /** Read what is new or changed; asked for meanwhile, it is read once more. */
   d.load = async () => {
@@ -39,11 +45,11 @@ function talkOf(id) {
   };
   /** Read what came before the first that is here. */
   d.earlier = async () => {
-    const first = d.list[0]?.id;
-    if (!first || !d.more) return;
+    const first = d.first;
+    if (!d.list.length || !d.more) return;
     const got = await ask({ before: first });
     // It was begun again meanwhile.
-    if (d.list[0]?.id !== first) return;
+    if (d.first !== first) return;
     d.more = got.more;
     take(got);
     told();
@@ -74,11 +80,12 @@ function bubble(who, text, at, more) {
   return el;
 }
 /** The element of an item that never changes. */
-function talkRow(i, agent, before) {
+function talkRow(i, agent, before, back_) {
   const line = (text, tone = '') => h('p', { class: `talk-note ${tone}` }, h('time', {}, hm(i.at)), h('span', {}, text));
   if (i.told) {
-    const files = typeof fileCards === 'function' ? fileCards(i.told.files, agent) : null;
-    return bubble(whoSaid(i.told.by), i.told.text, i.at, files);
+    const el = bubble(whoSaid(i.told.by), i.told.text, i.at, fileCards(i.told.files, agent));
+    // Only a message of the person in a task has files that were kept (specs/rewind.md).
+    return i.told.by === 'human' && i.task && back_ ? h('div', { class: 'talk-mine' }, el, back_(i)) : el;
   }
   if (i.said) return bubble(nameOf(by(agent) || { id: agent }), i.said.text, i.at);
   if (i.note) return line(i.note.text);
@@ -96,8 +103,18 @@ function talkRow(i, agent, before) {
   return h('div', { class: 'talk-end' }, bubble(nameOf(by(agent) || { id: agent }), text, i.at), line(word));
 }
 
-/** Draw the conversation `d` in `box`. `scroller()` is what scrolls around it. */
-function talkView(box, d, scroller) {
+/** What the agent knows nothing of any more, since the person went back: `[[from, to]]`, by ids. */
+function goneFrom(list) {
+  let gone = [];
+  for (const { id, note } of list) {
+    if (note?.gone) gone.push([note.gone, id]);
+    else if (note?.undid) { const undid = [].concat(note.undid); gone = gone.filter(([from]) => !undid.includes(from)); }
+  }
+  return gone;
+}
+
+/** Draw the conversation `d` in `box`. `scroller()` is what scrolls around it, `back_` gives the way back to a message. */
+function talkView(box, d, scroller, back_) {
   const earlier = btn('Show earlier', () => older()), list = h('div', { class: 'talk' }), none = h('p', { class: 'prose' });
   const dot = h('i', { 'aria-hidden': 'true' }), does = h('b'), since = h('span'), nowLine = h('div', { class: 'talk-now' }, dot, does, since);
   const why = h('p', { class: 'form-error', role: 'alert' });
@@ -126,11 +143,14 @@ function talkView(box, d, scroller) {
   }
   function draw() {
     const stay = first || near();
+    const gone = goneFrom(d.list);
     let said = null, at = 0;
     for (const i of d.list) {
       let r = rows.get(i.id);
-      if (!r) { r = i.call ? callCard(i) : { el: talkRow(i, d.id, said) }; r.el.dataset.id = i.id; rows.set(i.id, r); }
+      if (!r) { r = i.call ? callCard(i) : { el: talkRow(i, d.id, said, back_) }; r.el.dataset.id = i.id; rows.set(i.id, r); }
       r.draw?.(i);
+      r.el.classList.toggle('talk-gone', gone.some(([from, to]) => i.id >= from && i.id < to));
+      r.el.classList.toggle('talk-gone-at', gone.some(([from]) => i.id === from));
       if (i.said) said = i.said.text; else if (i.end || i.told) said = null;
       if (list.children[at] !== r.el) list.insertBefore(r.el, list.children[at] || null);
       at++;
@@ -142,7 +162,7 @@ function talkView(box, d, scroller) {
     none.hidden = d.list.length > 0 || Boolean(d.error);
     set(none, !d.loaded ? 'Reading the conversation.' : by(d.id) ? 'Nothing was said yet. Tell it what to do.' : 'Nothing of it is kept here any more.');
     tick();
-    const newest = d.list.at(-1)?.id || 0;
+    const newest = d.newest || 0;
     if (stay) end(); else if (newest > last && !first) below.hidden = false;
     last = newest;
     if (d.loaded) first = false;
@@ -162,17 +182,17 @@ function talkView(box, d, scroller) {
     draw, tick, end,
     /** Show the item `seq`, or where `task` began, reading back as far as needed. */
     async find({ seq, task }) {
-      const there = () => (seq ? d.list[0]?.id <= seq : d.list[0] && d.list.some((x) => x.task === task) && d.list[0].task !== task);
+      const there = () => (seq ? d.first <= seq : d.list[0] && d.list.some((x) => x.task === task) && d.list[0].task !== task);
       first = false;
       while (d.more && !there()) await d.earlier();
-      const i = seq ? d.list.findLast((x) => x.id <= seq) || d.list[0] : d.list.find((x) => x.task === task), el = i && rows.get(i.id)?.el;
+      const i = seq ? d.list.find((x) => x.id === seq) || d.list.findLast((x) => x.id <= seq) || d.list[0] : d.list.find((x) => x.task === task), el = i && rows.get(i.id)?.el;
       if (!el) return;
       el.scrollIntoView({ block: 'center' });
       el.classList.add('talk-found');
       setTimeout(() => el.classList.remove('talk-found'), 2600);
     },
     /** It is scrolled to somewhere else than its end: stay there. */
-    hold() { first = false; last = d.list.at(-1)?.id || 0; },
+    hold() { first = false; last = d.newest || 0; },
     close() { stop(); s.removeEventListener('scroll', scrolled); },
   };
 }
@@ -196,21 +216,21 @@ function tellBox(id, sent) {
   const go = h('button', { type: 'submit', class: 'ds-btn ds-btn-primary ds-btn-sm send' }, 'Send');
   const stop = btn('Stop', () => halt());
   const model = h('span', { class: 'talk-model' });
-  const files = typeof filesBox === 'function' ? filesBox() : null;
+  const files = filesBox();
   let busy = false, pick = null, had = '', stopping = null;
 
   async function send() {
     const to = id(), say = text.value.trim();
     if (busy) return;
-    if (!say && !(files && filesCount(files))) { text.focus(); return; }
+    if (!say && !filesCount(files)) { text.focus(); return; }
     busy = go.disabled = true;
     set(why, '');
     try {
-      const with_ = files && filesCount(files) ? { files: await filesOf(files, to) } : {};
+      const with_ = filesCount(files) ? { files: await filesOf(files, to) } : {};
       const got = await post('/api/tell', { agent: to, text: say, ...with_ });
       // What was typed while it was sent stays.
       if (text.value.trim() === say) text.value = '';
-      if (files) filesClear(files);
+      filesClear(files);
       keep();
       if (by(to)?.session) toast(got.message || 'Sent');
       sent?.();
@@ -236,8 +256,8 @@ function tellBox(id, sent) {
     e.preventDefault();
     send();
   });
-  const el = h('form', { class: 'tell talk-tell', onsubmit: (e) => { e.preventDefault(); send(); } }, does, text, files, why, h('div', { class: 'talk-acts' }, model, stop, go));
-  if (files) filesConnect(files, el);
+  const el = h('form', { class: 'tell talk-tell', onsubmit: (e) => { e.preventDefault(); send(); } }, does, text, why, h('div', { class: 'talk-acts' }, files, model, stop, go));
+  filesConnect(files, el);
 
   async function change() {
     const a = by(id()), want = pick.model();
@@ -268,7 +288,7 @@ function tellBox(id, sent) {
     if (had !== sig) { had = sig; put(a); }
   }
   draw();
-  return { el, draw, focus: () => text.focus(), say(t) { text.value = text.value ? `${text.value}\n${t}` : t; keep(); text.focus(); }, close: () => pick?.gone() };
+  return { el, draw, text, focus: () => text.focus(), say(t) { text.value = text.value ? `${text.value}\n${t}` : t; keep(); text.focus(); }, close: () => pick?.gone() };
 }
 
 // --- What is known about it ---------------------------------------------------------------------
@@ -362,7 +382,7 @@ function openAgent(id, at = {}) {
     w.body.classList.toggle('screen', n === 'Terminal');
     w.el.classList.toggle('with-terminal', n === 'Terminal');
     if (talk) {
-      w.view = talkView(w.body, data, scroller);
+      w.view = talkView(w.body, data, scroller, by(w.agent) ? (i) => rewindAt(i, { worker: w.agent, box: tell.text, done: () => { data.load(); read(); } }) : null);
       data.load().then(() => (from.seq || from.task) && w.view?.find?.(from)).catch((e) => toast(e.message, true));
     } else if (n === 'Tool calls') {
       const t = timeline(w.body, async (b) => { b.disabled = true; try { await data.earlier(); } catch (e) { toast(e.message, true); } b.disabled = false; });
@@ -388,7 +408,10 @@ function openAgent(id, at = {}) {
       const state = live.state === 'turn' ? `Your turn. It stopped ${ago(now() - live.since)}` : stateOf(live);
       set(w.note, `${state}. In ${live.project}${board.computers.length > 1 ? ` on ${pc(live.host)}` : ''}.`);
     } else set(w.note, board ? 'It is closed. This is what was said and done.' : '');
+    // A request comes at the end of the conversation: whoever is there sees all of it.
+    const s = scroller(), end = w.tab === 'Conversation' && s.scrollHeight - s.scrollTop - s.clientHeight < 60;
     need.draw();
+    if (end) s.scrollTop = s.scrollHeight;
     w.view?.tick?.();
   };
   w.draw = () => {

@@ -156,7 +156,7 @@ impl Protocol for Pi {
                     })
                     .unwrap_or_default();
                 if !text.trim().is_empty() {
-                    out.event(Event::Said { text: text.trim().to_owned() });
+                    out.event(Event::Said { text: text.trim().to_owned(), before: None });
                 }
                 if !text.is_empty() {
                     self.turn.text = text;

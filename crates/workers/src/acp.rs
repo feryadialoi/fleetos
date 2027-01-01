@@ -209,6 +209,7 @@ impl Acp {
         if !text.is_empty() {
             out.event(Event::Said {
                 text: text.to_owned(),
+                before: None,
             });
         }
     }

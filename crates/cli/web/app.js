@@ -267,7 +267,7 @@ function fillNeed(item, n) {
   let acts = [];
   if (n.type === 'approval') {
     const answer = (allow, more = {}) => (e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow, ...more }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`);
-    said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text));
+    said.push(n.question ? h('p', { class: 'asks' }, n.full) : h('code', {}, n.text), ...(n.change ? diffLines(n.change) : []));
     if (n.words) said.push(h('p', {}, `These are ${agentName(kindOf(n.agent))}'s own words. It did not send the command or file itself, so FleetOS cannot check them.`));
     if (!n.mine) said.push(h('p', {}, `${short(n.lead)}, its lead, can answer this too. It has waited ${time(now() - n.asked)}.`));
     const no = () => {
@@ -296,7 +296,7 @@ function fillNeed(item, n) {
     said.push(h('p', {}, failed ? `It could not do it: ${n.text}` : 'It is finished. Look at what it reported and changed, then accept it or tell it what to do differently.'));
     acts = [btn(failed ? 'Dismiss' : 'Accept', (e) => act(e.currentTarget, done, 'Moved to History'), 'ds-btn-primary')];
   }
-  const title = n.type === 'says' ? 'It asks you' : n.type === 'approval' ? (n.question ? 'It asks you' : n.words ? 'It asks to do this' : 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
+  const title = n.type === 'says' ? 'It asks you' : n.type === 'approval' ? (n.question ? 'It asks you' : n.words ? 'It asks to do this' : { edit: 'It wants to change this file', read: 'It wants to read this' }[n.kind] || 'It wants to run this') : n.type === 'review' ? 'Waits for you to look' : 'This needs you';
   item.el.dataset.tone = NEED[n.type][1];
   item.el.replaceChildren(h('h3', {}, title), ...said, h('div', { class: 'acts' }, acts.filter(Boolean)));
 }

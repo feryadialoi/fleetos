@@ -2253,9 +2253,13 @@ impl Daemon {
                     self.bound_background_wait(name, task, jobs);
                 }
             }
-            Event::Said { text } => {
+            Event::Said { text, before } => {
                 let text: String = text.chars().take(SAID_MAX).collect();
-                self.event(current, name, "said", json!({ "text": text }));
+                let mut data = json!({ "text": text });
+                if let Some(call) = before {
+                    data["before"] = json!(call);
+                }
+                self.event(current, name, "said", data);
             }
             Event::Context { tokens } => {
                 if let Some(w) = self.workers().get_mut(name) {

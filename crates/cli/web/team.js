@@ -103,7 +103,7 @@ function away() {
 const note = (text) => ({ key: 'note', make: () => ({ el: h('p', { class: 'list-note' }) }), draw: (c) => set(c.el, text) });
 
 /** An open request in the agent's own words, or its command when it gave none (R-032). */
-const askWords = (n) => (n.question ? gist(n.full) : n.says || `Wants to run ${n.text.split('\n')[0]}`);
+const askWords = (n) => (n.question ? gist(n.full) : n.says || n.wants.split('\n')[0]);
 /** What can be answered without opening it (R-033), in `c.acts`. Made again only when it is another request. */
 function fillQuick(c, n) {
   const sig = n ? JSON.stringify([n.request, n.quick]) : '';
@@ -113,7 +113,7 @@ function fillQuick(c, n) {
   const stop = (f) => (e) => { e.stopPropagation(); f(e); };
   const answer = (allow) => stop((e) => act(e.currentTarget, () => call('approve', { request_id: n.request, allow }), allow ? `${short(n.agent)} may go on` : `${short(n.agent)} was told no`));
   c.acts.replaceChildren(...(n.quick && !n.question ? [h('code', {}, n.text), h('div', { class: 'acts' }, btn('Allow', answer(true), 'ds-btn-primary'), btn('Deny', answer(false)))]
-    : [h('div', { class: 'acts' }, btn(n.question ? 'Open it to answer' : 'Open it to read the command', stop(() => select(placeOf(n)))))]));
+    : [h('div', { class: 'acts' }, btn(n.question ? 'Open it to answer' : n.change ? 'Open it to see the change' : n.kind === 'run' ? 'Open it to read the command' : 'Open it to see what it asks', stop(() => select(placeOf(n)))))]));
 }
 /** The card of a request: what it is, for which work, and how long it waits. */
 const askCard = (n) => ({
@@ -209,8 +209,9 @@ function listModels() {
   const group = (key, all, one, many) => {
     if (!all.length) return;
     // What is chosen stays in sight, also a worker of one that is folded away.
-    const shown = opened.has(key) ? all : all.filter((a) => a.id === chosen || kidsOf(a.id).some((k) => k.id === chosen));
-    out.push(...shown.map((a) => branch(a)), fold(key, `Show ${all.length === 1 ? one : `${all.length} ${many}`}`, `Hide ${all.length === 1 ? one : many}`));
+    const stays = all.filter((a) => a.id === chosen || kidsOf(a.id).some((k) => k.id === chosen)), rest = all.length - stays.length;
+    const shown = opened.has(key) ? all : stays;
+    out.push(...shown.map((a) => branch(a)), ...(rest ? [fold(key, `Show ${rest === 1 ? one : `${rest} ${many}`}`, `Hide ${rest === 1 ? one : many}`)] : []));
   };
   const quiet = others.filter((a) => !told.has(a.id));
   if (sessions.length || quiet.length) out.push(heading('Quiet'));
