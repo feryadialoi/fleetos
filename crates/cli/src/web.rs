@@ -913,6 +913,8 @@ fn plainly(why: String) -> String {
         "That computer has as many agents open as it may. Close one that waits for work, or allow more on the page Computers.".into()
     } else if why.contains("no open approval") {
         "That was answered already.".into()
+    } else if why.starts_with("unknown method") {
+        "FleetOS on that computer is too old for this. Run fleetos update there.".into()
     } else if why.starts_with("cannot reach fleetosd") {
         "FleetOS is starting again, or it was stopped. This page goes on by itself when it is back.".into()
     } else {
@@ -1621,6 +1623,7 @@ mod tests {
         assert!(said.contains("Close one") && !said.contains('_'), "{said}");
         assert_eq!(plainly("no open approval 01a2".into()), "That was answered already.");
         assert!(!plainly("cannot reach fleetosd at /h/fleetosd.sock: gone".into()).contains(".sock"));
+        assert!(plainly("unknown method talk".into()).contains("fleetos update"));
         assert_eq!(plainly("no folder".into()), "no folder");
     }
 
